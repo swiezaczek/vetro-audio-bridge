@@ -1,0 +1,5 @@
+helper/bin/
+helper/obj/
+audio-bridge.dll.gz.b64
+dist/
+*.log
