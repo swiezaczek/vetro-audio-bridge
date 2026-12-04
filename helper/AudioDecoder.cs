@@ -44,6 +44,16 @@ namespace VetroAudioBridge
         private bool _hasCurrentPts;
         private bool _decodedSinceSeek;
         private uint _pendingInitialPadding;
+        private long _decodeErrorCount;
+        private int _lastDecodeErrorRc;
+        private long _decodedPacketCount;
+        private long _decodedFrameCount;
+        private long _emptyFrameCount;
+        private long _skippedPreRollPackets;
+        private int _midStreamFormatChanges;
+        private bool _capturedFirstRawFrame;
+        private object? _firstRawFrameInfo;
+        private string? _lastFormatSignature;
 
         public IReadOnlyList<TrackInfo> Tracks => _tracks;
         public TrackInfo? ActiveTrack => _activeTrack;
@@ -389,11 +399,24 @@ namespace VetroAudioBridge
             return true;
         }
 
-        // Decodes next audio chunk and emits packed S24LE via Resampler, handling Skip Samples trimming and optional seek/catch-up discard
-        public bool DecodeNext(Resampler resampler, bool stereoDownmix, int? forcedOutChannels, double gainDb, double discardBeforeMs,
-            Action<byte[], int, int, double, double> onPcm, Func<double>? getLiveDiscardBeforeMs = null, Func<bool>? shouldAbort = null)
+        // Decodes next audio chunk and emits packed S24LE via Resampler, handling Skip Samples trimming,
+        // small-frame coalescing (e.g. TrueHD 40-sample frames -> 1024-sample DEC1 fragments), and seek/catch-up discard.
+        public bool DecodeNext(Resampler resampler, bool stereoDownmix, int? forcedOutChannels, DspParams dsp, double discardBeforeMs,
+            Action<byte[], int, int, double, double> onPcm, Func<double>? getLiveDiscardBeforeMs = null, Func<bool>? shouldAbort = null,
+            int minBatchSamples = 0)
         {
             if (_activeTrack == null || _eof) return false;
+
+            if (minBatchSamples > 0 && resampler.StagedSamples >= minBatchSamples)
+            {
+                int emitCount = (resampler.StagedSamples / minBatchSamples) * minBatchSamples;
+                var (sbuf, sbytes, ssamples, spts, send) = resampler.PackStaged(emitCount, dsp);
+                if (sbytes > 0 && ssamples > 0)
+                {
+                    onPcm(sbuf, sbytes, ssamples, spts, send);
+                    return true;
+                }
+            }
 
             while (true)
             {
@@ -404,7 +427,7 @@ namespace VetroAudioBridge
                     if (shouldAbort != null && shouldAbort()) return false;
                     // Drain decoder at EOF
                     double effectiveDiscard = getLiveDiscardBeforeMs != null ? getLiveDiscardBeforeMs() : discardBeforeMs;
-                    DrainDecoder(resampler, stereoDownmix, forcedOutChannels, gainDb, effectiveDiscard, onPcm);
+                    DrainDecoder(resampler, stereoDownmix, forcedOutChannels, dsp, effectiveDiscard, onPcm);
                     _eof = true;
                     return false;
                 }
@@ -432,6 +455,7 @@ namespace VetroAudioBridge
                     // keep a 120 ms pre-roll window so DTS/TrueHD overlap-add state primes cleanly before the first emitted frame.
                     if (effectiveDiscard > 0 && rawPts != NativeInterop.AV_NOPTS_VALUE && pktPtsMs < (effectiveDiscard - 120.0))
                     {
+                        _skippedPreRollPackets++;
                         _currentPtsMs = pktPtsMs;
                         _hasCurrentPts = true;
                         _decodedSinceSeek = true;
@@ -467,8 +491,8 @@ namespace VetroAudioBridge
                     _decodedSinceSeek = true;
 
                     uint initialPadBefore = _pendingInitialPadding;
-                    bool emitted = DecodePacket(resampler, stereoDownmix, forcedOutChannels, gainDb, pktPtsMs,
-                        ref skipFront, discardEnd, effectiveDiscard, onPcm);
+                    bool emitted = DecodePacket(resampler, stereoDownmix, forcedOutChannels, dsp, pktPtsMs,
+                        ref skipFront, discardEnd, effectiveDiscard, onPcm, minBatchSamples);
                     if (initialPadBefore > 0 && _pendingInitialPadding > 0)
                     {
                         _pendingInitialPadding = skipFront;
@@ -482,11 +506,13 @@ namespace VetroAudioBridge
             }
         }
 
-        private bool DecodePacket(Resampler resampler, bool stereoDownmix, int? forcedOutChannels, double gainDb,
-            double pktPtsMs, ref uint skipFront, uint discardEnd, double discardBeforeMs, Action<byte[], int, int, double, double> onPcm)
+        private bool DecodePacket(Resampler resampler, bool stereoDownmix, int? forcedOutChannels, DspParams dsp,
+            double pktPtsMs, ref uint skipFront, uint discardEnd, double discardBeforeMs, Action<byte[], int, int, double, double> onPcm,
+            int minBatchSamples)
         {
             bool emitted = false;
             double frameCursorMs = pktPtsMs;
+            _decodedPacketCount++;
 
             if (_useLib55)
             {
@@ -498,13 +524,22 @@ namespace VetroAudioBridge
                 while (*(int*)(_pkt55 + NativeInterop.OFF_AVPKT_SIZE) > 0)
                 {
                     int used = NativeInterop.avcodec_decode_audio4_55!(_codecCtx55, _frame55, out int got, _pkt55);
-                    if (used < 0) break;
+                    if (used < 0)
+                    {
+                        _decodeErrorCount++;
+                        _lastDecodeErrorRc = used;
+                        if (_decodeErrorCount <= 5)
+                        {
+                            DebugLog.RecordEvent("decoder", "decode_error_55", new { rc = used, count = _decodeErrorCount, ptsMs = Math.Round(pktPtsMs, 1) });
+                        }
+                        break;
+                    }
                     if (got != 0)
                     {
                         int remainingSizeAfter = *(int*)(_pkt55 + NativeInterop.OFF_AVPKT_SIZE) - used;
                         uint frameDiscardEnd = remainingSizeAfter <= 0 ? discardEnd : 0;
-                        if (ProcessFrame(_frame55, true, resampler, stereoDownmix, forcedOutChannels, gainDb,
-                            ref frameCursorMs, ref skipFront, frameDiscardEnd, discardBeforeMs, onPcm))
+                        if (ProcessFrame(_frame55, true, resampler, stereoDownmix, forcedOutChannels, dsp,
+                            ref frameCursorMs, ref skipFront, frameDiscardEnd, discardBeforeMs, onPcm, minBatchSamples))
                         {
                             emitted = true;
                         }
@@ -516,15 +551,25 @@ namespace VetroAudioBridge
             }
             else
             {
-                if (NativeInterop.avcodec_send_packet_60!(_codecCtx60, _pkt60) == 0)
+                int sendRc = NativeInterop.avcodec_send_packet_60!(_codecCtx60, _pkt60);
+                if (sendRc == 0)
                 {
                     while (NativeInterop.avcodec_receive_frame_60!(_codecCtx60, _frame60) == 0)
                     {
-                        if (ProcessFrame(_frame60, false, resampler, stereoDownmix, forcedOutChannels, gainDb,
-                            ref frameCursorMs, ref skipFront, discardEnd, discardBeforeMs, onPcm))
+                        if (ProcessFrame(_frame60, false, resampler, stereoDownmix, forcedOutChannels, dsp,
+                            ref frameCursorMs, ref skipFront, discardEnd, discardBeforeMs, onPcm, minBatchSamples))
                         {
                             emitted = true;
                         }
+                    }
+                }
+                else
+                {
+                    _decodeErrorCount++;
+                    _lastDecodeErrorRc = sendRc;
+                    if (_decodeErrorCount <= 5)
+                    {
+                        DebugLog.RecordEvent("decoder", "decode_error_60", new { rc = sendRc, count = _decodeErrorCount, ptsMs = Math.Round(pktPtsMs, 1) });
                     }
                 }
             }
@@ -532,7 +577,7 @@ namespace VetroAudioBridge
             return emitted;
         }
 
-        private void DrainDecoder(Resampler resampler, bool stereoDownmix, int? forcedOutChannels, double gainDb,
+        private void DrainDecoder(Resampler resampler, bool stereoDownmix, int? forcedOutChannels, DspParams dsp,
             double discardBeforeMs, Action<byte[], int, int, double, double> onPcm)
         {
             uint skip0 = 0;
@@ -546,8 +591,8 @@ namespace VetroAudioBridge
                 {
                     int used = NativeInterop.avcodec_decode_audio4_55!(_codecCtx55, _frame55, out int got, _pkt55);
                     if (used < 0 || got == 0) break;
-                    ProcessFrame(_frame55, true, resampler, stereoDownmix, forcedOutChannels, gainDb,
-                        ref cursor, ref skip0, 0, discardBeforeMs, onPcm);
+                    ProcessFrame(_frame55, true, resampler, stereoDownmix, forcedOutChannels, dsp,
+                        ref cursor, ref skip0, 0, discardBeforeMs, onPcm, 0);
                 }
             }
             else if (!_useLib55 && _codecCtx60 != IntPtr.Zero)
@@ -555,14 +600,24 @@ namespace VetroAudioBridge
                 NativeInterop.avcodec_send_packet_60!(_codecCtx60, IntPtr.Zero);
                 while (NativeInterop.avcodec_receive_frame_60!(_codecCtx60, _frame60) == 0)
                 {
-                    ProcessFrame(_frame60, false, resampler, stereoDownmix, forcedOutChannels, gainDb,
-                        ref cursor, ref skip0, 0, discardBeforeMs, onPcm);
+                    ProcessFrame(_frame60, false, resampler, stereoDownmix, forcedOutChannels, dsp,
+                        ref cursor, ref skip0, 0, discardBeforeMs, onPcm, 0);
+                }
+            }
+
+            if (resampler.StagedSamples > 0)
+            {
+                var (sbuf, sbytes, ssamples, spts, send) = resampler.FlushStagedAndPack(dsp);
+                if (sbytes > 0 && ssamples > 0)
+                {
+                    onPcm(sbuf, sbytes, ssamples, spts, send);
+                    cursor = send;
                 }
             }
 
             while (true)
             {
-                var (buf, bytes, outSamples) = resampler.FlushAndPack(gainDb);
+                var (buf, bytes, outSamples) = resampler.FlushAndPack(dsp);
                 if (bytes <= 0 || outSamples <= 0) break;
                 double chunkDurMs = outSamples * 1000.0 / Resampler.OutSampleRate;
                 onPcm(buf, bytes, outSamples, cursor, cursor + chunkDurMs);
@@ -571,14 +626,17 @@ namespace VetroAudioBridge
         }
 
         private bool ProcessFrame(IntPtr frm, bool is55, Resampler resampler, bool stereoDownmix, int? forcedOutChannels,
-            double gainDb, ref double cursorMs, ref uint skipFront, uint discardEnd, double discardBeforeMs,
-            Action<byte[], int, int, double, double> onPcm)
+            DspParams dsp, ref double cursorMs, ref uint skipFront, uint discardEnd, double discardBeforeMs,
+            Action<byte[], int, int, double, double> onPcm, int minBatchSamples)
         {
             IntPtr extData = *(IntPtr*)(frm + NativeInterop.OFF_AVFRAME_EXTENDED_DATA);
             int nbSamples = *(int*)(frm + NativeInterop.OFF_AVFRAME_NB_SAMPLES);
             int fmt = *(int*)(frm + NativeInterop.OFF_AVFRAME_FORMAT);
             int sr = *(int*)(frm + (is55 ? NativeInterop.OFF_AVFRAME_SAMPLE_RATE_55 : NativeInterop.OFF_AVFRAME_SAMPLE_RATE_60));
             long layout = *(long*)(frm + (is55 ? NativeInterop.OFF_AVFRAME_CHANNEL_LAYOUT_55 : NativeInterop.OFF_AVFRAME_CHANNEL_LAYOUT_60));
+
+            int rawSr = sr;
+            long rawLayout = layout;
 
             if (sr <= 0) sr = _activeTrack?.SampleRate > 0 ? _activeTrack.SampleRate : 48000;
             int ch = _activeTrack?.Channels > 0 ? _activeTrack.Channels : 2;
@@ -592,7 +650,40 @@ namespace VetroAudioBridge
                 layout = NativeInterop.DefaultLayoutForChannels(ch);
             }
 
-            if (nbSamples <= 0 || extData == IntPtr.Zero) return false;
+            if (!_capturedFirstRawFrame)
+            {
+                _capturedFirstRawFrame = true;
+                _firstRawFrameInfo = new
+                {
+                    is55,
+                    rawSr,
+                    rawFmt = fmt,
+                    rawLayoutHex = "0x" + rawLayout.ToString("X"),
+                    rawNbSamples = nbSamples,
+                    resolvedSr = sr,
+                    resolvedCh = ch,
+                    resolvedLayoutHex = "0x" + layout.ToString("X")
+                };
+            }
+
+            string fmtSig = $"{sr}:{fmt}:{layout:X}:{ch}";
+            if (_lastFormatSignature == null)
+            {
+                _lastFormatSignature = fmtSig;
+            }
+            else if (!string.Equals(_lastFormatSignature, fmtSig, StringComparison.Ordinal))
+            {
+                _midStreamFormatChanges++;
+                _lastFormatSignature = fmtSig;
+                DebugLog.RecordEvent("decoder", "mid_stream_format_change", new { count = _midStreamFormatChanges, fmtSig });
+            }
+
+            if (nbSamples <= 0 || extData == IntPtr.Zero)
+            {
+                _emptyFrameCount++;
+                return false;
+            }
+            _decodedFrameCount++;
 
             // Update track metadata if probe didn't see real runtime values yet
             if (_activeTrack != null)
@@ -621,7 +712,21 @@ namespace VetroAudioBridge
                 return false;
             }
 
-            resampler.Configure(sr, fmt, layout, ch, stereoDownmix, forcedOutChannels);
+            bool emitted = false;
+            if (resampler.StagedSamples > 0 &&
+                (minBatchSamples <= 0 ||
+                 resampler.NeedsReconfigure(sr, fmt, layout, ch, stereoDownmix, forcedOutChannels, dsp.DialogBoostDb) ||
+                 resampler.ShouldFlushStagedForPts(frameStartMs)))
+            {
+                var (fbuf, fbytes, fsamples, fpts, fend) = resampler.FlushStagedAndPack(dsp);
+                if (fbytes > 0 && fsamples > 0)
+                {
+                    onPcm(fbuf, fbytes, fsamples, fpts, fend);
+                    emitted = true;
+                }
+            }
+
+            resampler.Configure(sr, fmt, layout, ch, stereoDownmix, forcedOutChannels, dsp.DialogBoostDb);
 
             int bps = BytesPerSample(fmt);
             bool planar = IsPlanar(fmt);
@@ -641,13 +746,29 @@ namespace VetroAudioBridge
                 inPtrs[0] = *(IntPtr*)extData + (start * ch * bps);
             }
 
-            var (buf, bytes, outSamples) = resampler.ConvertAndPack(inPtrs, keep, gainDb);
-            if (bytes > 0 && outSamples > 0)
+            if (minBatchSamples > 0)
             {
-                onPcm(buf, bytes, outSamples, frameStartMs, frameStartMs + frameDurMs);
+                resampler.ConvertAndStage(inPtrs, keep, frameStartMs, frameDurMs);
+                if (resampler.StagedSamples >= minBatchSamples)
+                {
+                    int emitCount = (resampler.StagedSamples / minBatchSamples) * minBatchSamples;
+                    var (buf, bytes, outSamples, pts, endPts) = resampler.PackStaged(emitCount, dsp);
+                    if (bytes > 0 && outSamples > 0)
+                    {
+                        onPcm(buf, bytes, outSamples, pts, endPts);
+                        emitted = true;
+                    }
+                }
+                return emitted;
+            }
+
+            var (pbuf, pbytes, poutSamples) = resampler.ConvertAndPack(inPtrs, keep, dsp);
+            if (pbytes > 0 && poutSamples > 0)
+            {
+                onPcm(pbuf, pbytes, poutSamples, frameStartMs, frameStartMs + frameDurMs);
                 return true;
             }
-            return false;
+            return emitted;
         }
 
         private static int CountBits(ulong v)
@@ -707,6 +828,31 @@ namespace VetroAudioBridge
         }
 
         public void CancelNetwork() => _httpAvio?.Cancel();
+
+        public object GetDebugInfo()
+        {
+            var allTracks = new List<object>(_tracks.Count);
+            foreach (var t in _tracks)
+            {
+                allTracks.Add(PlaybackSession.FormatTrack(t));
+            }
+            return new
+            {
+                useLib55 = _useLib55,
+                tracksCount = _tracks.Count,
+                activeTrack = _activeTrack != null ? PlaybackSession.FormatTrack(_activeTrack) : null,
+                allTracks,
+                decodedPacketCount = _decodedPacketCount,
+                decodedFrameCount = _decodedFrameCount,
+                decodeErrorCount = _decodeErrorCount,
+                lastDecodeErrorRc = _lastDecodeErrorRc,
+                emptyFrameCount = _emptyFrameCount,
+                skippedPreRollPackets = _skippedPreRollPackets,
+                midStreamFormatChanges = _midStreamFormatChanges,
+                firstRawFrame = _firstRawFrameInfo,
+                http = _httpAvio?.GetDebugInfo()
+            };
+        }
 
         public void Dispose()
         {

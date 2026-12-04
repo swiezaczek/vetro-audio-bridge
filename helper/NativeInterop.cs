@@ -541,7 +541,7 @@ namespace VetroAudioBridge
             bool dec1Ok = false;
             try
             {
-                string mixerOut = AlsaControl.RunAmixer("cget numid=92", out int exitCode);
+                string mixerOut = AlsaControl.RunAmixerArgs(out int exitCode, "cget", "name=main out source select");
                 dec1Ok = exitCode == 0 && mixerOut.Contains("MULTIMEDIA DEC1");
             }
             catch (Exception ex)

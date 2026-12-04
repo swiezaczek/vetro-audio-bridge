@@ -19,6 +19,7 @@ namespace VetroAudioBridge
 
         private PlaybackSession? _session;
         private PlaybackSession? _openingSession;
+        private object? _lastSessionDebugSummary;
         private long _openGeneration;
         private long _lastActivityTickMs = Environment.TickCount64;
         private TcpListener? _listener;
@@ -84,11 +85,19 @@ namespace VetroAudioBridge
             {
                 if (_session != null)
                 {
-                    long idleSessionMs = now - _session.LastActivityTickMs;
-                    // 8s heartbeat watchdog while playing (stops & restores ALSA if client crashed/exited)
-                    if (idleSessionMs > 8500)
+                    if (!_session.HasActiveControlOp)
                     {
-                        StopActiveSessionLocked();
+                        long idleSessionMs = now - _session.LastActivityTickMs;
+                        // 12s heartbeat watchdog while playing (stops & restores ALSA if client crashed/exited)
+                        if (idleSessionMs > 12000)
+                        {
+                            DebugLog.RecordEvent("watchdog", "daemon_session_expired", new
+                            {
+                                idleSessionMs,
+                                hasActiveControlOp = _session.HasActiveControlOp
+                            }, _session.SessionId);
+                            StopActiveSessionLocked();
+                        }
                     }
                 }
                 else
@@ -120,8 +129,10 @@ namespace VetroAudioBridge
         {
             if (_session != null)
             {
-                try { _session.Dispose(); } catch { }
+                var dying = _session;
                 _session = null;
+                try { dying.Dispose(); } catch { }
+                _lastSessionDebugSummary = dying.LastDebugSummary;
             }
             else if (forceAlsaRestore || AlsaControl.IsRouteActive)
             {
@@ -139,11 +150,18 @@ namespace VetroAudioBridge
                 try
                 {
                     using var stream = client.GetStream();
-                    var (method, path, bodyText) = ReadHttpRequest(stream);
+                    var (method, path, query, bodyText) = ReadHttpRequest(stream);
                     if (string.IsNullOrEmpty(method)) return;
 
                     Volatile.Write(ref _lastActivityTickMs, Environment.TickCount64);
-                    var (status, jsonObj) = Dispatch(method, path, bodyText);
+                    long t0 = Environment.TickCount64;
+                    var (status, jsonObj) = Dispatch(method, path, query, bodyText);
+                    long elapsedMs = Math.Max(0L, Environment.TickCount64 - t0);
+                    if (path != "/internal/health" && path != "/internal/debug/snapshot" &&
+                        (path != "/internal/session/sync" || DebugLog.IsDebugEnabled || status != 200))
+                    {
+                        DebugLog.RecordEvent("ipc", path, new { method, status, ms = elapsedMs }, verboseOnly: path == "/internal/session/sync");
+                    }
                     WriteJsonResponse(stream, status, jsonObj);
                 }
                 catch (Exception ex)
@@ -158,7 +176,7 @@ namespace VetroAudioBridge
             }
         }
 
-        private (int status, object body) Dispatch(string method, string path, string bodyText)
+        private (int status, object body) Dispatch(string method, string path, string query, string bodyText)
         {
             JsonElement json = default;
             bool hasJson = false;
@@ -176,11 +194,12 @@ namespace VetroAudioBridge
                 {
                     active = _session?.BuildStatus();
                 }
+                bool probeAlsa = !string.IsNullOrEmpty(query) && query.Contains("alsa=1", StringComparison.OrdinalIgnoreCase);
                 return (200, new
                 {
                     ok = true,
                     pid = Environment.ProcessId,
-                    alsa = AlsaControl.ReadStatus(),
+                    alsa = probeAlsa ? AlsaControl.ReadStatusCached(10000) : AlsaControl.GetCachedStatus(),
                     activeSession = active
                 });
             }
@@ -211,6 +230,9 @@ namespace VetroAudioBridge
                 bool paused = GetBool(json, "paused") ?? false;
                 double gainDb = GetDouble(json, "gainDb") ?? 0.0;
                 double gainTrimDb = GetDouble(json, "gainTrimDb") ?? 0.0;
+                double dialogBoostDb = GetDouble(json, "dialogBoostDb") ?? 0.0;
+                string? nightMode = GetString(json, "nightMode");
+                string? earcDspMode = GetString(json, "earcDspMode");
                 string? outputMode = GetString(json, "outputMode");
                 int avOffsetMs = GetInt(json, "avOffsetMs") ?? 0;
 
@@ -229,7 +251,7 @@ namespace VetroAudioBridge
                 object res;
                 try
                 {
-                    res = s.Open(url, headers, streamIndex, audioOrdinal, startPos, paused, gainDb, outputMode, avOffsetMs, gainTrimDb);
+                    res = s.Open(url, headers, streamIndex, audioOrdinal, startPos, paused, gainDb, outputMode, avOffsetMs, gainTrimDb, dialogBoostDb, nightMode, earcDspMode);
                 }
                 catch
                 {
@@ -289,7 +311,13 @@ namespace VetroAudioBridge
             {
                 var s = RequireSession(GetString(json, "sessionId"));
                 if (s == null) return (404, new { ok = false, error = "No matching session" });
-                return (200, s.UpdateConfig(GetString(json, "outputMode"), GetInt(json, "avOffsetMs"), GetDouble(json, "gainTrimDb")));
+                return (200, s.UpdateConfig(
+                    GetString(json, "outputMode"),
+                    GetInt(json, "avOffsetMs"),
+                    GetDouble(json, "gainTrimDb"),
+                    GetDouble(json, "dialogBoostDb"),
+                    GetString(json, "nightMode"),
+                    GetString(json, "earcDspMode")));
             }
 
             if (method == "POST" && path == "/internal/session/sync")
@@ -327,9 +355,61 @@ namespace VetroAudioBridge
                 return (200, new { ok = true, alsaRestored = true, alsa = AlsaControl.ReadStatus() });
             }
 
+            if (method == "POST" && path == "/internal/debug")
+            {
+                bool? en = hasJson ? GetBool(json, "enabled") : null;
+                if (!en.HasValue) return (400, new { ok = false, error = "Missing boolean enabled" });
+                DebugLog.SetDebugEnabled(en.Value);
+                return (200, new { ok = true, debugEnabled = DebugLog.IsDebugEnabled });
+            }
+
+            if (method == "GET" && path == "/internal/debug/snapshot")
+            {
+                object? activeSummary = null;
+                object? lastSummary = null;
+                lock (_sessionLock)
+                {
+                    activeSummary = _session?.BuildDebugSummary("ipc-snapshot");
+                    lastSummary = _lastSessionDebugSummary;
+                }
+                return (200, new
+                {
+                    ok = true,
+                    pid = Environment.ProcessId,
+                    intPtrSize = IntPtr.Size,
+                    debugEnabled = DebugLog.IsDebugEnabled,
+                    utcIso = DateTime.UtcNow.ToString("O"),
+                    uptimeSec = DebugLog.ReadProcUptimeSec(),
+                    alsa = AlsaControl.GetDebugSummary(),
+                    activeSession = activeSummary,
+                    lastSession = lastSummary,
+                    events = DebugLog.GetRecentEvents(400)
+                });
+            }
+
+            if (method == "POST" && path == "/internal/debug/mark")
+            {
+                string? label = hasJson ? GetString(json, "label") : null;
+                PlaybackSession? s;
+                lock (_sessionLock) { s = _session; }
+                object snap = s != null
+                    ? s.CaptureManualLiveSnapshot(label)
+                    : new
+                    {
+                        tag = string.IsNullOrWhiteSpace(label) ? "MANUAL_IDLE" : label.Trim(),
+                        tsUtc = DateTime.UtcNow.ToString("O"),
+                        uptimeSec = DebugLog.ReadProcUptimeSec(),
+                        alsa = AlsaControl.CapturePlaybackDiagnosticSnapshot(string.IsNullOrWhiteSpace(label) ? "MANUAL_IDLE" : label.Trim()),
+                        dmesg = DebugLog.CaptureKernelAudioDmesg(120)
+                    };
+                return (200, new { ok = true, snapshot = snap });
+            }
+
             if (method == "POST" && path == "/internal/shutdown")
             {
+                DebugLog.RecordEvent("daemon", "shutdown_requested");
                 StopActiveSession();
+                DebugLog.Flush();
                 _shutdownCts.Cancel();
                 return (200, new { ok = true, shuttingDown = true });
             }
@@ -347,33 +427,46 @@ namespace VetroAudioBridge
             }
         }
 
-        private static (string method, string path, string body) ReadHttpRequest(NetworkStream stream)
+        internal static (string method, string path, string query, string body) ReadHttpRequest(Stream stream)
         {
-            var headerBytes = new List<byte>(512);
-            int b;
-            while ((b = stream.ReadByte()) >= 0)
-            {
-                headerBytes.Add((byte)b);
-                int n = headerBytes.Count;
-                if (n >= 4 &&
-                    headerBytes[n - 4] == '\r' && headerBytes[n - 3] == '\n' &&
-                    headerBytes[n - 2] == '\r' && headerBytes[n - 1] == '\n')
-                {
-                    break;
-                }
-                if (n > 32768) throw new InvalidDataException("Headers too large");
-            }
-            if (headerBytes.Count == 0) return ("", "", "");
+            byte[] tmp = new byte[4096];
+            using var rawBuf = new MemoryStream(512);
+            int headerEnd = -1;
+            int totalRead = 0;
 
-            string headerText = Encoding.ASCII.GetString(headerBytes.ToArray());
+            while (headerEnd < 0)
+            {
+                int n = stream.Read(tmp, 0, tmp.Length);
+                if (n <= 0) break;
+                rawBuf.Write(tmp, 0, n);
+                totalRead += n;
+                if (totalRead > 32768 + 1048576) throw new InvalidDataException("Request too large");
+
+                byte[] arr = rawBuf.GetBuffer();
+                int scanStart = Math.Max(0, totalRead - n - 3);
+                for (int i = scanStart; i <= totalRead - 4; i++)
+                {
+                    if (arr[i] == '\r' && arr[i + 1] == '\n' && arr[i + 2] == '\r' && arr[i + 3] == '\n')
+                    {
+                        headerEnd = i + 4;
+                        break;
+                    }
+                }
+                if (headerEnd < 0 && totalRead > 32768) throw new InvalidDataException("Headers too large");
+            }
+            if (totalRead == 0 || headerEnd < 0) return ("", "", "", "");
+
+            byte[] allBytes = rawBuf.GetBuffer();
+            string headerText = Encoding.ASCII.GetString(allBytes, 0, headerEnd);
             string[] lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
-            if (lines.Length == 0) return ("", "", "");
+            if (lines.Length == 0) return ("", "", "", "");
 
             string[] reqParts = lines[0].Split(' ');
             string method = reqParts.Length > 0 ? reqParts[0].ToUpperInvariant() : "";
             string rawPath = reqParts.Length > 1 ? reqParts[1] : "/";
             int q = rawPath.IndexOf('?');
             string path = q >= 0 ? rawPath.Substring(0, q) : rawPath;
+            string query = q >= 0 ? rawPath.Substring(q + 1) : "";
 
             int contentLength = 0;
             for (int i = 1; i < lines.Length; i++)
@@ -390,7 +483,12 @@ namespace VetroAudioBridge
             {
                 if (contentLength > 1048576) throw new InvalidDataException("Body too large");
                 byte[] buf = new byte[contentLength];
-                int read = 0;
+                int alreadyHave = Math.Min(contentLength, totalRead - headerEnd);
+                if (alreadyHave > 0)
+                {
+                    Buffer.BlockCopy(allBytes, headerEnd, buf, 0, alreadyHave);
+                }
+                int read = alreadyHave;
                 while (read < contentLength)
                 {
                     int n = stream.Read(buf, read, contentLength - read);
@@ -399,7 +497,7 @@ namespace VetroAudioBridge
                 }
                 body = Encoding.UTF8.GetString(buf, 0, read);
             }
-            return (method, path, body);
+            return (method, path, query, body);
         }
 
         private static void WriteJsonResponse(NetworkStream stream, int status, object obj)

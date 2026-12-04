@@ -78,6 +78,44 @@ namespace VetroAudioBridge
 
         private long _bytesRead;
         private long _requestCount;
+        private volatile int _lastHttpStatus;
+        private volatile string? _lastNetworkError;
+        private int _stallReconnectCount;
+        private int _errorReconnectCount;
+        private int _minRingBytesObserved = int.MaxValue;
+        private long _throughputWindowStartMs = Environment.TickCount64;
+        private long _throughputWindowBytes;
+        private double _recentThroughputMbps;
+
+        public object GetDebugInfo()
+        {
+            int curBufKB;
+            int minBufKB;
+            bool ringEof;
+            lock (_ringLock)
+            {
+                curBufKB = _ringCount / 1024;
+                minBufKB = _minRingBytesObserved == int.MaxValue ? curBufKB : (_minRingBytesObserved / 1024);
+                ringEof = _ringEof;
+            }
+            return new
+            {
+                urlFingerprint = DebugLog.RedactUrlFingerprint(_url),
+                supportsRanges = _supportsRanges,
+                totalLength = _totalLength,
+                bytesRead = BytesRead,
+                requestCount = RequestCount,
+                bufferedKB = curBufKB,
+                minRingKB = minBufKB,
+                isRingEof = ringEof,
+                redirectedCrossHost = _redirectedCrossHost,
+                lastHttpStatus = _lastHttpStatus,
+                stallReconnectCount = _stallReconnectCount,
+                errorReconnectCount = _errorReconnectCount,
+                recentThroughputMbps = Math.Round(_recentThroughputMbps, 2),
+                lastNetworkError = _lastNetworkError
+            };
+        }
 
         public void EnableStreaming()
         {
@@ -220,6 +258,7 @@ namespace VetroAudioBridge
             {
                 UpdateEffectiveUrl(resp);
             }
+            _lastHttpStatus = (int)resp.StatusCode;
             return resp;
         }
 
@@ -576,6 +615,9 @@ namespace VetroAudioBridge
                                 if (Volatile.Read(ref inRead) == 1 &&
                                     (Environment.TickCount64 - Volatile.Read(ref lastIoTickMs)) > stallLimitMs)
                                 {
+                                    Interlocked.Increment(ref _stallReconnectCount);
+                                    _lastNetworkError = "Streaming read stall >" + stallLimitMs + "ms";
+                                    DebugLog.RecordEvent("http", "stall_reconnect", new { pos = streamPos, stallLimitMs });
                                     try { localStream.Dispose(); } catch { }
                                     try { localResp.Dispose(); } catch { }
                                 }
@@ -627,6 +669,15 @@ namespace VetroAudioBridge
                         {
                             consecutiveErrors = 0;
                             Interlocked.Add(ref _bytesRead, filled);
+                            _throughputWindowBytes += filled;
+                            long tpNow = Environment.TickCount64;
+                            long tpDt = tpNow - _throughputWindowStartMs;
+                            if (tpDt >= 1000)
+                            {
+                                _recentThroughputMbps = (_throughputWindowBytes * 8.0) / (tpDt * 1000.0);
+                                _throughputWindowStartMs = tpNow;
+                                _throughputWindowBytes = 0;
+                            }
                             streamPos += filled;
                             bytesSincePace += filled;
                             bool shouldPace = false;
@@ -714,11 +765,14 @@ namespace VetroAudioBridge
                     {
                         return;
                     }
-                    catch
+                    catch (Exception ex)
                     {
                         CloseCurrentStream();
 
                         if (ct.IsCancellationRequested) return;
+                        Interlocked.Increment(ref _errorReconnectCount);
+                        _lastNetworkError = ex.GetType().Name + ": " + DebugLog.RedactString(ex.Message);
+                        DebugLog.RecordEvent("http", "ring_error", new { consecutiveErrors = consecutiveErrors + 1, error = _lastNetworkError, pos = streamPos });
                         consecutiveErrors++;
                         if (consecutiveErrors > 5)
                         {
@@ -805,6 +859,7 @@ namespace VetroAudioBridge
                     }
                     _ringRead = (_ringRead + n) % RingCapacity;
                     _ringCount -= n;
+                    if (_ringCount < _minRingBytesObserved) _minRingBytesObserved = _ringCount;
                     _ringStartPos += n;
                     copied = n;
                     Monitor.PulseAll(_ringLock);
@@ -867,8 +922,9 @@ namespace VetroAudioBridge
             {
                 return NativeInterop.AVERROR_EOF;
             }
-            catch
+            catch (Exception ex)
             {
+                _lastNetworkError = ex.GetType().Name + ": " + DebugLog.RedactString(ex.Message);
                 return AverrorEio;
             }
         }

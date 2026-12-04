@@ -12,8 +12,10 @@ var pluginHost = require(process.env.VETRO_PLUGIN_HOST || 'e:/VETRO/app/service/
 var addressLib = require('./address.js');
 var alsaLib = require('./alsa.js');
 var daemonLib = require('./daemon.js');
+var debugExport = require('./debug-export.js');
 var httpApiLib = require('./http-api.js');
 var createPlugin = require('./index.js');
+var uiLib = require('./ui.js');
 var pack = require('./pack.cjs');
 
 function stripStringsAndComments(code) {
@@ -109,12 +111,136 @@ function httpJson(port, method, reqPath, bodyObj, headers) {
 }
 
 function run() {
-    // 1. Strict ES5 across all Shard JS files
-    var jsFiles = ['index.js', 'address.js', 'alsa.js', 'daemon.js', 'http-api.js', 'ui.js'];
+    // 1. Strict ES5 across all Shard JS files + ui.js inline script syntax & controls check
+    var jsFiles = ['index.js', 'address.js', 'alsa.js', 'daemon.js', 'debug-export.js', 'http-api.js', 'ui.js'];
     for (var i = 0; i < jsFiles.length; i++) {
         checkStrictEs5File(path.join(__dirname, jsFiles[i]));
     }
-    console.log('PASS [unit] Strict ES5 syntax check:', jsFiles.join(', '));
+    var scriptMatch = uiLib.PAGE.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch && scriptMatch[1], 'ui.js must include inline script');
+    new vm.Script(scriptMatch[1], { filename: 'ui.js:inline-script' });
+    assert.ok(uiLib.PAGE.indexOf('id="p_standard"') >= 0 && uiLib.PAGE.indexOf('id="p_cinema"') >= 0 &&
+        uiLib.PAGE.indexOf('id="p_night"') >= 0 && uiLib.PAGE.indexOf('id="p_bitexact"') >= 0 &&
+        uiLib.PAGE.indexOf('id="p_dialog_extra"') >= 0 && uiLib.PAGE.indexOf('id="p_dialog"') < 0 &&
+        uiLib.PAGE.indexOf('id="p_boost"') < 0,
+        'ui.js must include 4 dynamic presets and Dialog +3 dB speech toggle');
+    assert.ok(uiLib.PAGE.indexOf('id="debugMode"') >= 0 && uiLib.PAGE.indexOf('id="dbgExport"') >= 0 &&
+        uiLib.PAGE.indexOf('id="dbgSnap"') >= 0 && uiLib.PAGE.indexOf('id="dbgOut"') >= 0 &&
+        uiLib.PAGE.indexOf('id="dbgCopyUrl"') >= 0,
+        'ui.js must include Full Debug & Log Export controls');
+    assert.ok(uiLib.PAGE.indexOf('-10 dB (0 dB gain)') >= 0,
+        'ui.js must not claim Bit-Exact for -10 dB when Dialog Boost / Night Mode are active');
+
+    // 1b. Execute ui.js inline script in a lightweight mock DOM to verify real clicks, sync, dirty guards & error recovery
+    var uiElements = {};
+    var uiIds = [
+        'enabled', 'p_standard', 'p_cinema', 'p_night', 'p_bitexact', 'p_dialog_extra',
+        'outputMode', 'gainTrimDb', 'gainTrimVal', 'dialogBoostDb', 'nightMode', 'earcDspMode',
+        'avOffsetMs', 'idleTimeoutSec', 'saveCfg', 'refresh', 'platCheck', 'restoreAlsa', 'msg',
+        's_en', 's_ep', 's_pl', 's_dm', 's_tr', 's_of', 's_dsp', 's_sy', 's_al', 's_er', 'logs',
+        'debugMode', 'debugBadge', 'dbgSetup', 'dbgSymptom', 'dbgSnap', 'dbgExport', 'dbgCopy',
+        'dbgSelect', 'dbgCopyUrl', 'dbgClear', 'dbgAnomalies', 'dbgMeta', 'dbgUrl', 'dbgOut'
+    ];
+    for (var uiIdx = 0; uiIdx < uiIds.length; uiIdx++) {
+        (function (id) {
+            var attrs = {};
+            uiElements[id] = {
+                id: id,
+                value: '',
+                checked: false,
+                className: '',
+                textContent: '',
+                setAttribute: function (k, v) { attrs[k] = String(v); },
+                getAttribute: function (k) { return attrs[k]; }
+            };
+        })(uiIds[uiIdx]);
+    }
+    var uiServerCfg = {
+        enabled: true,
+        outputMode: 'auto-mch',
+        avOffsetMs: 0,
+        gainTrimDb: 0,
+        dialogBoostDb: 0,
+        nightMode: 'off',
+        earcDspMode: 'bit-exact',
+        idleTimeoutSec: 60,
+        port: 8103
+    };
+    var uiFetchLog = [];
+    var uiFailNextConfig = false;
+    var uiMockSession = null;
+    function uiMakeStatus() {
+        return {
+            ok: true,
+            enabled: uiServerCfg.enabled,
+            listening: true,
+            host: '127.0.0.1',
+            port: 8103,
+            mode: 'loopback',
+            platformReport: { supported: true },
+            daemonRunning: Boolean(uiMockSession),
+            activeSession: uiMockSession,
+            lastAlsa: { sourceSelect: '12', mainOutMute: 'on', earcEnabled: 'off', arcEnabled: 'off', spdifFormat: 'PCM', passThrough: 'off' },
+            lastError: null,
+            logs: [],
+            config: JSON.parse(JSON.stringify(uiServerCfg))
+        };
+    }
+    var uiSandbox = {
+        document: {
+            getElementById: function (id) {
+                assert.ok(uiElements[id], 'ui.js referenced unknown element #' + id);
+                return uiElements[id];
+            },
+            execCommand: function () { return true; }
+        },
+        location: { href: 'http://127.0.0.1:8099/plugins/audio-bridge/s/0123456789abcdef0123456789abcdef/api/ui' },
+        setInterval: function () { return 1; },
+        fetch: function (url, opts) {
+            uiFetchLog.push({ url: url, opts: opts });
+            if (url === 'status') {
+                return Promise.resolve({ json: function () { return Promise.resolve(uiMakeStatus()); } });
+            }
+            if (url === 'config') {
+                var body = JSON.parse((opts && opts.body) || '{}');
+                if (uiFailNextConfig === 'network') {
+                    uiFailNextConfig = false;
+                    return Promise.reject(new Error('network down'));
+                }
+                if (uiFailNextConfig === '502') {
+                    uiFailNextConfig = false;
+                    return Promise.resolve({ json: function () { return Promise.resolve({ ok: false, error: 'Daemon busy', status: uiMakeStatus() }); } });
+                }
+                var ks = Object.keys(body);
+                for (var ki = 0; ki < ks.length; ki++) uiServerCfg[ks[ki]] = body[ks[ki]];
+                return Promise.resolve({ json: function () { return Promise.resolve({ ok: true, status: uiMakeStatus() }); } });
+            }
+            if (url === 'debug/mode') {
+                var dbgBody = JSON.parse((opts && opts.body) || '{}');
+                uiServerCfg.debugMode = Boolean(dbgBody.enabled);
+                uiServerCfg.debugRemainingSec = uiServerCfg.debugMode ? 14400 : 0;
+                return Promise.resolve({ json: function () { return Promise.resolve({ ok: true, debugMode: uiServerCfg.debugMode, status: uiMakeStatus() }); } });
+            }
+            if (url === 'debug/export') {
+                return Promise.resolve({
+                    json: function () {
+                        return Promise.resolve({
+                            ok: true,
+                            filename: 'audio-bridge-debug-test.txt',
+                            bytes: 2048,
+                            sha256: 'deadbeef',
+                            anomalies: [{ severity: 'WARN', code: 'TEST', message: 'sample' }],
+                            reportText: '# Mock Report\n=== END OF AUDIO BRIDGE DEBUG REPORT ===',
+                            status: uiMakeStatus()
+                        });
+                    }
+                });
+            }
+            return Promise.resolve({ json: function () { return Promise.resolve({ ok: true, status: uiMakeStatus() }); } });
+        }
+    };
+    vm.runInNewContext(scriptMatch[1], uiSandbox, { filename: 'ui.js:dom-test' });
+    console.log('PASS [unit] Strict ES5 syntax check + ui.js script check:', jsFiles.join(', '));
 
     // 2. Pack & pluginHost.checkBundle
     var packRes = pack.buildBundle(__dirname);
@@ -142,11 +268,27 @@ function run() {
     console.log('PASS [unit] address.js local/LAN/Host checks');
 
     // 4. alsa.js tests
-    assert.ok(alsaLib.restoreCommand().indexOf('numid=37 on') >= 0);
-    assert.ok(alsaLib.restoreCommand().indexOf('numid=40 0') >= 0);
-    assert.ok(alsaLib.restoreIfDec1Command().indexOf('values=11') >= 0, 'restoreIfDec1Command must guard on DEC1 (11)');
-    var parsedAlsa = alsaLib.parseStatus('; type=ENUMERATED,access=rw------,values=1,items=13\n  : values=11\n===ALSA_SEP===\n; type=BOOLEAN,access=rw------,values=1\n  : values=off\n===ALSA_SEP===\n; type=ENUMERATED,access=rw------,values=1\n  : values=0\n');
-    assert.deepStrictEqual(parsedAlsa, { sourceSelect: '11', mainOutMute: 'off', disconnect: '0' });
+    assert.ok(alsaLib.restoreCommand().indexOf('name=main out mute') >= 0);
+    assert.ok(alsaLib.restoreCommand().indexOf('name=main out source disconnect') >= 0);
+    assert.ok(alsaLib.restoreIfDec1Command().indexOf('MULTIMEDIA DEC1') >= 0, 'restoreIfDec1Command must guard on MULTIMEDIA DEC1');
+    var parsedAlsa = alsaLib.parseStatus(
+        '; type=ENUMERATED,access=rw------,values=1,items=13\n  ; Item #11 \'MULTIMEDIA DEC1\'\n  : values=11\n===ALSA_SEP===\n' +
+        '; type=BOOLEAN,access=rw------,values=1\n  : values=off\n===ALSA_SEP===\n' +
+        '; type=ENUMERATED,access=rw------,values=1\n  : values=0\n===ALSA_SEP===\n' +
+        '; type=BOOLEAN,access=rw------,values=1\n  : values=on\n===ALSA_SEP===\n' +
+        '; type=BOOLEAN,access=rw------,values=1\n  : values=off\n===ALSA_SEP===\n' +
+        '; type=ENUMERATED,access=rw------,values=1,items=8\n  ; Item #3 \'PCM\'\n  ; Item #7 \'MCH PCM\'\n  : values=7\n===ALSA_SEP===\n' +
+        '; type=BOOLEAN,access=rw------,values=1\n  : values=off\n'
+    );
+    assert.deepStrictEqual(parsedAlsa, {
+        sourceSelect: '11',
+        mainOutMute: 'off',
+        disconnect: '0',
+        earcEnabled: 'on',
+        arcEnabled: 'off',
+        spdifFormat: 'MCH PCM',
+        passThrough: 'off'
+    });
     console.log('PASS [unit] alsa.js command & parser');
 
     // 5. http-api.js LAN 403 + /health zero-daemon + routing tests
@@ -310,11 +452,68 @@ function run() {
                 assert.strictEqual(rStop.body.daemonWasStopped, true);
                 assert.strictEqual(idleExecs.length, 1, 'stopSession restores ALSA conditionally when daemon is down');
                 assert.ok(idleExecs[0].indexOf('systemd-run') < 0, 'stopSession must NEVER launch systemd-run');
-                assert.ok(idleExecs[0].indexOf('values=11') >= 0, 'stopSession must guard ALSA restore on DEC1');
+                assert.ok(idleExecs[0].indexOf('MULTIMEDIA DEC1') >= 0 && idleExecs[0].indexOf('values=') >= 0, 'stopSession must guard ALSA restore on DEC1');
             }).then(function () {
 
-            // 7. index.js lifecycle + Control Center card limits
-            var savedCfg = { port: 0, enabled: true };
+            // 7. index.js lifecycle + Control Center 5-row card & Vetro ChoiceCard invariants
+            function assertValidVetroCard(card, ctxLabel) {
+                assert.ok(card && Array.isArray(card.rows) && card.rows.length >= 1 && card.rows.length <= 7, ctxLabel + ': row count 1..7');
+                var tickedCount = 0;
+                for (var ri = 0; ri < card.rows.length; ri++) {
+                    var row = card.rows[ri];
+                    assert.ok(typeof row.id === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(row.id), ctxLabel + ': valid row id ' + row.id);
+                    assert.ok(typeof row.label === 'string' && row.label.length > 0 && row.label.length <= 40, ctxLabel + ': valid label');
+                    var val = row.value ? String(row.value) : '';
+                    assert.ok(val.length <= 24, ctxLabel + ': value <= 24');
+                    var rendered = val ? (row.label + ' \u00b7 ' + val) : row.label;
+                    assert.ok(rendered.length <= 24, ctxLabel + ': rendered row "' + rendered + '" must be <= 24 chars (got ' + rendered.length + ')');
+                    if (row.id === 'dialog-extra') {
+                        assert.strictEqual(row.ticked, false, ctxLabel + ': dialog-extra MUST always have ticked:false so OK always toggles');
+                    }
+                    if (row.ticked) tickedCount++;
+                }
+                assert.ok(tickedCount <= 1, ctxLabel + ': at most ONE row may have ticked:true (got ' + tickedCount + ')');
+                assert.ok(typeof card.note === 'string' && card.note.length <= 20, ctxLabel + ': note "' + card.note + '" must be <= 20 chars');
+            }
+            function simulateVetroOk(pl, rowId) {
+                var c = pl.card();
+                assertValidVetroCard(c, 'before OK(' + rowId + ')');
+                var target = null;
+                for (var ri = 0; ri < c.rows.length; ri++) {
+                    if (c.rows[ri].id === rowId) { target = c.rows[ri]; break; }
+                }
+                assert.ok(target, 'row ' + rowId + ' must exist in card()');
+                assert.strictEqual(target.ticked, false, 'Vetro ChoiceCard ignores OK on ticked:true row ' + rowId);
+                return pl.cardSelect(rowId);
+            }
+            function postPluginRoute(pl, sub, bodyObj) {
+                return new Promise(function (resolve) {
+                    var statusCode = 200;
+                    var fakeRes = {
+                        headersSent: false,
+                        writeHead: function (code) { statusCode = code; },
+                        end: function (txt) { resolve({ status: statusCode, body: JSON.parse(txt) }); }
+                    };
+                    var fakeReq = {
+                        method: 'POST',
+                        on: function (ev, cb) {
+                            if (ev === 'data') cb(Buffer.from(JSON.stringify(bodyObj), 'utf8'));
+                            if (ev === 'end') cb();
+                            return fakeReq;
+                        }
+                    };
+                    assert.strictEqual(pl.route(fakeReq, fakeRes, sub), true);
+                });
+            }
+
+            var probeSrvCard = http.createServer();
+            return new Promise(function (resolve) {
+                probeSrvCard.listen(0, '127.0.0.1', function () {
+                    var pCard = probeSrvCard.address().port;
+                    probeSrvCard.close(function () { resolve(pCard); });
+                });
+            }).then(function (freePortCard) {
+            var savedCfg = { port: freePortCard, enabled: true };
             var plugin = createPlugin({
                 dir: tmpDir,
                 config: {
@@ -332,36 +531,400 @@ function run() {
             });
             return plugin.start().then(function () {
                 assert.strictEqual(plugin.status().config.gainTrimDb, 0, 'default gainTrimDb is 0 dB (Standard)');
+                assert.strictEqual(plugin.status().config.dialogBoostDb, 0);
+                assert.strictEqual(plugin.status().config.nightMode, 'off');
+                assert.strictEqual(plugin.status().config.earcDspMode, 'bit-exact');
                 var card = plugin.card();
-                assert.ok(card && Array.isArray(card.rows) && card.rows.length === 4);
-                assert.strictEqual(card.rows[2].value, '0 dB (Standard)');
-                for (var r = 0; r < card.rows.length; r++) {
-                    assert.ok(card.rows[r].label.length <= 40);
-                    assert.ok(String(card.rows[r].value).length <= 24);
-                }
-                assert.ok(String(card.note).length <= 80);
-                return plugin.cardSelect('output-mode');
-            }).then(function () {
-                assert.strictEqual(savedCfg.outputMode, 'stereo-downmix');
-                return plugin.cardSelect('pcm-gain');
-            }).then(function () {
-                assert.strictEqual(savedCfg.gainTrimDb, 3);
-                return plugin.cardSelect('pcm-gain');
-            }).then(function () {
-                assert.strictEqual(savedCfg.gainTrimDb, 6);
-                return plugin.cardSelect('pcm-gain');
-            }).then(function () {
+                assertValidVetroCard(card, 'initial');
+                assert.strictEqual(card.rows.length, 5, 'enabled card must have 4 dynamic presets + Dialog +3 dB');
+                assert.deepStrictEqual(
+                    card.rows.map(function (r) { return r.id; }),
+                    ['preset-standard', 'preset-cinema', 'preset-night', 'preset-bit-exact', 'dialog-extra']
+                );
+                assert.strictEqual(card.rows[0].ticked, true, 'Standard is ticked by default');
+                assert.strictEqual(card.rows[4].value, 'Off');
+                assert.strictEqual(card.note, 'Ready');
+
+                // Toggle Dialog +3 dB ON while Standard is active -> Standard stays ticked, dialogBoostDb=3, gainTrimDb stays 0
+                return simulateVetroOk(plugin, 'dialog-extra');
+            }).then(function (res) {
+                assert.strictEqual(res.ok, true);
+                assert.strictEqual(savedCfg.gainTrimDb, undefined, 'dialog-extra must not touch global gainTrimDb');
+                assert.strictEqual(plugin.status().config.gainTrimDb, 0);
+                assert.strictEqual(savedCfg.dialogBoostDb, 3);
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Standard + Dialog +3 dB');
+                assert.strictEqual(c.rows[0].ticked, true, 'Standard remains ticked with Dialog +3 dB ON');
+                assert.strictEqual(c.rows[4].value, '+3 dB');
+                assert.strictEqual(c.note, 'Ready');
+
+                // Switch Standard -> Cinema while Dialog +3 dB is ON -> preserves +3 dB extra speech (dialogBoostDb=6, Light DRC)!
+                return simulateVetroOk(plugin, 'preset-cinema');
+            }).then(function (res) {
+                assert.strictEqual(res.ok, true);
+                assert.strictEqual(savedCfg.gainTrimDb, 0);
+                assert.strictEqual(savedCfg.dialogBoostDb, 6);
+                assert.strictEqual(savedCfg.nightMode, 'light');
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Cinema + Dialog +3 dB');
+                assert.strictEqual(c.rows[1].ticked, true, 'Cinema is ticked');
+                assert.strictEqual(c.rows[4].value, '+6 dB', 'Dialog +3 dB preserved across Cinema (+6 dB total)');
+
+                // Switch Cinema -> Night while Dialog +3 dB is ON -> preserves +3 dB extra speech (dialogBoostDb=6, Strong DRC)!
+                return simulateVetroOk(plugin, 'preset-night');
+            }).then(function (res) {
+                assert.strictEqual(res.ok, true);
+                assert.strictEqual(savedCfg.gainTrimDb, 0);
+                assert.strictEqual(savedCfg.dialogBoostDb, 6);
+                assert.strictEqual(savedCfg.nightMode, 'strong');
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Night + Dialog +3 dB');
+                assert.strictEqual(c.rows[2].ticked, true, 'Night is ticked');
+                assert.strictEqual(c.rows[4].value, '+6 dB');
+
+                // Toggle Dialog +3 dB OFF in Night -> back to Night baseline (dialogBoostDb=3, Off)
+                return simulateVetroOk(plugin, 'dialog-extra');
+            }).then(function (res) {
+                assert.strictEqual(res.ok, true);
+                assert.strictEqual(savedCfg.dialogBoostDb, 3);
+                assert.strictEqual(savedCfg.nightMode, 'strong');
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Night base');
+                assert.strictEqual(c.rows[2].ticked, true);
+                assert.strictEqual(c.rows[4].value, 'Off');
+
+                // Switch Night -> Bit-Exact -> resets gainTrimDb to -10, dialogBoostDb=0, nightMode=off
+                return simulateVetroOk(plugin, 'preset-bit-exact');
+            }).then(function (res) {
+                assert.strictEqual(res.ok, true);
                 assert.strictEqual(savedCfg.gainTrimDb, -10);
-                return plugin.cardSelect('pcm-gain');
-            }).then(function () {
-                assert.strictEqual(savedCfg.gainTrimDb, -6);
-                return plugin.cardSelect('pcm-gain');
-            }).then(function () {
-                assert.strictEqual(savedCfg.gainTrimDb, -3);
-                return plugin.cardSelect('pcm-gain');
+                assert.strictEqual(savedCfg.dialogBoostDb, 0);
+                assert.strictEqual(savedCfg.nightMode, 'off');
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Bit-Exact');
+                assert.strictEqual(c.rows[3].ticked, true, 'Bit-Exact is ticked');
+                assert.strictEqual(c.rows[4].value, 'Off', 'Bit-Exact clears Dialog +3 dB');
+                assert.strictEqual(c.note, 'Ready');
+
+                // From Bit-Exact, toggling Dialog +3 dB ON switches cleanly to Standard + +3 dB speech
+                return simulateVetroOk(plugin, 'dialog-extra');
+            }).then(function (res) {
+                assert.strictEqual(res.ok, true);
+                assert.strictEqual(savedCfg.gainTrimDb, 0);
+                assert.strictEqual(savedCfg.dialogBoostDb, 3);
+                assert.strictEqual(savedCfg.nightMode, 'off');
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Bit-Exact -> Dialog +3 dB');
+                assert.strictEqual(c.rows[0].ticked, true, 'Standard ticked after enabling Dialog +3 dB from Bit-Exact');
+                assert.strictEqual(c.rows[4].value, '+3 dB');
+
+                // From Bit-Exact -> Cinema resets gainTrimDb from -10 to 0 and applies Cinema base (3 / light)
+                return simulateVetroOk(plugin, 'preset-bit-exact').then(function () {
+                    return simulateVetroOk(plugin, 'preset-cinema');
+                });
             }).then(function () {
                 assert.strictEqual(savedCfg.gainTrimDb, 0);
-                return plugin.stop();
+                assert.strictEqual(savedCfg.dialogBoostDb, 3);
+                assert.strictEqual(savedCfg.nightMode, 'light');
+
+                // Custom positive gain from Web UI (+6 dB) shows Ready (+6 dB) note and keeps active preset ticked
+                return postPluginRoute(plugin, 'config', { gainTrimDb: 6, dialogBoostDb: 0, nightMode: 'off' });
+            }).then(function (r) {
+                assert.strictEqual(r.status, 200);
+                assert.strictEqual(r.body.ok, true);
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Custom +6 dB');
+                assert.strictEqual(c.rows[0].ticked, true);
+                assert.strictEqual(c.rows[4].value, 'Off');
+                assert.strictEqual(c.note, 'Ready (+6 dB)');
+
+                // Non-Bit-Exact -10 dB (gainTrimDb=-10 with Dialog Boost +6) ticks NO preset and shows +6 dB on Dialog +3 dB row
+                return postPluginRoute(plugin, 'config', { gainTrimDb: -10, dialogBoostDb: 6, nightMode: 'off' });
+            }).then(function (r) {
+                assert.strictEqual(r.status, 200);
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Non-Bit-Exact -10 dB');
+                assert.strictEqual(c.rows.some(function (row) { return row.ticked; }), false, 'Non-Bit-Exact -10 dB ticks no preset');
+                assert.strictEqual(c.rows[4].value, '+6 dB', 'Non-Bit-Exact -10 dB displays +6 dB on Dialog +3 dB row');
+                assert.strictEqual(c.note, 'Ready (-10 dB)');
+                return simulateVetroOk(plugin, 'preset-standard');
+            }).then(function () {
+                assert.strictEqual(savedCfg.gainTrimDb, 0);
+                assert.strictEqual(savedCfg.dialogBoostDb, 0);
+                assert.strictEqual(savedCfg.nightMode, 'off');
+                assert.strictEqual(plugin.card().rows[0].ticked, true);
+
+                // POST config validates dialogBoostDb=9, nightMode=light, earcDspMode and yields Custom (0 ticked -> all 4 presets clickable)
+                return postPluginRoute(plugin, 'config', { dialogBoostDb: 9, nightMode: 'light', earcDspMode: 'keep-dsp' });
+            }).then(function (r) {
+                assert.strictEqual(r.status, 200);
+                assert.ok(r.body && r.body.ok);
+                assert.strictEqual(savedCfg.dialogBoostDb, 9);
+                assert.strictEqual(savedCfg.nightMode, 'light');
+                assert.strictEqual(savedCfg.earcDspMode, 'keep-dsp');
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Custom DSP');
+                assert.strictEqual(c.rows.some(function (row) { return row.ticked; }), false, 'Custom config ticks no preset so all 4 are selectable');
+                assert.strictEqual(c.rows[4].value, '+9 dB');
+                return simulateVetroOk(plugin, 'dialog-extra');
+            }).then(function () {
+                assert.strictEqual(savedCfg.dialogBoostDb, 3, 'Clicking Dialog +3 dB from +9 resets cleanly to mode base (+3 dB)');
+                assert.strictEqual(plugin.card().rows[1].ticked, true, 'Cinema ticked after resetting +9 -> +3');
+                return simulateVetroOk(plugin, 'preset-standard');
+            }).then(function () {
+                assert.strictEqual(savedCfg.gainTrimDb, 0);
+                assert.strictEqual(savedCfg.dialogBoostDb, 0);
+                assert.strictEqual(savedCfg.nightMode, 'off');
+                assert.strictEqual(plugin.card().rows[0].ticked, true);
+
+                // Disabled state shows single Enable Bridge row + note: Off, and OK re-enables cleanly
+                return postPluginRoute(plugin, 'toggle', { enabled: false });
+            }).then(function (r) {
+                assert.strictEqual(r.status, 200);
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Disabled');
+                assert.strictEqual(c.rows.length, 1);
+                assert.strictEqual(c.rows[0].id, 'enable-bridge');
+                assert.strictEqual(c.rows[0].ticked, false);
+                assert.strictEqual(c.note, 'Off');
+                return plugin.cardSelect('preset-cinema');
+            }).then(function (rOff) {
+                assert.strictEqual(rOff.ok, false, 'preset selection while disabled surfaces error');
+                return simulateVetroOk(plugin, 'enable-bridge');
+            }).then(function (rEn) {
+                assert.strictEqual(rEn.ok, true);
+                var c = plugin.card();
+                assertValidVetroCard(c, 'Re-enabled');
+                assert.strictEqual(c.rows.length, 5);
+                assert.strictEqual(c.note, 'Ready');
+
+                // status route must cache ALSA reads (zero redundant amixer forks on rapid 3s UI polling)
+                var execCountBeforeStatus = execCmds.length;
+                var statusRes1 = null;
+                var statusRes2 = null;
+                var makeStatusRes = function (cb) {
+                    return {
+                        headersSent: false,
+                        writeHead: function () {},
+                        end: function (txt) { cb(JSON.parse(txt)); }
+                    };
+                };
+                assert.strictEqual(plugin.route({ method: 'GET' }, makeStatusRes(function (d) { statusRes1 = d; }), 'status'), true);
+                return new Promise(function (resolve) { setTimeout(resolve, 25); }).then(function () {
+                    assert.ok(statusRes1 && statusRes1.config);
+                    var afterFirstStatus = execCmds.length;
+                    assert.strictEqual(afterFirstStatus, execCountBeforeStatus + 1, 'first status call probes ALSA once when daemon is idle');
+                    assert.strictEqual(plugin.route({ method: 'GET' }, makeStatusRes(function (d) { statusRes2 = d; }), 'status'), true);
+                    return new Promise(function (resolve) { setTimeout(resolve, 25); }).then(function () {
+                        assert.ok(statusRes2 && statusRes2.config);
+                        assert.strictEqual(execCmds.length, afterFirstStatus, 'second status poll within TTL must reuse cached ALSA without re-forking amixer');
+                        return plugin.stop();
+                    });
+                });
+            }).then(function () {
+                // 7b. Live active-session card notes, IPC forwarding, error surfacing, non-spawning stale daemon, and Port error note
+                var ipcCalls = [];
+                var ipcFail500 = false;
+                var ipcReturn404 = false;
+                var mockSession = {
+                    ok: true,
+                    sessionId: 'live-71',
+                    state: 'PLAYING',
+                    track: { codecName: 'truehd', codecFamily: 'truehd', channels: 8, sampleRate: 48000 },
+                    outputFormat: { sampleRate: 48000, bitDepth: 24, channels: 8, mode: 'auto-mch' },
+                    earcActive: false,
+                    bitExactActive: false,
+                    gainTrimDb: 0,
+                    dialogBoostDb: 0,
+                    nightMode: 'off'
+                };
+                var mockIpcSrv = http.createServer(function (req, res) {
+                    var chunks = [];
+                    req.on('data', function (c) { chunks.push(c); });
+                    req.on('end', function () {
+                        var body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+                        ipcCalls.push({ method: req.method, url: req.url, body: body });
+                        if (req.url === '/internal/health') {
+                            res.writeHead(200, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ ok: true, activeSession: ipcReturn404 ? null : mockSession }));
+                            return;
+                        }
+                        if (req.url === '/internal/session/open') {
+                            res.writeHead(200, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify(mockSession));
+                            return;
+                        }
+                        if (req.url === '/internal/session/config') {
+                            if (ipcReturn404) {
+                                res.writeHead(404, { 'Content-Type': 'application/json' });
+                                res.end(JSON.stringify({ ok: false, error: 'No matching session' }));
+                                return;
+                            }
+                            if (ipcFail500) {
+                                res.writeHead(500, { 'Content-Type': 'application/json' });
+                                res.end(JSON.stringify({ ok: false, error: 'DSP apply failed' }));
+                                return;
+                            }
+                            if (typeof body.gainTrimDb === 'number') mockSession.gainTrimDb = body.gainTrimDb;
+                            if (typeof body.dialogBoostDb === 'number') mockSession.dialogBoostDb = body.dialogBoostDb;
+                            if (body.nightMode) mockSession.nightMode = body.nightMode;
+                            if (body.outputMode) mockSession.outputFormat.mode = body.outputMode;
+                            res.writeHead(200, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify(mockSession));
+                            return;
+                        }
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ ok: true }));
+                    });
+                });
+                return new Promise(function (resolve) {
+                    mockIpcSrv.listen(0, '127.0.0.1', function () { resolve(mockIpcSrv.address().port); });
+                }).then(function (ipcPort) {
+                    var probeLive = http.createServer();
+                    return new Promise(function (resolve) {
+                        probeLive.listen(0, '127.0.0.1', function () {
+                            var pLive = probeLive.address().port;
+                            probeLive.close(function () { resolve({ ipcPort: ipcPort, httpPort: pLive }); });
+                        });
+                    });
+                }).then(function (ports) {
+                    var liveCfg = { port: ports.httpPort, enabled: true };
+                    var liveExecs = [];
+                    var livePlugin = createPlugin({
+                        dir: path.join(tmpDir, 'live-card'),
+                        ipcPort: ports.ipcPort,
+                        config: {
+                            get: function () { return liveCfg; },
+                            set: function (v) { liveCfg = v; }
+                        },
+                        execute: function (cmd) {
+                            liveExecs.push(cmd);
+                            return Promise.resolve({
+                                exit_code: 0,
+                                stdout: JSON.stringify({ ok: true, supported: true }),
+                                stderr: ''
+                            });
+                        }
+                    });
+                    return livePlugin.start().then(function () {
+                        // Open a session on the live HTTP API so daemonRunning=true and activeSession is populated
+                        return httpJson(ports.httpPort, 'POST', '/session/open', { url: 'http://127.0.0.1/remux.mkv' });
+                    }).then(function (openRes) {
+                        assert.strictEqual(openRes.status, 200);
+                        var c1 = livePlugin.card();
+                        assertValidVetroCard(c1, 'Live TrueHD 7.1');
+                        assert.strictEqual(c1.note, 'TrueHD 7.1');
+
+                        // Dialog +3 dB forwards dialogBoostDb to daemon without changing global gainTrimDb
+                        return simulateVetroOk(livePlugin, 'dialog-extra');
+                    }).then(function (r) {
+                        assert.strictEqual(r.ok, true);
+                        var cfgCall = ipcCalls[ipcCalls.length - 1];
+                        assert.strictEqual(cfgCall.url, '/internal/session/config');
+                        assert.strictEqual(cfgCall.body.dialogBoostDb, 3);
+                        assert.strictEqual(cfgCall.body.gainTrimDb, undefined);
+                        var c2 = livePlugin.card();
+                        assertValidVetroCard(c2, 'Live TrueHD 7.1 Dialog +3 dB');
+                        assert.strictEqual(c2.rows[4].value, '+3 dB');
+                        assert.strictEqual(c2.note, 'TrueHD 7.1');
+
+                        // eARC Bit-Exact note when bitExactActive=true, and NOT falsely eARC Bit-Exact when bitExactActive=false
+                        mockSession.earcActive = true;
+                        mockSession.bitExactActive = true;
+                        return simulateVetroOk(livePlugin, 'preset-cinema');
+                    }).then(function () {
+                        var cEarc = livePlugin.card();
+                        assertValidVetroCard(cEarc, 'Live eARC Bit-Exact');
+                        assert.strictEqual(cEarc.note, 'eARC Bit-Exact');
+                        mockSession.bitExactActive = false;
+                        return postPluginRoute(livePlugin, 'config', { earcDspMode: 'keep-dsp' });
+                    }).then(function () {
+                        var cEarcNoBe = livePlugin.card();
+                        assertValidVetroCard(cEarcNoBe, 'Live eARC non-bit-exact');
+                        assert.strictEqual(cEarcNoBe.note, 'TrueHD 7.1', 'eARC with bitExactActive=false must not claim eARC Bit-Exact or +3dB when trim bypassed');
+                        mockSession.earcActive = false;
+                        mockSession.bitExactActive = false;
+                        return postPluginRoute(livePlugin, 'config', { earcDspMode: 'bit-exact' });
+                    }).then(function () {
+
+                        // Daemon 500 error MUST be surfaced AND must NOT commit unapplied config (so failed preset stays clickable for retry!)
+                        ipcFail500 = true;
+                        return simulateVetroOk(livePlugin, 'preset-night');
+                    }).then(function (rErr) {
+                        assert.strictEqual(rErr.ok, false, 'cardSelect must surface daemon 500 error');
+                        assert.ok(rErr.note && rErr.note.indexOf('DSP apply failed') >= 0);
+                        assert.strictEqual(liveCfg.nightMode, 'light', 'failed live apply must NOT overwrite persisted preset');
+                        var cAfterFail = livePlugin.card();
+                        assert.strictEqual(cAfterFail.rows[1].ticked, true, 'Cinema stays ticked after Night apply failure');
+                        assert.strictEqual(cAfterFail.rows[2].ticked, false, 'Night stays unticked so user can retry OK in Vetro ChoiceCard');
+                        return postPluginRoute(livePlugin, 'config', { outputMode: 'stereo-downmix' });
+                    }).then(function (cfgErr) {
+                        assert.strictEqual(cfgErr.status, 502);
+                        assert.strictEqual(cfgErr.body.ok, false);
+                        assert.strictEqual(liveCfg.outputMode || 'auto-mch', 'auto-mch', 'failed POST /config must NOT persist unapplied outputMode');
+
+                        // Recover daemon -> retrying Night now succeeds!
+                        ipcFail500 = false;
+                        return simulateVetroOk(livePlugin, 'preset-night');
+                    }).then(function (rRetry) {
+                        assert.strictEqual(rRetry.ok, true, 'retrying Night after daemon recovery must succeed');
+                        assert.strictEqual(liveCfg.nightMode, 'strong');
+                        assert.strictEqual(livePlugin.card().rows[2].ticked, true);
+
+                        // Warm daemon HTTP 404 (session ended while daemon stays warm) clears stale activeSession immediately
+                        ipcReturn404 = true;
+                        return simulateVetroOk(livePlugin, 'preset-standard');
+                    }).then(function (r404) {
+                        assert.strictEqual(r404.ok, true, 'warm daemon 404 still persists new preset');
+                        assert.strictEqual(livePlugin.status().activeSession, null, 'warm daemon 404 must clear stale activeSession');
+                        assert.strictEqual(livePlugin.card().note, 'Ready', 'card note immediately updates from stale TrueHD 7.1 to Ready');
+
+                        // Re-open session, then close mock IPC server (simulating crashed/exited daemon while daemonRunning is cached true)
+                        ipcReturn404 = false;
+                        return httpJson(ports.httpPort, 'POST', '/session/open', { url: 'http://127.0.0.1/remux2.mkv' });
+                    }).then(function () {
+                        return new Promise(function (resolve) { mockIpcSrv.close(resolve); });
+                    }).then(function () {
+                        var execsBeforeStale = liveExecs.length;
+                        return simulateVetroOk(livePlugin, 'preset-cinema').then(function (rStale) {
+                            assert.strictEqual(rStale.ok, true, 'stale daemon 404 still saves config cleanly');
+                            assert.strictEqual(liveExecs.length, execsBeforeStale, 'cardSelect must use requestIfRunning and NEVER spawn systemd-run');
+                            assert.strictEqual(liveCfg.nightMode, 'light');
+                            assert.strictEqual(liveCfg.dialogBoostDb, 6);
+                            return livePlugin.stop();
+                        });
+                    });
+                });
+            }).then(function () {
+                // 7c. Port bind failure reports note: 'Port error' (never falsely 'Ready')
+                var blocker = http.createServer();
+                return new Promise(function (resolve) {
+                    blocker.listen(0, '127.0.0.1', function () { resolve(blocker.address().port); });
+                }).then(function (busyPort) {
+                    var busyPlugin = createPlugin({
+                        dir: path.join(tmpDir, 'busy-port'),
+                        config: {
+                            get: function () { return { port: busyPort, enabled: true, proxy: 'loopback' }; },
+                            set: function () {}
+                        },
+                        execute: function () {
+                            return Promise.resolve({
+                                exit_code: 0,
+                                stdout: JSON.stringify({ ok: true, supported: true }),
+                                stderr: ''
+                            });
+                        }
+                    });
+                    return busyPlugin.start().then(function () {
+                        var cBusy = busyPlugin.card();
+                        assertValidVetroCard(cBusy, 'Port error');
+                        assert.strictEqual(cBusy.note, 'Port error');
+                        return busyPlugin.stop();
+                    }).then(function () {
+                        return new Promise(function (resolve) { blocker.close(resolve); });
+                    });
+                });
+            });
             }).then(function () {
                 // 8. Transient boot error ("no root agent connected") retries & recovers automatically,
                 //    while definitive unsupported error stays false without retry loops
@@ -447,8 +1010,320 @@ function run() {
                     return unsupPlugin.stop();
                 });
             }).then(function () {
+                // 9. Watchdog expiry must use DEC1-guarded restore (never blindly mute DEC0)
+                //    and /session/seek must touch watchdog immediately on arrival before slow IPC finishes
+                var wdExecs = [];
+                var wdLogs = [];
+                var wdDaemon = daemonLib.createDaemonManager({
+                    ctx: {
+                        dir: path.join(tmpDir, 'wd-test'),
+                        execute: function (cmd) {
+                            wdExecs.push(cmd);
+                            return Promise.resolve({ exit_code: 0, stdout: '', stderr: '' });
+                        }
+                    },
+                    log: function (m) { wdLogs.push(m); },
+                    watchdogMs: 60,
+                    watchdogCheckMs: 15
+                });
+                wdDaemon.armWatchdog({ sessionId: 'wd-1' });
+                return new Promise(function (resolve) { setTimeout(resolve, 110); }).then(function () {
+                    assert.ok(wdLogs.some(function (m) { return m.indexOf('Node watchdog expired') >= 0; }), 'watchdog should log expiry');
+                    var restoreCmd = wdExecs.find(function (c) { return c.indexOf('main out source disconnect') >= 0; });
+                    assert.strictEqual(restoreCmd, alsaLib.restoreIfDec1Command(), 'watchdog expiry must guard restore on DEC1 active (never blindly mute DEC0)');
+                    assert.strictEqual(wdDaemon.getState().activeSession, null, 'watchdog expiry clears active session');
+                });
+            }).then(function () {
+                var probeSrv4 = http.createServer();
+                return new Promise(function (resolve) {
+                    probeSrv4.listen(0, '127.0.0.1', function () {
+                        var p4 = probeSrv4.address().port;
+                        probeSrv4.close(function () { resolve(p4); });
+                    });
+                });
+            }).then(function (pSeek) {
+                var touchCount = 0;
+                var resolveSeek = null;
+                var slowServer = httpApiLib.createHttpServer({
+                    host: '127.0.0.1',
+                    port: pSeek,
+                    allow: function () { return true; },
+                    allowHost: function () { return true; },
+                    daemon: {
+                        getState: function () { return { daemonRunning: true, platformReport: { supported: true }, activeSession: { sessionId: 's1' } }; },
+                        touchWatchdog: function () { touchCount++; },
+                        requestIfRunning: function () {
+                            return new Promise(function (resolve) {
+                                resolveSeek = function () { resolve({ status: 200, body: { ok: true, sessionId: 's1' } }); };
+                            });
+                        }
+                    }
+                });
+                return slowServer.listen().then(function () {
+                    var reqP = httpJson(pSeek, 'POST', '/session/seek', { sessionId: 's1', positionMs: 50000 });
+                    return new Promise(function (resolve) { setTimeout(resolve, 30); }).then(function () {
+                        assert.strictEqual(touchCount, 1, '/session/seek must touch watchdog on arrival while slow seek is still in flight');
+                        resolveSeek();
+                        return reqP;
+                    }).then(function (r) {
+                        assert.strictEqual(r.status, 200);
+                        assert.strictEqual(touchCount, 2, '/session/seek touches watchdog again on completion');
+                        return slowServer.close();
+                    });
+                });
+            }).then(function () {
+                // 10. Verify ui.js DOM interactions (presets, Dialog +3 dB, -10 dB non-Bit-Exact, formDirty isolation, error recovery)
+                function flushTicks() {
+                    return new Promise(function (resolve) { setTimeout(resolve, 15); });
+                }
+                return flushTicks().then(function () {
+                    assert.strictEqual(uiElements.p_standard.className, 'pbtn on', 'ui.js highlights Standard initially');
+                    assert.strictEqual(uiElements.p_standard.getAttribute('aria-pressed'), 'true');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Dialog +3 dB: Off');
+
+                    // Click Dialog +3 dB -> Standard stays active, speech toggle turns amber +3 dB, gainTrimDb stays 0
+                    uiElements.p_dialog_extra.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.gainTrimDb, 0);
+                    assert.strictEqual(uiServerCfg.dialogBoostDb, 3);
+                    assert.strictEqual(uiElements.p_standard.className, 'pbtn on');
+                    assert.strictEqual(uiElements.p_dialog_extra.className, 'pbtn boost on');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Dialog +3 dB: +3 dB');
+
+                    // Edit A/V Offset mid-typing (oninput), then click Cinema -> preserves Dialog +3 dB extra (+6 dB), A/V Offset NOT wiped!
+                    uiElements.avOffsetMs.value = '-50';
+                    uiElements.avOffsetMs.oninput();
+                    uiElements.p_cinema.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.dialogBoostDb, 6, 'Cinema preserves Dialog +3 dB extra (+6 dB total)');
+                    assert.strictEqual(uiServerCfg.nightMode, 'light');
+                    assert.strictEqual(uiServerCfg.gainTrimDb, 0);
+                    assert.strictEqual(uiElements.p_cinema.className, 'pbtn on');
+                    assert.strictEqual(uiElements.p_dialog_extra.className, 'pbtn boost on');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Dialog +3 dB: +6 dB');
+                    assert.strictEqual(uiElements.avOffsetMs.value, '-50', 'preset click must not wipe unsaved A/V Offset input');
+
+                    // Click Bit-Exact -> gainTrimDb=-10, clears dialog boost & nightMode, shows -10 dB (Bit-Exact)
+                    uiElements.p_bitexact.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.gainTrimDb, -10);
+                    assert.strictEqual(uiServerCfg.dialogBoostDb, 0);
+                    assert.strictEqual(uiServerCfg.nightMode, 'off');
+                    assert.strictEqual(uiElements.p_bitexact.className, 'pbtn on');
+                    assert.strictEqual(uiElements.gainTrimVal.textContent, '-10 dB (Bit-Exact)');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Dialog +3 dB: Off');
+
+                    // Drag/set Dialog Boost +6 while gainTrimDb is -10 -> MUST say -10 dB (0 dB gain), NOT (Bit-Exact), and p_dialog_extra shows +6 dB
+                    uiElements.dialogBoostDb.value = '6';
+                    uiElements.dialogBoostDb.onchange();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiElements.gainTrimVal.textContent, '-10 dB (0 dB gain)');
+                    assert.strictEqual(uiElements.p_bitexact.className, 'pbtn');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Dialog +3 dB: +6 dB');
+
+                    // Output Mode applies live immediately
+                    uiElements.outputMode.value = 'stereo-downmix';
+                    uiElements.outputMode.onchange();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.outputMode, 'stereo-downmix');
+
+                    // Network error on slider onchange recovers cleanly via poll() instead of leaving dspDirty stuck
+                    uiElements.gainTrimDb.value = '9';
+                    uiElements.gainTrimDb.oninput();
+                    uiFailNextConfig = 'network';
+                    uiElements.gainTrimDb.onchange();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiElements.msg.className, 'err');
+                    assert.strictEqual(uiElements.gainTrimDb.value, '-10', 'failed slider update must resync back to server state');
+
+                    // Save commits formDirty (avOffsetMs) cleanly
+                    uiElements.saveCfg.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.avOffsetMs, -50);
+                    assert.strictEqual(uiElements.dbgUrl.value, 'http://127.0.0.1:8099/plugins/audio-bridge/s/0123456789abcdef0123456789abcdef/api/debug/download');
+                    uiElements.debugMode.checked = true;
+                    uiElements.debugMode.onchange();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.debugMode, true);
+                    assert.ok(uiElements.debugBadge.className.indexOf('on') >= 0);
+                    uiElements.dbgSetup.value = 'Q990D eARC';
+                    uiElements.dbgSymptom.value = 'test';
+                    uiElements.dbgExport.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.ok(uiElements.dbgOut.value.indexOf('Mock Report') >= 0);
+                    assert.ok(uiElements.dbgAnomalies.textContent.indexOf('TEST') >= 0);
+                    console.log('PASS [unit] ui.js DOM interaction, presets, dirty guards & error recovery');
+                });
+            }).then(function () {
+                // 11. Full Debug & AI-Ready Log Export: redaction, anomaly detection, report bounds, routes & 0 MB idle guarantee
+                var redUrl = debugExport.redactUrl('https://cdn.real-debrid.com/d/SECRET999/movie_4k_remux.mkv?apikey=ABC123&sig=XYZ');
+                assert.ok(redUrl.indexOf('SECRET999') < 0 && redUrl.indexOf('ABC123') < 0 && redUrl.indexOf('real-debrid') < 0, 'redactUrl must mask host, path & token');
+                assert.ok(redUrl.indexOf('.mkv') >= 0 && redUrl.indexOf('remote:') >= 0 && redUrl.indexOf('params=2') >= 0);
+
+                var redSample = debugExport.redactText(
+                    'url=https://torbox.app/dl/SECRET_PATH?token=TOPSECRET\n' +
+                    'Authorization: Bearer MY_BEARER_SECRET\n' +
+                    'Cookie: sid=COOKIE_SECRET\n' +
+                    'tv=192.168.1.10 nas=10.0.0.5 corp=172.16.4.9 lo=127.0.0.1\n' +
+                    'mac=aa:bb:cc:dd:ee:ff tok=/plugins/audio-bridge/s/0123456789abcdef0123456789abcdef/api/ui'
+                );
+                assert.ok(redSample.indexOf('SECRET_PATH') < 0 && redSample.indexOf('TOPSECRET') < 0);
+                assert.ok(redSample.indexOf('MY_BEARER_SECRET') < 0 && redSample.indexOf('COOKIE_SECRET') < 0);
+                assert.ok(redSample.indexOf('192.168.1.10') < 0 && redSample.indexOf('192.168.X.X') >= 0);
+                assert.ok(redSample.indexOf('10.0.0.5') < 0 && redSample.indexOf('10.X.X.X') >= 0);
+                assert.ok(redSample.indexOf('172.16.4.9') < 0 && redSample.indexOf('172.X.X.X') >= 0);
+                assert.ok(redSample.indexOf('127.0.0.1') >= 0, 'loopback 127.0.0.1 must stay visible');
+                assert.ok(redSample.indexOf('aa:bb:cc:dd:ee:ff') < 0 && redSample.indexOf('XX:XX:XX:XX:XX:XX') >= 0);
+                assert.ok(redSample.indexOf('0123456789abcdef') < 0 && redSample.indexOf('/s/[REDACTED_TOKEN]/') >= 0);
+
+                var sampleDmesg = '[1234.500000] [DRM-DP]dp_plane_set_clonezoom_on\n[1234.500000] FirstFeed ok\n[1234.505880] MCH PCM Renderer Start\n[1235.100000] UnderFlw!!!\n[1235.200000] AV_SYNC(UNLOCK)';
+                var deltaMs = debugExport.extractFirstFeedToRendererMs(sampleDmesg);
+                assert.strictEqual(deltaMs, 5.88);
+
+                var triage = debugExport.analyzeAnomalies({
+                    setup: 'Samsung Q990D eARC',
+                    symptom: 'only stereo',
+                    status: {
+                        platformReport: { supported: true },
+                        rejected403: 2,
+                        lastAlsa: { earcEnabled: 'off' }
+                    },
+                    system: { parsed: { DMESG: sampleDmesg } },
+                    shardEvents: [{ evt: 'watchdog_expired' }],
+                    daemon: {
+                        diskLastSession: {
+                            status: { outputFormat: { mode: 'auto-mch' }, underruns: 3 },
+                            alsa: { lastAfterActivate: { earcEnabled: 'on', spdifFormat: 'PCM' } },
+                            liveSnapshots: [{
+                                tag: 'T2_LIVE_PLAYING',
+                                alsa: {
+                                    rawSnapshot: "numid=37,iface=MIXER,name='main out mute'\n  : values=on\nnumid=20,iface=MIXER,name='spdif out format'\n  ; Item #3 'PCM'\n  ; Item #7 'MCH PCM'\n  : values=3\n"
+                                }
+                            }],
+                            pcmPeaks: { channelsDb: [-144, -144, -144, -144, -144, -144, -144, -144] },
+                            audioOut: { writtenFrames: 48000, lastUnderrunCount: 3 },
+                            decoder: { decodeErrorCount: 2, lastDecodeErrorRc: -1094995529, firstRawFrame: { rawSr: 48000 } },
+                            syncStats: { maxAbsDriftMs: 320, driftAvgMs: 45 },
+                            counters: { resyncCount: 3, holdCount: 1 }
+                        }
+                    }
+                });
+                var codes = triage.anomalies.map(function (a) { return a.code; });
+                assert.ok(codes.indexOf('EARC_FORMAT_MISMATCH') >= 0);
+                assert.ok(codes.indexOf('EARC_CLOBBERED_POST_START') >= 0);
+                assert.ok(codes.indexOf('EARC_DETECTION_SUSPECT') >= 0);
+                assert.ok(codes.indexOf('PCM_ALL_ZERO_OUTPUT') >= 0);
+                assert.ok(codes.indexOf('DECODE_ERRORS_DETECTED') >= 0);
+                assert.ok(codes.indexOf('UNDERFLW_IN_DMESG') >= 0);
+                assert.ok(codes.indexOf('AV_SYNC_UNLOCK_IN_DMESG') >= 0);
+                assert.ok(codes.indexOf('WATCHDOG_EXPIRED') >= 0);
+                assert.ok(codes.indexOf('HTTP_403_REJECTED') >= 0);
+                assert.ok(codes.indexOf('KERNEL_OOM_OR_SEGV_IN_DMESG') < 0, 'clonezoom must NOT trigger false-positive OOM');
+
+                // Plugin debug routes + 0 MB idle guarantee + graceful ctx.execute failure fallback
+                var dbgPortSrv = http.createServer();
+                return new Promise(function (resolve) {
+                    dbgPortSrv.listen(0, '127.0.0.1', function () {
+                        var dp = dbgPortSrv.address().port;
+                        dbgPortSrv.close(function () { resolve(dp); });
+                    });
+                }).then(function (dbgPort) {
+                    var dbgExecs = [];
+                    var failSnapshotExec = false;
+                    var dbgCfg = { port: dbgPort, enabled: true, proxy: 'loopback' };
+                    var dbgPlugin = createPlugin({
+                        dir: path.join(tmpDir, 'dbg-plugin'),
+                        config: {
+                            get: function () { return dbgCfg; },
+                            set: function (next) { dbgCfg = next; }
+                        },
+                        execute: function (cmd) {
+                            dbgExecs.push(cmd);
+                            var b64m = /^echo ([A-Za-z0-9+/=]+) \| base64 -d \| sh$/.exec(String(cmd || ''));
+                            var decodedCmd = b64m ? Buffer.from(b64m[1], 'base64').toString('utf8') : String(cmd || '');
+                            if (decodedCmd.indexOf('===SEC:OS===') >= 0) {
+                                if (failSnapshotExec) {
+                                    return Promise.reject(new Error('root agent offline 192.168.1.10'));
+                                }
+                                return Promise.resolve({
+                                    exit_code: 0,
+                                    stdout: '===SEC:TIME===\n2026-12-04T02:00:00Z\n1234.56 100.0\n===SEC:OS===\nTizen 9.0.0\n===SEC:AMIXER_CONTROLS===\nactive_card=0\nnumid=35,iface=MIXER,name=\'earc out enable\'\n===SEC:DMESG===\n[1234.500] FirstFeed ok\n[1234.505880] MCH PCM Renderer Start\n',
+                                    stderr: ''
+                                });
+                            }
+                            return Promise.resolve({ exit_code: 0, stdout: JSON.stringify({ ok: true, supported: true }), stderr: '' });
+                        }
+                    });
+                    return dbgPlugin.start().then(function () {
+                        var execCountAtReady = dbgExecs.length;
+                        return postPluginRoute(dbgPlugin, 'debug/mode', { enabled: true }).then(function (rMode) {
+                            assert.strictEqual(rMode.status, 200);
+                            assert.strictEqual(rMode.body.debugMode, true);
+                            assert.ok(rMode.body.debugRemainingSec > 10000);
+                            assert.strictEqual(dbgPlugin.status().daemonRunning, false, 'debug/mode must not launch .NET daemon');
+                            assert.strictEqual(dbgExecs.length, execCountAtReady, 'debug/mode while idle must not invoke ctx.execute');
+                            return postPluginRoute(dbgPlugin, 'debug/snapshot', { label: 'idle-mark' });
+                        }).then(function (rSnap) {
+                            assert.strictEqual(rSnap.status, 200);
+                            assert.strictEqual(rSnap.body.ok, true);
+                            assert.strictEqual(dbgPlugin.status().daemonRunning, false, 'debug/snapshot while idle must not launch .NET daemon');
+                            return postPluginRoute(dbgPlugin, 'debug/export', { setup: 'Q990D 192.168.1.10', symptom: 'test https://secret.example/a?token=abc' });
+                        }).then(function (rExp) {
+                            assert.strictEqual(rExp.status, 200);
+                            assert.strictEqual(rExp.body.ok, true);
+                            assert.ok(rExp.body.bytes > 200 && rExp.body.bytes <= debugExport.MAX_REPORT_BYTES);
+                            assert.ok(rExp.body.reportText.indexOf('=== END OF AUDIO BRIDGE DEBUG REPORT') >= 0);
+                            assert.ok(rExp.body.reportText.indexOf('192.168.1.10') < 0, 'exported report must redact LAN IP');
+                            assert.ok(rExp.body.reportText.indexOf('secret.example') < 0, 'exported report must redact URLs');
+                            assert.strictEqual(dbgPlugin.status().daemonRunning, false, 'debug/export must preserve 0 MB idle');
+
+                            // GET debug/download returns Content-Disposition attachment
+                            return new Promise(function (resolve) {
+                                var dlStatus = 200;
+                                var dlHeaders = {};
+                                var dlReq = { method: 'GET' };
+                                var dlRes = {
+                                    headersSent: false,
+                                    writeHead: function (code, hdrs) { dlStatus = code; dlHeaders = hdrs || {}; },
+                                    end: function (txt) { resolve({ status: dlStatus, headers: dlHeaders, raw: String(txt || '') }); }
+                                };
+                                assert.strictEqual(dbgPlugin.route(dlReq, dlRes, 'debug/download'), true);
+                            });
+                        }).then(function (dl) {
+                            assert.strictEqual(dl.status, 200);
+                            assert.ok(String(dl.headers['content-disposition'] || '').indexOf('attachment; filename="audio-bridge-debug-') === 0);
+                            assert.ok(dl.raw.indexOf('=== END OF AUDIO BRIDGE DEBUG REPORT') >= 0);
+
+                            // Graceful partial fallback when ctx.execute rejects
+                            failSnapshotExec = true;
+                            return postPluginRoute(dbgPlugin, 'debug/export', { setup: 'Fallback test', symptom: 'agent down' });
+                        }).then(function (rFallback) {
+                            assert.strictEqual(rFallback.status, 200);
+                            assert.strictEqual(rFallback.body.ok, true);
+                            assert.ok(rFallback.body.reportText.indexOf('root agent offline 192.168.X.X') >= 0);
+                            assert.ok(rFallback.body.reportText.indexOf('192.168.1.10') < 0);
+
+                            return postPluginRoute(dbgPlugin, 'debug/clear', {});
+                        }).then(function (rClr) {
+                            assert.strictEqual(rClr.status, 200);
+                            assert.strictEqual(rClr.body.cleared, true);
+                            return dbgPlugin.stop();
+                        });
+                    });
+                });
+            }).then(function () {
                 fs.rmSync(tmpDir, { recursive: true, force: true });
-                console.log('PASS [unit] daemon.js unpack, non-launching stop/sync & index.js lifecycle');
+                console.log('PASS [unit] debug-export.js redaction, anomaly detection, routes & 0 MB idle');
+                console.log('PASS [unit] daemon.js unpack, non-launching stop/sync, watchdog guard & index.js lifecycle');
                 console.log('ALL UNIT TESTS PASSED');
             });
             });

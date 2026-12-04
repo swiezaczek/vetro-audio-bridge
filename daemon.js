@@ -5,10 +5,11 @@ var path = require('path');
 var http = require('http');
 var crypto = require('crypto');
 var alsa = require('./alsa.js');
+var debugExport = require('./debug-export.js');
 
 var UNIT_NAME = 'vetro-audio-bridge';
 var DEFAULT_IPC_PORT = 18103;
-var WATCHDOG_MS = 10000;
+var WATCHDOG_MS = 15000;
 
 function quote(value) {
     return "'" + String(value || '').replace(/'/g, "'\\''") + "'";
@@ -23,8 +24,11 @@ function createDaemonManager(opts) {
     opts = opts || {};
     var ctx = opts.ctx || {};
     var log = opts.log || function () {};
+    var onDebugEvent = typeof opts.onDebugEvent === 'function' ? opts.onDebugEvent : function () {};
     var getConfig = opts.getConfig || function () { return {}; };
     var ipcPort = typeof opts.ipcPort === 'number' ? opts.ipcPort : DEFAULT_IPC_PORT;
+    var watchdogMs = typeof opts.watchdogMs === 'number' && opts.watchdogMs >= 50 ? opts.watchdogMs : WATCHDOG_MS;
+    var watchdogCheckMs = typeof opts.watchdogCheckMs === 'number' && opts.watchdogCheckMs >= 10 ? opts.watchdogCheckMs : 2000;
     var assetPath = opts.assetPath || path.join(__dirname, 'audio-bridge.dll.gz.b64');
     var workDir = ctx.dir || opts.workDir || null;
 
@@ -38,6 +42,7 @@ function createDaemonManager(opts) {
     var startingPromise = null;
     var lastError = null;
     var lastAlsa = null;
+    var lastAlsaReadAt = 0;
 
     var TRANSIENT_PLATFORM_ERR_RE = /no root agent|not connected|timed out|timeout|econnrefused|epipe|broken pipe|busy/i;
 
@@ -62,8 +67,8 @@ function createDaemonManager(opts) {
 
     function restoreAlsaExecStopPostArg() {
         // Signed /bin/sh -c must be the executable because Samsung UEP blocks unsigned script files.
-        // Guard with values=11$ so clean idle daemon exit never mutes native AVPlay (DEC0 = 10).
-        return quote('/bin/sh -c "if amixer -c 0 cget numid=92 2>/dev/null | grep -q values=11$; then amixer -c 0 cset numid=37 on >/dev/null 2>&1 || true; amixer -c 0 cset numid=40 0 >/dev/null 2>&1 || true; fi"');
+        // Guard on resolved 'MULTIMEDIA DEC1' index so clean idle exit never mutes native AVPlay (DEC0).
+        return quote('/bin/sh -c "d=$(amixer -c 0 cget \'name=main out source select\' 2>/dev/null | grep \'MULTIMEDIA DEC1\' | cut -d# -f2 | cut -d\' \' -f1); if amixer -c 0 cget \'name=main out source select\' 2>/dev/null | grep -q values=${d:-11}$; then amixer -c 0 cset \'name=main out mute\' on >/dev/null 2>&1 || true; amixer -c 0 cset \'name=main out source disconnect\' 0 >/dev/null 2>&1 || true; fi"');
     }
 
     function ensureBinaryPrepared() {
@@ -230,6 +235,7 @@ function createDaemonManager(opts) {
             var cfg = getConfig();
             var idleTimeout = typeof cfg.idleTimeoutSec === 'number' && cfg.idleTimeoutSec >= 10
                 ? Math.floor(cfg.idleTimeoutSec) : 60;
+            var useDebug = Boolean(cfg.debugMode && (!cfg.debugUntilMs || Date.now() < cfg.debugUntilMs));
 
             var cmd = shellScriptCmd(
                 'set -e\n' +
@@ -237,14 +243,16 @@ function createDaemonManager(opts) {
                 'systemctl stop ' + UNIT_NAME + '.service >/dev/null 2>&1 || true\n' +
                 'systemctl reset-failed ' + UNIT_NAME + '.service >/dev/null 2>&1 || true\n' +
                 'systemd-run --unit=' + UNIT_NAME + ' --collect ' +
-                '-p Nice=-10 ' +
+                '-p Nice=-5 ' +
                 '-p Environment=DOTNET_EnableDiagnostics=0 ' +
+                '-p Environment=DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0 ' +
                 '-p Restart=no ' +
                 '-p TimeoutStopSec=2s ' +
                 '-p ExecStopPost=' + execStopPost + ' ' +
                 '-p StandardOutput=null -p StandardError=null ' +
                 '/usr/bin/dotnet ' + quote(prep.dllPath) + ' --daemon --port ' + ipcPort +
-                ' --idle-timeout ' + idleTimeout + ' --state-dir ' + quote(rt) + ' >/dev/null 2>&1\n' +
+                ' --idle-timeout ' + idleTimeout + ' --state-dir ' + quote(rt) +
+                (useDebug ? ' --debug' : '') + ' >/dev/null 2>&1\n' +
                 'fi\n'
             );
             return execCmd(cmd, 10000).then(function (res) {
@@ -256,12 +264,22 @@ function createDaemonManager(opts) {
         }).then(function (health) {
             startingPromise = null;
             lastError = null;
+            onDebugEvent('daemon', 'started', { ipcPort: ipcPort, debug: Boolean(getConfig().debugMode) });
             return health;
         }, function (err) {
             startingPromise = null;
             daemonRunning = false;
             lastError = err && err.message ? err.message : String(err);
             log('daemon start error: ' + lastError);
+            onDebugEvent('daemon', 'launch_error', { error: lastError });
+            try {
+                var rtErr = getRuntimeDir();
+                if (rtErr) {
+                    fs.writeFileSync(path.join(rtErr, 'last-launch-error.txt'),
+                        new Date().toISOString() + ' ' + debugExport.redactText(lastError) + '\n',
+                        { encoding: 'utf8', mode: 384 });
+                }
+            } catch (e) {}
             throw err;
         });
         return startingPromise;
@@ -283,11 +301,16 @@ function createDaemonManager(opts) {
                 clearWatchdog();
                 return;
             }
-            if ((Date.now() - lastSyncAt) > WATCHDOG_MS) {
-                log('Node watchdog expired (>10s without /session/sync); restoring ALSA');
-                restoreAlsa();
+            if ((Date.now() - lastSyncAt) > watchdogMs) {
+                onDebugEvent('watchdog', 'watchdog_expired', {
+                    watchdogMs: watchdogMs,
+                    lastSyncAgeMs: Date.now() - lastSyncAt,
+                    sessionId: activeSession ? activeSession.sessionId : null
+                });
+                log('Node watchdog expired (>' + Math.round(watchdogMs / 1000) + 's without /session/sync); restoring ALSA if DEC1 active');
+                restoreAlsaIfDec1();
             }
-        }, 2000);
+        }, watchdogCheckMs);
         if (watchdogTimer.unref) watchdogTimer.unref();
     }
 
@@ -308,6 +331,18 @@ function createDaemonManager(opts) {
             : Promise.resolve();
         return stopInternal.then(function () {
             return execCmd(alsa.restoreCommand(), 5000).catch(function () {});
+        }).then(function () {
+            return readAlsaStatus();
+        });
+    }
+
+    function restoreAlsaIfDec1() {
+        clearSessionState();
+        var stopInternal = daemonRunning
+            ? internalRequest('POST', '/internal/session/stop', {}, 2000).catch(function () {})
+            : Promise.resolve();
+        return stopInternal.then(function () {
+            return execCmd(alsa.restoreIfDec1Command(), 5000).catch(function () {});
         }).then(function () {
             return readAlsaStatus();
         });
@@ -363,9 +398,14 @@ function createDaemonManager(opts) {
         });
     }
 
-    function readAlsaStatus() {
+    function readAlsaStatus(opts) {
+        var maxAgeMs = opts && typeof opts.maxAgeMs === 'number' ? opts.maxAgeMs : 0;
+        if (maxAgeMs > 0 && lastAlsa && (Date.now() - lastAlsaReadAt) < maxAgeMs) {
+            return Promise.resolve(lastAlsa);
+        }
         return execCmd(alsa.readStatusCommand(), 4000).then(function (r) {
             lastAlsa = alsa.parseStatus(r && r.stdout);
+            lastAlsaReadAt = Date.now();
             return lastAlsa;
         }, function () {
             return lastAlsa;
@@ -377,7 +417,10 @@ function createDaemonManager(opts) {
         return internalRequest('GET', '/internal/health', null, 1200).then(function (r) {
             if (r.status === 200 && r.body && r.body.ok) {
                 daemonRunning = true;
-                if (r.body.alsa) lastAlsa = r.body.alsa;
+                if (r.body.alsa) {
+                    lastAlsa = r.body.alsa;
+                    lastAlsaReadAt = Date.now();
+                }
                 if (r.body.activeSession) {
                     activeSession = r.body.activeSession;
                 } else {
@@ -393,6 +436,131 @@ function createDaemonManager(opts) {
             clearSessionState();
             return null;
         });
+    }
+
+    function getRuntimeDir() {
+        try { return runtimeDir(); } catch (e) { return null; }
+    }
+
+    function setDebugMode(enabled) {
+        if (!daemonRunning) {
+            return Promise.resolve({ ok: true, forwarded: false, debugEnabled: !!enabled });
+        }
+        return requestIfRunning('POST', '/internal/debug', { enabled: !!enabled }, 2500).then(function (r) {
+            if (r && r.status === 200 && r.body && r.body.ok) {
+                return { ok: true, forwarded: true, debugEnabled: Boolean(r.body.debugEnabled) };
+            }
+            return { ok: true, forwarded: false, debugEnabled: !!enabled };
+        }, function () {
+            return { ok: true, forwarded: false, debugEnabled: !!enabled };
+        });
+    }
+
+    function parseJsonlText(txt, maxLines) {
+        if (!txt) return [];
+        var rawLines = String(txt).split(/\r?\n/);
+        var out = [];
+        var start = Math.max(0, rawLines.length - (maxLines || 300));
+        for (var i = start; i < rawLines.length; i++) {
+            var line = rawLines[i].replace(/^\s+|\s+$/g, '');
+            if (!line) continue;
+            try { out.push(JSON.parse(line)); } catch (e) { out.push(line); }
+        }
+        return out;
+    }
+
+    function getDaemonDebugSnapshot() {
+        var rt = getRuntimeDir();
+        var liveP = daemonRunning
+            ? requestIfRunning('GET', '/internal/debug/snapshot', null, 3000).then(function (r) {
+                return (r && r.status === 200 && r.body && r.body.ok) ? r.body : null;
+            }, function () { return null; })
+            : Promise.resolve(null);
+
+        return liveP.then(function (live) {
+            var diskLastSession = rt ? debugExport.readJsonFileSafe(path.join(rt, 'last-session-debug.json')) : null;
+            var prevEvTxt = rt ? debugExport.readTextFileCapped(path.join(rt, 'daemon-events.jsonl.prev'), 32768) : '';
+            var curEvTxt = rt ? debugExport.readTextFileCapped(path.join(rt, 'daemon-events.jsonl'), 65536) : '';
+            var diskEvents = parseJsonlText(prevEvTxt + '\n' + curEvTxt, 350);
+            var crashLog = rt ? debugExport.readTextFileCapped(path.join(rt, 'daemon-crash.log'), 16384) : '';
+            var launchError = rt ? debugExport.readTextFileCapped(path.join(rt, 'last-launch-error.txt'), 4096) : '';
+            return {
+                live: live,
+                diskLastSession: diskLastSession,
+                diskEvents: diskEvents,
+                crashLog: crashLog,
+                launchError: launchError
+            };
+        });
+    }
+
+    function captureLiveSnapshot(label) {
+        var tag = label || 'MANUAL_LIVE';
+        var tryLive = daemonRunning
+            ? requestIfRunning('POST', '/internal/debug/mark', { label: tag }, 5000).then(function (r) {
+                if (r && r.status === 200 && r.body && r.body.ok && r.body.snapshot) {
+                    return r.body.snapshot;
+                }
+                return null;
+            }, function () { return null; })
+            : Promise.resolve(null);
+
+        return tryLive.then(function (snap) {
+            if (snap) return snap;
+            var idleCmd = shellScriptCmd(
+                'date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true\n' +
+                'cat /proc/uptime 2>/dev/null || true\n' +
+                alsa.readStatusCommand() + '\n' +
+                'echo "===DMESG==="\n' +
+                'dmesg 2>/dev/null | grep -iE "ADBG|AV_SYNC|Codec\\[|UnderFlw|FirstFeed|MCH PCM|dev\\[7\\]|comprC2D|DEC1|earc|spdif|hdmi|arc" | tail -n 60 || true\n'
+            );
+            return execCmd(idleCmd, 6000).then(function (r) {
+                var out = String((r && r.stdout) || '');
+                var parts = out.split('===DMESG===');
+                return {
+                    tag: tag,
+                    tsUtc: new Date().toISOString(),
+                    daemonRunning: false,
+                    alsaAndUptime: debugExport.redactText(parts[0] || ''),
+                    dmesgTail: debugExport.redactText(parts[1] || '')
+                };
+            }, function (err) {
+                return {
+                    tag: tag,
+                    tsUtc: new Date().toISOString(),
+                    daemonRunning: false,
+                    error: debugExport.redactText(err && err.message ? err.message : String(err))
+                };
+            });
+        });
+    }
+
+    function collectSystemDiagnostics() {
+        var cmd = shellScriptCmd(debugExport.buildSystemSnapshotCommand());
+        return execCmd(cmd, 10000).then(function (r) {
+            var stdout = String((r && r.stdout) || '');
+            var stderr = String((r && r.stderr) || '');
+            var errMsg = '';
+            if (r && r.timed_out) errMsg = 'System snapshot timed out';
+            else if (r && r.exit_code && !stdout) errMsg = 'exit_code=' + r.exit_code + ' ' + stderr;
+            return {
+                ok: !errMsg,
+                error: errMsg || null,
+                parsed: debugExport.parseSystemSnapshot(stdout)
+            };
+        }, function (err) {
+            return {
+                ok: false,
+                error: debugExport.redactText(err && err.message ? err.message : String(err)),
+                parsed: {}
+            };
+        });
+    }
+
+    function clearDebugLogs() {
+        var rt = getRuntimeDir();
+        if (rt) debugExport.clearRuntimeDebugFiles(rt);
+        return true;
     }
 
     return {
@@ -416,6 +584,12 @@ function createDaemonManager(opts) {
         stop: stop,
         readAlsaStatus: readAlsaStatus,
         refreshLiveTelemetry: refreshLiveTelemetry,
+        getRuntimeDir: getRuntimeDir,
+        setDebugMode: setDebugMode,
+        getDaemonDebugSnapshot: getDaemonDebugSnapshot,
+        captureLiveSnapshot: captureLiveSnapshot,
+        collectSystemDiagnostics: collectSystemDiagnostics,
+        clearDebugLogs: clearDebugLogs,
         getState: function () {
             return {
                 daemonRunning: daemonRunning,

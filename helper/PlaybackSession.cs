@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace VetroAudioBridge
 {
@@ -203,6 +204,9 @@ namespace VetroAudioBridge
         private bool _stereoDownmix;
         private double _gainTrimDb;
         private double _clientGainDb;
+        private double _dialogBoostDb;
+        private NightModeLevel _nightMode = NightModeLevel.Off;
+        private EarcDspMode _earcDspMode = EarcDspMode.BitExact;
         private double CurrentBaselineGainDb
         {
             get
@@ -212,9 +216,49 @@ namespace VetroAudioBridge
                 return DesiredOutChannels() > 6 ? CalibrationBaseline71Db : CalibrationBaseline51Db;
             }
         }
-        private double EffectiveGainDb => (_gainTrimDb <= -10.0 && _clientGainDb <= 0.05)
-            ? 0.0
-            : Math.Clamp(CurrentBaselineGainDb + _gainTrimDb + _clientGainDb, 0.0, 24.0);
+        public static NightModeLevel ParseNightMode(string? s) =>
+            string.Equals(s, "strong", StringComparison.OrdinalIgnoreCase) ? NightModeLevel.Strong :
+            (string.Equals(s, "light", StringComparison.OrdinalIgnoreCase) ? NightModeLevel.Light : NightModeLevel.Off);
+
+        public static string FormatNightMode(NightModeLevel m) => m switch
+        {
+            NightModeLevel.Strong => "strong",
+            NightModeLevel.Light => "light",
+            _ => "off"
+        };
+
+        public static EarcDspMode ParseEarcDspMode(string? s) =>
+            string.Equals(s, "keep-dsp", StringComparison.OrdinalIgnoreCase) ? EarcDspMode.KeepDsp :
+            (string.Equals(s, "off", StringComparison.OrdinalIgnoreCase) ? EarcDspMode.Off : EarcDspMode.BitExact);
+
+        public static string FormatEarcDspMode(EarcDspMode m) => m switch
+        {
+            EarcDspMode.KeepDsp => "keep-dsp",
+            EarcDspMode.Off => "off",
+            _ => "bit-exact"
+        };
+
+        internal static DspParams ResolveEffectiveDsp(double baselineGainDb, double gainTrimDb, double clientGainDb,
+            double dialogBoostDb, NightModeLevel nightMode, EarcDspMode earcDspMode, bool earcActive)
+        {
+            double cg = Math.Clamp(clientGainDb, 0.0, 24.0);
+            if (earcActive && earcDspMode == EarcDspMode.BitExact)
+            {
+                return new DspParams(cg, 0.0, NightModeLevel.Off);
+            }
+            if (earcActive && earcDspMode == EarcDspMode.KeepDsp)
+            {
+                return new DspParams(cg, dialogBoostDb, nightMode);
+            }
+            double totalGainDb = (gainTrimDb <= -10.0 && cg <= 0.05)
+                ? 0.0
+                : (gainTrimDb <= -10.0 ? cg : Math.Clamp(baselineGainDb + gainTrimDb + cg, 0.0, 24.0));
+            return new DspParams(totalGainDb, dialogBoostDb, nightMode);
+        }
+
+        private DspParams CurrentEffectiveDsp => ResolveEffectiveDsp(
+            CurrentBaselineGainDb, _gainTrimDb, _clientGainDb, _dialogBoostDb, _nightMode, _earcDspMode, AlsaControl.IsEarcActive);
+        private double EffectiveGainDb => CurrentEffectiveDsp.GainDb;
         private int _avOffsetMs;
         private double _discardBeforeMs;
         private volatile bool _catchUpToLiveVideo;
@@ -246,12 +290,41 @@ namespace VetroAudioBridge
         private long _pacedBaseFrames;
         private uint _lastUnderruns;
         private long _settleStartTickMs;
+        private int _activeControlOps;
         private readonly Stopwatch _playWall = new Stopwatch();
         private const double MaxWriteAheadMs = 620.0;
         private const double DspPipelineFloorMs = 240.0;
 
+        // Diagnostics & flight recorder fields (leaf _diagLock only)
+        private readonly object _diagLock = new object();
+        private readonly string _openedAtUtc = DateTime.UtcNow.ToString("O");
+        private long _playStartTickMs;
+        private double _firstFrameLatencyMs = -1.0;
+        private long _leapfrogCount;
+        private long _jumpedTooFarCount;
+        private long _fastForwardCatchUpCount;
+        private long _pcmHistoryReplayHits;
+        private long _syncCount;
+        private double _driftMinMs = double.MaxValue;
+        private double _driftMaxMs = double.MinValue;
+        private double _driftSumMs;
+        private double _maxAbsDriftMs;
+        private long _underrunIncreaseEvents;
+        private uint _lastObservedUnderruns;
+        private readonly int[] _chPeakAbs = new int[8];
+        private long _peakSampledChunks;
+        private long _nonZeroChunks;
+        private readonly List<object> _syncSamples = new List<object>(250);
+        private readonly List<object> _liveSnapshots = new List<object>(6);
+        private object? _t3AfterRestore;
+        private CancellationTokenSource? _liveProbeCts;
+        private volatile bool _liveProbeScheduled;
+        private object? _lastDebugSummary;
+
         public string SessionId => _sessionId;
+        public object? LastDebugSummary => _lastDebugSummary;
         public long LastActivityTickMs => Volatile.Read(ref _lastSyncTickMs);
+        public bool HasActiveControlOp => Volatile.Read(ref _activeControlOps) > 0;
         public void CancelNetwork() => _decoder.CancelNetwork();
 
         public PlaybackSession(string sessionId)
@@ -261,7 +334,8 @@ namespace VetroAudioBridge
         }
 
         public object Open(string url, Dictionary<string, string>? headers, int? streamIndex, int? audioOrdinal,
-            long startPositionMs, bool paused, double gainDb, string? outputMode, int avOffsetMs, double gainTrimDb = 0.0)
+            long startPositionMs, bool paused, double gainDb, string? outputMode, int avOffsetMs, double gainTrimDb = 0.0,
+            double dialogBoostDb = 0.0, string? nightMode = null, string? earcDspMode = null)
         {
             _decoder.Open(url, headers);
             var track = _decoder.SelectTrack(streamIndex, audioOrdinal);
@@ -269,6 +343,9 @@ namespace VetroAudioBridge
             _stereoDownmix = string.Equals(outputMode, "stereo-downmix", StringComparison.OrdinalIgnoreCase);
             _clientGainDb = Math.Clamp(gainDb, 0.0, 24.0);
             _gainTrimDb = Math.Clamp(gainTrimDb, -10.0, 10.0);
+            _dialogBoostDb = Math.Clamp(dialogBoostDb, 0.0, 9.0);
+            _nightMode = ParseNightMode(nightMode);
+            _earcDspMode = ParseEarcDspMode(earcDspMode);
             _avOffsetMs = Math.Clamp(avOffsetMs, -1000, 1000);
             _baseWrittenPtsMs = Math.Max(0, startPositionMs);
             _lastWrittenEndPtsMs = _baseWrittenPtsMs;
@@ -310,10 +387,27 @@ namespace VetroAudioBridge
 
             int outCh = (!_stereoDownmix && track.Channels > 6) ? 8 : 6;
             _playing = !paused;
+            _playStartTickMs = paused ? 0 : Environment.TickCount64;
             if (!paused)
             {
                 _playWall.Reset();
             }
+
+            DebugLog.RecordEvent("session", "open", new
+            {
+                urlFingerprint = DebugLog.RedactUrlFingerprint(url),
+                startPositionMs,
+                paused,
+                outputMode = _stereoDownmix ? "stereo-downmix" : "auto-mch",
+                outCh,
+                track = FormatTrack(track),
+                earcActive = AlsaControl.IsEarcActive,
+                earcDspMode = FormatEarcDspMode(_earcDspMode),
+                gainTrimDb = _gainTrimDb,
+                dialogBoostDb = _dialogBoostDb,
+                nightMode = FormatNightMode(_nightMode)
+            }, _sessionId);
+            DebugLog.PersistLastSessionSummary(BuildDebugSummary("open"));
 
             _worker = new Thread(DecodeAndFeedLoop) { IsBackground = true, Name = "vab-feeder", Priority = ThreadPriority.AboveNormal };
             _worker.Start();
@@ -330,13 +424,17 @@ namespace VetroAudioBridge
 
         public object Play(long? positionMs)
         {
-            lock (_ioLock)
+            Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+            Interlocked.Increment(ref _activeControlOps);
+            try
             {
-                lock (_stateLock)
+                lock (_ioLock)
                 {
-                    if (_disposed) throw new ObjectDisposedException(nameof(PlaybackSession));
-                    bool wasPlaying = _playing;
-                    _lastSyncTickMs = Environment.TickCount64;
+                    lock (_stateLock)
+                    {
+                        if (_disposed) throw new ObjectDisposedException(nameof(PlaybackSession));
+                        bool wasPlaying = _playing;
+                        Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
                     if (positionMs.HasValue)
                     {
                         long pos = Math.Max(0, positionMs.Value);
@@ -461,7 +559,7 @@ namespace VetroAudioBridge
                     {
                         if (_needAlsaReassert || !AlsaControl.IsRouteActive)
                         {
-                            AlsaControl.ActivateDec1();
+                            AlsaControl.ActivateDec1(!_stereoDownmix);
                             _needAlsaReassert = false;
                         }
                         if (!_playWall.IsRunning)
@@ -478,14 +576,26 @@ namespace VetroAudioBridge
                     _videoAdvancing = true;
                     _decoder.SetReadAheadPaused(false);
                     _playing = true;
+                    if (_playStartTickMs == 0) _playStartTickMs = Environment.TickCount64;
                     Monitor.PulseAll(_stateLock);
                 }
             }
+            }
+            finally
+            {
+                Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                Interlocked.Decrement(ref _activeControlOps);
+            }
+            DebugLog.RecordEvent("session", "play", new { positionMs, pcmReplay = _pendingReplayFromLiveClock }, _sessionId);
             return BuildStatus();
         }
 
         public object Pause(long? positionMs)
         {
+            Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+            Interlocked.Increment(ref _activeControlOps);
+            try
+            {
             _playing = false;
             _holdingForVideo = false;
             _decoder.SetReadAheadPaused(true);
@@ -493,7 +603,7 @@ namespace VetroAudioBridge
             {
                 lock (_stateLock)
                 {
-                    _lastSyncTickMs = Environment.TickCount64;
+                    Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
                     _needAlsaReassert = true;
                     _pendingReplayFromLiveClock = false;
                     _pcmHistory.CancelReplay();
@@ -518,11 +628,23 @@ namespace VetroAudioBridge
                     Monitor.PulseAll(_stateLock);
                 }
             }
+            }
+            finally
+            {
+                Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                Interlocked.Decrement(ref _activeControlOps);
+            }
+            CancelLiveProbe();
+            DebugLog.RecordEvent("session", "pause", new { positionMs }, _sessionId);
             return BuildStatus();
         }
 
         public object Seek(long positionMs, bool? paused)
         {
+            Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+            Interlocked.Increment(ref _activeControlOps);
+            try
+            {
             long target = Math.Max(0, positionMs);
             bool wasPlaying = _playing;
             _playing = false;
@@ -531,7 +653,7 @@ namespace VetroAudioBridge
             {
                 lock (_stateLock)
                 {
-                    _lastSyncTickMs = Environment.TickCount64;
+                    Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
                     _pendingReplayFromLiveClock = false;
                     _pcmHistory.Clear();
                     _pacedBaseFrames = 0;
@@ -559,10 +681,19 @@ namespace VetroAudioBridge
                     if (wantPlay)
                     {
                         _playing = true;
+                        _playStartTickMs = Environment.TickCount64;
                     }
                     Monitor.PulseAll(_stateLock);
                 }
             }
+            }
+            finally
+            {
+                Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                Interlocked.Decrement(ref _activeControlOps);
+            }
+            CancelLiveProbe();
+            DebugLog.RecordEvent("session", "seek", new { positionMs, paused }, _sessionId);
             return BuildStatus();
         }
 
@@ -601,10 +732,16 @@ namespace VetroAudioBridge
                     Monitor.PulseAll(_stateLock);
                 }
             }
+            _fastForwardCatchUpCount++;
+            DebugLog.RecordEvent("session", "fast_forward_catchup", new { adjustedVideoMs }, _sessionId);
         }
 
         public object SwitchTrack(int? streamIndex, int? audioOrdinal, long positionMs, bool? paused)
         {
+            Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+            Interlocked.Increment(ref _activeControlOps);
+            try
+            {
             long target = Math.Max(0, positionMs);
             _playing = false;
             _holdingForVideo = false;
@@ -613,7 +750,7 @@ namespace VetroAudioBridge
             {
                 lock (_stateLock)
                 {
-                    _lastSyncTickMs = Environment.TickCount64;
+                    Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
                     _pendingReplayFromLiveClock = false;
                     _pcmHistory.Clear();
                     _pacedBaseFrames = 0;
@@ -656,36 +793,101 @@ namespace VetroAudioBridge
                 track = FormatTrack(newTrack),
                 outputFormat = new { sampleRate = PpiAudioOut.SampleRate, bitDepth = PpiAudioOut.BitDepth, channels = DesiredOutChannels(), mode = _stereoDownmix ? "stereo-downmix" : "auto-mch" }
             };
+            }
+            finally
+            {
+                Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                Interlocked.Decrement(ref _activeControlOps);
+                CancelLiveProbe();
+                DebugLog.RecordEvent("session", "switch_track", new { streamIndex, audioOrdinal, positionMs, paused }, _sessionId);
+            }
         }
 
-        public object UpdateConfig(string? outputMode, int? avOffsetMs, double? gainTrimDb = null)
+        public object UpdateConfig(string? outputMode, int? avOffsetMs, double? gainTrimDb = null,
+            double? dialogBoostDb = null, string? nightMode = null, string? earcDspMode = null)
         {
-            lock (_ioLock)
+            Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+            Interlocked.Increment(ref _activeControlOps);
+            try
             {
-                lock (_stateLock)
+                lock (_ioLock)
                 {
-                    if (!string.IsNullOrEmpty(outputMode))
+                    lock (_stateLock)
                     {
-                        bool nextDownmix = string.Equals(outputMode, "stereo-downmix", StringComparison.OrdinalIgnoreCase);
-                        if (nextDownmix != _stereoDownmix)
+                        if (_disposed) throw new ObjectDisposedException(nameof(PlaybackSession));
+                        Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                        if (!string.IsNullOrEmpty(outputMode))
                         {
-                            _stereoDownmix = nextDownmix;
-                            _pendingReplayFromLiveClock = false;
+                            bool nextDownmix = string.Equals(outputMode, "stereo-downmix", StringComparison.OrdinalIgnoreCase);
+                            if (nextDownmix != _stereoDownmix)
+                            {
+                                _stereoDownmix = nextDownmix;
+                                int nextOutCh = DesiredOutChannels();
+                                _pendingReplayFromLiveClock = false;
+                                _pcmHistory.Clear();
+                                _resampler.Reset();
+                                _needResamplerReset = false;
+                                _hasPendingComp = false;
+                                _lastCompensation = 0;
+                                if (NeedsAudioOutReopenForOutputModeChange(_audioOut.IsOpen, _audioOut.Channels, nextOutCh, AlsaControl.IsEarcActive))
+                                {
+                                    _audioOut.CloseAndFlush();
+                                    _hasWrittenPts = false;
+                                    _pacedBaseFrames = 0;
+                                    _lastUnderruns = 0;
+                                    _highDriftStreak = 0;
+                                    _playWall.Reset();
+                                }
+                                if (AlsaControl.IsRouteActive)
+                                {
+                                    AlsaControl.UpdateOutputMode(!_stereoDownmix);
+                                }
+                            }
+                        }
+                        if (avOffsetMs.HasValue)
+                        {
+                            _avOffsetMs = Math.Clamp(avOffsetMs.Value, -1000, 1000);
+                        }
+                        if (gainTrimDb.HasValue)
+                        {
+                            _gainTrimDb = Math.Clamp(gainTrimDb.Value, -10.0, 10.0);
                             _pcmHistory.Clear();
-                            _resampler.Reset();
-                            _hasPendingComp = false;
-                            _lastCompensation = 0;
+                        }
+                        if (dialogBoostDb.HasValue)
+                        {
+                            _dialogBoostDb = Math.Clamp(dialogBoostDb.Value, 0.0, 9.0);
+                            _pcmHistory.Clear();
+                        }
+                        if (!string.IsNullOrEmpty(nightMode))
+                        {
+                            _nightMode = ParseNightMode(nightMode);
+                            _pcmHistory.Clear();
+                        }
+                        if (!string.IsNullOrEmpty(earcDspMode))
+                        {
+                            _earcDspMode = ParseEarcDspMode(earcDspMode);
+                            _pcmHistory.Clear();
                         }
                     }
-                    if (avOffsetMs.HasValue)
-                    {
-                        _avOffsetMs = Math.Clamp(avOffsetMs.Value, -1000, 1000);
-                    }
-                    if (gainTrimDb.HasValue)
-                    {
-                        _gainTrimDb = Math.Clamp(gainTrimDb.Value, -10.0, 10.0);
-                    }
                 }
+            }
+            finally
+            {
+                Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                Interlocked.Decrement(ref _activeControlOps);
+            }
+            DebugLog.RecordEvent("session", "config", new
+            {
+                outputMode = _stereoDownmix ? "stereo-downmix" : "auto-mch",
+                avOffsetMs = _avOffsetMs,
+                gainTrimDb = _gainTrimDb,
+                dialogBoostDb = _dialogBoostDb,
+                nightMode = FormatNightMode(_nightMode),
+                earcDspMode = FormatEarcDspMode(_earcDspMode)
+            }, _sessionId);
+            if (!string.IsNullOrEmpty(outputMode) && _playing && _audioOut.IsStarted)
+            {
+                ScheduleDelayedProbe("CONFIG_OUTPUT_MODE", 250);
             }
             return BuildStatus();
         }
@@ -789,6 +991,7 @@ namespace VetroAudioBridge
                 else if (remainingAheadMs > 6000.0 || (Environment.TickCount64 - _holdStartedTickMs) > 4500)
                 {
                     long targetMs = (long)Math.Round(Math.Max(0, liveVideoPlusOffset));
+                    DebugLog.RecordEvent("session", "hold_timeout_seek", new { remainingAheadMs, targetMs }, _sessionId);
                     Seek(targetMs, false);
                     _resyncCount++;
                     resynced = true;
@@ -798,12 +1001,46 @@ namespace VetroAudioBridge
 
             if (_playing && !_holdingForVideo && _audioOut.IsOpen && _audioOut.IsStarted && _hasWrittenPts)
             {
-                var (bufferedMs, _, _, _, _) = _audioOut.QueryTelemetry();
+                var (bufferedMs, _, _, curUr, _) = _audioOut.QueryTelemetry();
                 double writtenMs = Volatile.Read(ref _lastWrittenEndPtsMs);
                 double effectiveLatencyMs = DspPipelineFloorMs + Math.Max(0.0, bufferedMs);
                 double audioClockMs = Math.Max(0, writtenMs - effectiveLatencyMs - _avOffsetMs);
                 double driftMs = audioClockMs - adjustedVideoMs;
                 _lastDriftMs = driftMs;
+
+                lock (_diagLock)
+                {
+                    _syncCount++;
+                    if (driftMs < _driftMinMs) _driftMinMs = driftMs;
+                    if (driftMs > _driftMaxMs) _driftMaxMs = driftMs;
+                    _driftSumMs += driftMs;
+                    double absD = Math.Abs(driftMs);
+                    if (absD > _maxAbsDriftMs) _maxAbsDriftMs = absD;
+                    if (curUr > _lastObservedUnderruns)
+                    {
+                        _underrunIncreaseEvents++;
+                        _lastObservedUnderruns = curUr;
+                        DebugLog.RecordEvent("session", "underrun_delta", new { underruns = curUr, bufferedMs = Math.Round(bufferedMs, 1), driftMs = Math.Round(driftMs, 1) }, _sessionId);
+                    }
+                    if (DebugLog.IsDebugEnabled || (_syncCount % 20 == 0) || absD > 100.0)
+                    {
+                        if (_syncSamples.Count >= 250) _syncSamples.RemoveAt(0);
+                        _syncSamples.Add(new
+                        {
+                            tsMs = Math.Max(0L, Environment.TickCount64 - _playStartTickMs),
+                            vMs = Math.Round(adjustedVideoMs, 1),
+                            aMs = Math.Round(audioClockMs, 1),
+                            drift = Math.Round(driftMs, 1),
+                            bufMs = Math.Round(bufferedMs, 1),
+                            comp = _lastCompensation,
+                            compRc = _resampler.LastCompensationRc,
+                            ur = curUr,
+                            eno = _audioOut.EnobufsCount,
+                            httpKB = _decoder.HttpBufferedKB,
+                            hold = _holdingForVideo
+                        });
+                    }
+                }
 
                 long sinceSettleMs = Math.Max(0L, Environment.TickCount64 - _settleStartTickMs);
                 double absDrift = Math.Abs(driftMs);
@@ -873,12 +1110,14 @@ namespace VetroAudioBridge
                             }
                             _decoder.SetReadAheadPaused(true, 12 * 1024 * 1024);
                             _audioOut.CloseAndFlush();
+                            DebugLog.RecordEvent("session", "hold_start", new { driftMs = Math.Round(driftMs, 1), targetPtsMs = Math.Round(writtenMs, 1) }, _sessionId);
                         }
                         else if (driftMs < -800.0 && driftMs > -12000.0)
                         {
                             FastForwardCatchUp(adjustedVideoMs);
                             _resyncCount++;
                             resynced = true;
+                            DebugLog.RecordEvent("session", "resync_ff", new { driftMs = Math.Round(driftMs, 1), resyncCount = _resyncCount }, _sessionId);
                         }
                         else
                         {
@@ -886,6 +1125,7 @@ namespace VetroAudioBridge
                             Seek(targetMs, false);
                             _resyncCount++;
                             resynced = true;
+                            DebugLog.RecordEvent("session", "resync_seek", new { driftMs = Math.Round(driftMs, 1), targetMs, resyncCount = _resyncCount }, _sessionId);
                         }
                     }
                 }
@@ -894,15 +1134,12 @@ namespace VetroAudioBridge
             return BuildSyncResponse(resynced);
         }
 
-        private bool EnsureAudioOutOpenForPlayback(bool allowHttpPrebuffer)
+        private bool WaitForHttpPrebuffer()
         {
-            if (_audioOut.IsOpen) return true;
-
             // Right after a multi-second GOP catch-up skip, the HTTP ring can be nearly empty (~0 KB),
             // causing immediate UnderFlw!!! + AV_SYNC(UNLOCK) on FirstFeed. Build a >= 6 MB cushion
-            // (capped at 500 ms) before opening DEC1 so FirstFeed fills PreStartFrames from RAM cleanly.
-            if (allowHttpPrebuffer &&
-                _decoder.IsHttpStream &&
+            // (capped at 500 ms) BEFORE decoding the first batch or opening DEC1.
+            if (_decoder.IsHttpStream &&
                 !_decoder.IsHttpRingEof &&
                 (_decoder.HttpTotalLength < 0 || _decoder.HttpTotalLength >= 4 * 1024 * 1024) &&
                 _decoder.HttpBufferedKB < 2048)
@@ -917,13 +1154,42 @@ namespace VetroAudioBridge
                 }
                 if (_stopRequested || _disposed || !_playing || _holdingForVideo) return false;
             }
+            return true;
+        }
 
+        private bool EnsureAlsaRouteReady()
+        {
             if (_needAlsaReassert || !AlsaControl.IsRouteActive)
             {
-                AlsaControl.ActivateDec1();
+                AlsaControl.ActivateDec1(!_stereoDownmix);
                 _needAlsaReassert = false;
             }
-            _audioOut.Open(DesiredOutChannels());
+            return !_stopRequested && !_disposed && _playing && !_holdingForVideo;
+        }
+
+        private bool EnsureAudioOutOpenForPlayback(bool allowHttpPrebuffer)
+        {
+            int targetCh = DesiredOutChannels();
+            if (_audioOut.IsOpen)
+            {
+                if (!NeedsAudioOutReopenForChannels(true, _audioOut.Channels, targetCh)) return true;
+                _audioOut.CloseAndFlush();
+                _hasWrittenPts = false;
+                _pacedBaseFrames = 0;
+                _lastUnderruns = 0;
+                _highDriftStreak = 0;
+                _playWall.Reset();
+            }
+
+            if (allowHttpPrebuffer && !WaitForHttpPrebuffer())
+            {
+                return false;
+            }
+            if (!EnsureAlsaRouteReady())
+            {
+                return false;
+            }
+            _audioOut.Open(targetCh);
             _pacedBaseFrames = 0;
             _lastUnderruns = 0;
             if (_stopRequested || _disposed || !_playing || _holdingForVideo)
@@ -987,8 +1253,8 @@ namespace VetroAudioBridge
                         }
 
                         // Two-gate buffer pacing once DEC1 is open and actively draining; skip telemetry while
-                        // catching up before FirstFeed so initial decode runs at full speed with zero overhead.
-                        if (_audioOut.IsOpen && _hasWrittenPts)
+                        // catching up or pre-filling before ppi_mm_audioout_start() so startup fills cleanly at full speed.
+                        if (_audioOut.IsOpen && _audioOut.IsStarted && _hasWrittenPts)
                         {
                             var (bufMs, _, _, curUnderruns, _) = _audioOut.QueryTelemetry();
                             double writtenDurMs = (_audioOut.WrittenFrames - _pacedBaseFrames) * 1000.0 / PpiAudioOut.SampleRate;
@@ -1042,15 +1308,21 @@ namespace VetroAudioBridge
                                 bool firstFrame = !_hasWrittenPts;
                                 if (firstFrame)
                                 {
+                                    _pcmHistoryReplayHits++;
                                     _baseWrittenPtsMs = replayPtsMs;
                                     _pacedBaseFrames = _audioOut.WrittenFrames;
                                     _settleStartTickMs = Environment.TickCount64;
                                     _playWall.Restart();
                                 }
+                                SampleOutputPeaks(replayBuf, replayBytes, _audioOut.Channels);
                                 if (_audioOut.WriteBlocking(replayBuf, 0, replayBytes, () => _stopRequested || _disposed || !_playing || _holdingForVideo))
                                 {
                                     Volatile.Write(ref _lastWrittenEndPtsMs, replayEndPtsMs);
-                                    if (firstFrame) _hasWrittenPts = true;
+                                    if (firstFrame)
+                                    {
+                                        _hasWrittenPts = true;
+                                        ScheduleLivePlaybackProbeIfNeeded();
+                                    }
                                 }
                                 continue;
                             }
@@ -1075,38 +1347,42 @@ namespace VetroAudioBridge
                             _lastCompensation = _resampler.CurrentCompensationDelta;
                         }
 
+                        // Before decoding the very first pre-start batch, complete HTTP prebuffer (~0-500 ms)
+                        // and ALSA DEC1 routing (~80 ms) while comprC2D7 is still CLOSED so DEC1 never sits
+                        // open & empty waiting for FirstFeed (eliminates 215-473 ms dev[7] buffer empty stalls).
+                        if (!_audioOut.IsOpen && !_hasWrittenPts)
+                        {
+                            if (!WaitForHttpPrebuffer()) continue;
+                            if (!EnsureAlsaRouteReady()) continue;
+                        }
+
                         double discardBefore = _discardBeforeMs;
                         Func<double>? liveDiscardFn = _catchUpToLiveVideo ? ComputeLiveDiscardBeforeMs : null;
                         bool jumpedTooFarAhead = false;
                         bool needLeapfrog = false;
                         double retrySeekTargetMs = 0;
                         int outCh = DesiredOutChannels();
+                        // Coalesce small-frame codecs (TrueHD = 40 samples = 960 B / 0.83 ms) into full DEC1 fragments:
+                        // PreStartFrames (7168 frames = 7 fragments = 149.3 ms) before ppi_mm_audioout_start() so one
+                        // single WriteBlocking delivers FirstFeed AND triggers MCH PCM Renderer Start immediately,
+                        // and 1024 samples (1 fragment = 21.3 ms = 16 exact 64-frame DRC blocks) in steady state.
+                        int minBatchSamples = (!_audioOut.IsStarted)
+                            ? PpiAudioOut.PreStartFramesForChannels(outCh)
+                            : PpiAudioOut.ChunkFrames;
                         bool got = _decoder.DecodeNext(
                             _resampler,
                             _stereoDownmix,
                             outCh,
-                            EffectiveGainDb,
+                            CurrentEffectiveDsp,
                             discardBefore,
                             (buf, bytes, outSamples, framePtsMs, frameEndPtsMs) =>
                             {
                                 if (jumpedTooFarAhead || _stopRequested || _disposed || !_playing || _holdingForVideo) return;
                                 bool firstFrame = !_hasWrittenPts;
-                                if (firstFrame && !_audioOut.IsOpen)
-                                {
-                                    if (!EnsureAudioOutOpenForPlayback(allowHttpPrebuffer: true)) return;
-                                    if (_catchUpToLiveVideo)
-                                    {
-                                        double liveAfterOpen = ComputeLiveDiscardBeforeMs();
-                                        if (frameEndPtsMs < liveAfterOpen - 30.0)
-                                        {
-                                            // DEC1 open + prebuffer took ~100-500 ms; skip stale pre-open
-                                            // frames so FirstFeed aligns directly to post-open live video.
-                                            return;
-                                        }
-                                    }
-                                }
                                 if (firstFrame && _catchUpToLiveVideo)
                                 {
+                                    // Wait for live video alignment BEFORE opening comprC2D7 so DEC1 never sits
+                                    // open with 0 bytes queued.
                                     while (!_stopRequested && !_disposed && _playing && !_holdingForVideo)
                                     {
                                         double liveTargetMs = ComputeLiveDiscardBeforeMs();
@@ -1126,9 +1402,10 @@ namespace VetroAudioBridge
                                 }
                                 _discardBeforeMs = 0;
                                 _catchUpToLiveVideo = false;
-                                if (!_audioOut.IsOpen)
+                                if (!_audioOut.IsOpen || NeedsAudioOutReopenForChannels(true, _audioOut.Channels, outCh))
                                 {
                                     if (!EnsureAudioOutOpenForPlayback(allowHttpPrebuffer: false)) return;
+                                    firstFrame = !_hasWrittenPts;
                                 }
                                 if (firstFrame)
                                 {
@@ -1136,12 +1413,29 @@ namespace VetroAudioBridge
                                     _pacedBaseFrames = _audioOut.WrittenFrames;
                                     _settleStartTickMs = Environment.TickCount64;
                                     _playWall.Restart();
+                                    if (_firstFrameLatencyMs < 0 && _playStartTickMs > 0)
+                                    {
+                                        _firstFrameLatencyMs = Math.Max(0, Environment.TickCount64 - _playStartTickMs);
+                                    }
+                                    DebugLog.RecordEvent("session", "first_frame", new
+                                    {
+                                        framePtsMs = Math.Round(framePtsMs, 1),
+                                        outCh,
+                                        bytes,
+                                        latencyMs = _firstFrameLatencyMs,
+                                        httpBufKB = _decoder.HttpBufferedKB
+                                    }, _sessionId);
                                 }
+                                SampleOutputPeaks(buf, bytes, outCh);
                                 if (_audioOut.WriteBlocking(buf, 0, bytes, () => _stopRequested || _disposed || !_playing || _holdingForVideo))
                                 {
                                     _pcmHistory.Append(buf, 0, bytes, framePtsMs, frameEndPtsMs, outCh, _stereoDownmix);
                                     Volatile.Write(ref _lastWrittenEndPtsMs, frameEndPtsMs);
-                                    if (firstFrame) _hasWrittenPts = true;
+                                    if (firstFrame)
+                                    {
+                                        _hasWrittenPts = true;
+                                        ScheduleLivePlaybackProbeIfNeeded();
+                                    }
                                 }
                             },
                             liveDiscardFn,
@@ -1160,13 +1454,16 @@ namespace VetroAudioBridge
                                     }
                                 }
                                 return false;
-                            });
+                            },
+                            minBatchSamples);
 
                         if (needLeapfrog && !_stopRequested && !_disposed && _playing && !_holdingForVideo)
                         {
                             _catchUpLeapfrogUsed = true;
+                            _leapfrogCount++;
                             double liveTargetMs = ComputeLiveDiscardBeforeMs();
                             double minFwdMs = _decoder.CurrentPtsMs + 500.0;
+                            DebugLog.RecordEvent("session", "leapfrog", new { liveTargetMs = Math.Round(liveTargetMs, 1), minFwdMs = Math.Round(minFwdMs, 1) }, _sessionId);
                             if (_decoder.Seek((long)Math.Round(liveTargetMs), allowForwardCue: true, minForwardPtsMs: minFwdMs))
                             {
                                 _pcmHistory.Clear();
@@ -1178,6 +1475,8 @@ namespace VetroAudioBridge
 
                         if (jumpedTooFarAhead && !_stopRequested && !_disposed && _playing && !_holdingForVideo)
                         {
+                            _jumpedTooFarCount++;
+                            DebugLog.RecordEvent("session", "jumped_too_far", new { retrySeekTargetMs = Math.Round(retrySeekTargetMs, 1) }, _sessionId);
                             _audioOut.CloseAndFlush();
                             _pcmHistory.Clear();
                             _resampler.Reset();
@@ -1187,6 +1486,7 @@ namespace VetroAudioBridge
 
                         if (!got && _decoder.IsEof && _playing && !_holdingForVideo)
                         {
+                            DebugLog.RecordEvent("session", "eof_drain", null, _sessionId);
                             _audioOut.DrainEof(() => _stopRequested || _disposed || !_playing || _holdingForVideo);
                             _eof = true;
                             _playing = false;
@@ -1197,6 +1497,8 @@ namespace VetroAudioBridge
                 {
                     _lastError = ex.Message;
                     _playing = false;
+                    DebugLog.RecordEvent("session", "worker_error", new { error = DebugLog.RedactString(ex.Message) }, _sessionId);
+                    DebugLog.PersistLastSessionSummary(BuildDebugSummary("worker-error"));
                     Thread.Sleep(50);
                 }
             }
@@ -1244,10 +1546,19 @@ namespace VetroAudioBridge
             }
         }
 
+        internal static int DesiredOutChannelsFor(int trackChannels, bool stereoDownmix) =>
+            (!stereoDownmix && trackChannels > 6) ? 8 : 6;
+
+        internal static bool NeedsAudioOutReopenForChannels(bool isOpen, int openChannels, int desiredChannels) =>
+            isOpen && openChannels != desiredChannels;
+
+        internal static bool NeedsAudioOutReopenForOutputModeChange(bool isOpen, int openChannels, int desiredChannels, bool earcActive) =>
+            NeedsAudioOutReopenForChannels(isOpen, openChannels, desiredChannels) || (isOpen && earcActive);
+
         private int DesiredOutChannels()
         {
             var t = _decoder.ActiveTrack;
-            return (!_stereoDownmix && t != null && t.Channels > 6) ? 8 : 6;
+            return DesiredOutChannelsFor(t != null ? t.Channels : 0, _stereoDownmix);
         }
 
         private double CurrentEstimatedAudioMsLocked()
@@ -1268,6 +1579,7 @@ namespace VetroAudioBridge
             double audioClockMs = _hasWrittenPts ? Math.Max(0, writtenMs - effectiveLatencyMs - _avOffsetMs) : _baseWrittenPtsMs;
             string state = _disposed ? "STOPPED" : (_eof ? "EOS" : (_buffering ? "BUFFERING" : (_playing ? "PLAYING" : "PAUSED")));
 
+            var eff = CurrentEffectiveDsp;
             return new
             {
                 ok = true,
@@ -1295,7 +1607,14 @@ namespace VetroAudioBridge
                 gainDb = _clientGainDb,
                 gainTrimDb = _gainTrimDb,
                 baselineGainDb = CurrentBaselineGainDb,
-                effectiveGainDb = EffectiveGainDb,
+                effectiveGainDb = eff.GainDb,
+                dialogBoostDb = _dialogBoostDb,
+                nightMode = FormatNightMode(_nightMode),
+                earcDspMode = FormatEarcDspMode(_earcDspMode),
+                earcActive = AlsaControl.IsEarcActive,
+                effectiveDialogBoostDb = eff.DialogBoostDb,
+                effectiveNightMode = FormatNightMode(eff.NightMode),
+                bitExactActive = eff.IsBitExact,
                 decodedPtsMs = Math.Round(_decoder.CurrentPtsMs, 1),
                 discardBeforeMs = Math.Round(_discardBeforeMs, 1),
                 catchUp = _catchUpToLiveVideo,
@@ -1324,12 +1643,217 @@ namespace VetroAudioBridge
             bridgeReason = t.BridgeReason
         };
 
+        private void SampleOutputPeaks(byte[] buf, int byteCount, int channels)
+        {
+            if (channels <= 0 || channels > 8 || byteCount < channels * 3) return;
+            int frameBytes = channels * 3;
+            int totalFrames = byteCount / frameBytes;
+            if (totalFrames <= 0) return;
+            int step = Math.Max(1, totalFrames / 16);
+            Span<int> localMax = stackalloc int[8];
+            bool anyNonZero = false;
+            for (int f = 0; f < totalFrames; f += step)
+            {
+                int baseOff = f * frameBytes;
+                for (int ch = 0; ch < channels; ch++)
+                {
+                    int off = baseOff + ch * 3;
+                    int raw = buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16);
+                    if ((raw & 0x800000) != 0) raw |= unchecked((int)0xFF000000);
+                    int abs = raw < 0 ? (raw == int.MinValue ? 8388608 : -raw) : raw;
+                    if (abs > 0) anyNonZero = true;
+                    if (abs > localMax[ch]) localMax[ch] = abs;
+                }
+            }
+            lock (_diagLock)
+            {
+                _peakSampledChunks++;
+                if (anyNonZero) _nonZeroChunks++;
+                for (int ch = 0; ch < channels; ch++)
+                {
+                    if (localMax[ch] > _chPeakAbs[ch]) _chPeakAbs[ch] = localMax[ch];
+                }
+            }
+        }
+
+        private double[] GetChannelPeaksDb()
+        {
+            var res = new double[8];
+            lock (_diagLock)
+            {
+                for (int i = 0; i < 8; i++)
+                {
+                    int pk = _chPeakAbs[i];
+                    res[i] = pk <= 0 ? -144.0 : Math.Round(20.0 * Math.Log10(pk / 8388608.0), 1);
+                }
+            }
+            return res;
+        }
+
+        private void CancelLiveProbe()
+        {
+            CancellationTokenSource? cts;
+            lock (_diagLock)
+            {
+                cts = _liveProbeCts;
+                _liveProbeCts = null;
+            }
+            try { cts?.Cancel(); } catch { }
+            try { cts?.Dispose(); } catch { }
+        }
+
+        private void ScheduleLivePlaybackProbeIfNeeded()
+        {
+            if (_liveProbeScheduled || _disposed) return;
+            _liveProbeScheduled = true;
+            ScheduleDelayedProbe("T2_LIVE_PLAYING", 2500);
+        }
+
+        private void ScheduleDelayedProbe(string tag, int delayMs)
+        {
+            if (_disposed) return;
+            var cts = new CancellationTokenSource();
+            lock (_diagLock)
+            {
+                var prev = _liveProbeCts;
+                _liveProbeCts = cts;
+                try { prev?.Cancel(); } catch { }
+                try { prev?.Dispose(); } catch { }
+            }
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(delayMs, cts.Token).ConfigureAwait(false);
+                    if (_disposed || cts.IsCancellationRequested || !_playing || !_audioOut.IsStarted) return;
+                    var alsaSnap = AlsaControl.CapturePlaybackDiagnosticSnapshot(tag);
+                    var dmesgSnap = DebugLog.CaptureKernelAudioDmesg(100);
+                    var entry = new
+                    {
+                        tag,
+                        tsUtc = DateTime.UtcNow.ToString("O"),
+                        uptimeSec = DebugLog.ReadProcUptimeSec(),
+                        sessionStatus = BuildStatus(),
+                        alsa = alsaSnap,
+                        dmesg = dmesgSnap
+                    };
+                    lock (_diagLock)
+                    {
+                        if (_liveSnapshots.Count >= 6) _liveSnapshots.RemoveAt(0);
+                        _liveSnapshots.Add(entry);
+                    }
+                    DebugLog.RecordEvent("probe", "live_snapshot", new { tag }, _sessionId);
+                    DebugLog.PersistLastSessionSummary(BuildDebugSummary("live-" + tag));
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    DebugLog.RecordEvent("probe", "live_snapshot_error", new { tag, error = DebugLog.RedactString(ex.Message) }, _sessionId);
+                }
+            });
+        }
+
+        public object CaptureManualLiveSnapshot(string? label)
+        {
+            string tag = string.IsNullOrWhiteSpace(label) ? "MANUAL_LIVE" : label.Trim();
+            var alsaSnap = AlsaControl.CapturePlaybackDiagnosticSnapshot(tag);
+            var dmesgSnap = DebugLog.CaptureKernelAudioDmesg(120);
+            var entry = new
+            {
+                tag,
+                tsUtc = DateTime.UtcNow.ToString("O"),
+                uptimeSec = DebugLog.ReadProcUptimeSec(),
+                sessionStatus = BuildStatus(),
+                alsa = alsaSnap,
+                dmesg = dmesgSnap
+            };
+            lock (_diagLock)
+            {
+                if (_liveSnapshots.Count >= 6) _liveSnapshots.RemoveAt(0);
+                _liveSnapshots.Add(entry);
+            }
+            DebugLog.RecordEvent("probe", "manual_snapshot", new { tag }, _sessionId);
+            DebugLog.PersistLastSessionSummary(BuildDebugSummary("manual-" + tag));
+            return entry;
+        }
+
+        public object BuildDebugSummary(string reason, object? preDisposeDecoder = null, object? preDisposeResampler = null, object? preDisposeAudioOut = null)
+        {
+            object statusSnap = BuildStatus();
+            double[] peaks = GetChannelPeaksDb();
+            long syncCount;
+            double driftMin, driftMax, driftAvg, maxAbsDrift;
+            long urInc, peakChunks, nonZeroChunks;
+            object[] samples;
+            object[] snapshots;
+            object? t3;
+            lock (_diagLock)
+            {
+                syncCount = _syncCount;
+                driftMin = _syncCount > 0 && _driftMinMs != double.MaxValue ? Math.Round(_driftMinMs, 2) : 0.0;
+                driftMax = _syncCount > 0 && _driftMaxMs != double.MinValue ? Math.Round(_driftMaxMs, 2) : 0.0;
+                driftAvg = _syncCount > 0 ? Math.Round(_driftSumMs / _syncCount, 2) : 0.0;
+                maxAbsDrift = Math.Round(_maxAbsDriftMs, 2);
+                urInc = _underrunIncreaseEvents;
+                peakChunks = _peakSampledChunks;
+                nonZeroChunks = _nonZeroChunks;
+                samples = _syncSamples.ToArray();
+                snapshots = _liveSnapshots.ToArray();
+                t3 = _t3AfterRestore;
+            }
+            return new
+            {
+                sessionId = _sessionId,
+                reason,
+                openedAtUtc = _openedAtUtc,
+                capturedAtUtc = DateTime.UtcNow.ToString("O"),
+                uptimeSec = DebugLog.ReadProcUptimeSec(),
+                firstFrameLatencyMs = _firstFrameLatencyMs,
+                counters = new
+                {
+                    leapfrogCount = _leapfrogCount,
+                    jumpedTooFarCount = _jumpedTooFarCount,
+                    fastForwardCatchUpCount = _fastForwardCatchUpCount,
+                    pcmHistoryReplayHits = _pcmHistoryReplayHits,
+                    resyncCount = _resyncCount,
+                    holdCount = _holdCount
+                },
+                syncStats = new
+                {
+                    syncCount,
+                    driftMinMs = driftMin,
+                    driftMaxMs = driftMax,
+                    driftAvgMs = driftAvg,
+                    maxAbsDriftMs = maxAbsDrift,
+                    underrunIncreaseEvents = urInc
+                },
+                pcmPeaks = new
+                {
+                    sampledChunks = peakChunks,
+                    nonZeroChunks,
+                    channelsDb = peaks
+                },
+                status = statusSnap,
+                decoder = preDisposeDecoder ?? _decoder.GetDebugInfo(),
+                resampler = preDisposeResampler ?? _resampler.GetDebugInfo(),
+                audioOut = preDisposeAudioOut ?? _audioOut.GetDebugInfo(),
+                alsa = AlsaControl.GetDebugSummary(),
+                t3AfterRestore = t3,
+                liveSnapshots = snapshots,
+                syncSamples = samples,
+                lastError = _lastError
+            };
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             _stopRequested = true;
             _playing = false;
+            CancelLiveProbe();
             _decoder.CancelNetwork();
             lock (_stateLock)
             {
@@ -1339,8 +1863,14 @@ namespace VetroAudioBridge
             {
                 _worker.Join(1500);
             }
+            object? preDec = null;
+            object? preRes = null;
+            object? preOut = null;
             lock (_ioLock)
             {
+                try { preDec = _decoder.GetDebugInfo(); } catch { }
+                try { preRes = _resampler.GetDebugInfo(); } catch { }
+                try { preOut = _audioOut.GetDebugInfo(); } catch { }
                 _pcmHistory.Release();
                 _audioOut.Dispose();
                 _resampler.Dispose();
@@ -1350,6 +1880,15 @@ namespace VetroAudioBridge
             {
                 AlsaControl.Restore();
             }
+            lock (_diagLock)
+            {
+                _t3AfterRestore = AlsaControl.GetDebugSummary();
+            }
+            DebugLog.RecordEvent("session", "dispose", new { firstFrameLatencyMs = _firstFrameLatencyMs, syncCount = _syncCount, resyncCount = _resyncCount }, _sessionId);
+            var summary = BuildDebugSummary("dispose", preDec, preRes, preOut);
+            _lastDebugSummary = summary;
+            DebugLog.PersistLastSessionSummary(summary);
+            DebugLog.Flush();
         }
     }
 }

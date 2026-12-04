@@ -26,6 +26,11 @@ namespace VetroAudioBridge
         private long _writtenFrames;
         private ulong _maxBufferBytes;
         private int _enobufsCount;
+        private int _lastOpenRc;
+        private int _lastStartRc;
+        private int _openCount;
+        private int _closeCount;
+        private uint _lastUnderrunCount;
 
         public int Channels => _channels;
         public int FrameBytes => _frameBytes;
@@ -37,6 +42,38 @@ namespace VetroAudioBridge
         public bool IsStarted => _started;
         public long WrittenFrames => _writtenFrames;
         public int EnobufsCount => _enobufsCount;
+
+        public object GetDebugInfo()
+        {
+            lock (_lock)
+            {
+                return new
+                {
+                    card = 2,
+                    device = 7,
+                    isOpen = _opened,
+                    isStarted = _started,
+                    channels = _channels,
+                    fragments = _fragments,
+                    fragmentBytes = _fragmentBytes,
+                    bufferCapacityMs = Math.Round(BufferCapacityMs, 1),
+                    maxBufferBytes = _maxBufferBytes,
+                    writtenFrames = _writtenFrames,
+                    enobufsCount = _enobufsCount,
+                    openCount = _openCount,
+                    closeCount = _closeCount,
+                    lastOpenRc = _lastOpenRc,
+                    lastStartRc = _lastStartRc,
+                    lastUnderrunCount = _lastUnderrunCount
+                };
+            }
+        }
+
+        public static int PreStartFramesForChannels(int channels)
+        {
+            uint fragments = channels > 6 ? PreferredFragments8Ch : PreferredFragments6Ch;
+            return (int)Math.Min(MaxPreStartFrames, (long)Math.Max(3, (int)fragments - 2) * ChunkFrames);
+        }
 
         public void Open(int channels)
         {
@@ -93,6 +130,7 @@ namespace VetroAudioBridge
 
             var dev = new NativeInterop.AudioOutDev { Card = 2, Device = 7 };
             int openRc = NativeInterop.ppi_mm_audioout_open!(ref dev, _fmt, _handle);
+            _lastOpenRc = openRc;
             if (openRc != 0)
             {
                 CloseLocked();
@@ -100,6 +138,7 @@ namespace VetroAudioBridge
             }
 
             NativeInterop.ppi_mm_audioout_get_max_buffer_size!(_handle, out _maxBufferBytes);
+            _openCount++;
             _opened = true;
             _started = false;
             return 0;
@@ -109,6 +148,7 @@ namespace VetroAudioBridge
         {
             if (_started || !_opened || _handle == IntPtr.Zero) return;
             int src = NativeInterop.ppi_mm_audioout_start!(_handle);
+            _lastStartRc = src;
             if (src != 0) throw new InvalidOperationException("ppi_mm_audioout_start rc=" + src);
             _started = true;
         }
@@ -213,6 +253,7 @@ namespace VetroAudioBridge
                 }
                 NativeInterop.ppi_mm_audioout_get_buffered_frame_count!(_handle, out uint bfBytes);
                 NativeInterop.ppi_mm_audioout_get_underrun_count!(_handle, out uint ur);
+                _lastUnderrunCount = ur;
                 double ms = bfBytes * 1000.0 / ((double)SampleRate * _frameBytes);
                 uint frames = bfBytes / (uint)_frameBytes;
                 return (ms, frames, bfBytes, ur, 0);
@@ -232,10 +273,12 @@ namespace VetroAudioBridge
             IntPtr h = _handle;
             IntPtr f = _fmt;
             bool wasStarted = _started;
+            bool wasOpened = _opened;
             _handle = IntPtr.Zero;
             _fmt = IntPtr.Zero;
             _opened = false;
             _started = false;
+            if (wasOpened) _closeCount++;
             if (h != IntPtr.Zero)
             {
                 if (wasStarted)
