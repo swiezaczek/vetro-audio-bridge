@@ -8,8 +8,9 @@ var daemonLib = require('./daemon.js');
 var httpApi = require('./http-api.js');
 var ui = require('./ui.js');
 var debugExport = require('./debug-export.js');
+var tvSound = require('./tv-sound.js');
 
-var VERSION = '0.1.1-beta.1';
+var VERSION = '0.2.0-beta.1';
 var MAX_BODY = 16384;
 var DEBUG_TTL_MS = 4 * 3600 * 1000;
 
@@ -131,6 +132,8 @@ module.exports = function (ctx) {
             ? Math.max(0, Math.min(9, Math.round(c.dialogBoostDb))) : 0;
         var nightMode = (c.nightMode === 'light' || c.nightMode === 'strong') ? c.nightMode : 'off';
         var earcDspMode = (c.earcDspMode === 'keep-dsp' || c.earcDspMode === 'off') ? c.earcDspMode : 'bit-exact';
+        var tvDspGuard = (c.tvDspGuard === 'keep-tone' || c.tvDspGuard === 'off') ? c.tvDspGuard : 'full';
+        var smartCardMode = c.smartCardMode !== false;
         var idleSec = typeof c.idleTimeoutSec === 'number' && isFinite(c.idleTimeoutSec)
             ? Math.max(10, Math.min(3600, Math.round(c.idleTimeoutSec))) : 60;
         var rawDebug = Boolean(c.debugMode);
@@ -146,6 +149,8 @@ module.exports = function (ctx) {
             dialogBoostDb: dialogBoost,
             nightMode: nightMode,
             earcDspMode: earcDspMode,
+            tvDspGuard: tvDspGuard,
+            smartCardMode: smartCardMode,
             idleTimeoutSec: idleSec,
             debugMode: debugActive,
             debugUntilMs: debugActive ? debugUntilMs : 0,
@@ -200,9 +205,7 @@ module.exports = function (ctx) {
         if (isPureBitExact(cfgNow)) return 'Off';
         var dlg = cfgNow.dialogBoostDb || 0;
         var base = baseDialogForNightMode(cfgNow.nightMode);
-        if (dlg > base) return '+' + dlg + ' dB';
-        if (dlg < base) return dlg + ' dB';
-        return 'Off';
+        return dlg > base ? 'On' : 'Off';
     }
 
     function shortCodecName(track) {
@@ -266,10 +269,21 @@ module.exports = function (ctx) {
         return 'Ready';
     }
 
+    var supportsCardVisibility = typeof ctx.setCardVisible === 'function';
+
+    function syncCardVisibility() {
+        if (!supportsCardVisibility) return;
+        var cfgNow = normalizedConfig();
+        var st = daemon ? daemon.getState() : null;
+        var visible = cfgNow.smartCardMode ? true : Boolean(st && st.activeSession);
+        try { ctx.setCardVisible(visible); } catch (e) {}
+    }
+
     var daemon = daemonLib.createDaemonManager({
         ctx: ctx,
         log: log,
         onDebugEvent: recordShardEvent,
+        onSessionStateChange: function () { syncCardVisibility(); },
         getConfig: normalizedConfig,
         ipcPort: ctx.ipcPort
     });
@@ -343,6 +357,7 @@ module.exports = function (ctx) {
         s.logs = logs.slice(-25);
         s.debugMode = s.config.debugMode;
         s.debugRemainingSec = s.config.debugRemainingSec;
+        s.supportsCardVisibility = supportsCardVisibility;
         s.lastExportMeta = lastExportMeta;
         return s;
     }
@@ -430,7 +445,8 @@ module.exports = function (ctx) {
         }
         var hasLiveFields = patch.outputMode !== undefined || patch.avOffsetMs !== undefined ||
             patch.gainTrimDb !== undefined || patch.dialogBoostDb !== undefined ||
-            patch.nightMode !== undefined || patch.earcDspMode !== undefined;
+            patch.nightMode !== undefined || patch.earcDspMode !== undefined ||
+            patch.tvDspGuard !== undefined;
         if (!hasLiveFields) {
             return Promise.resolve({ ok: true, forwarded: false });
         }
@@ -441,6 +457,7 @@ module.exports = function (ctx) {
         if (patch.dialogBoostDb !== undefined) payload.dialogBoostDb = patch.dialogBoostDb;
         if (patch.nightMode !== undefined) payload.nightMode = patch.nightMode;
         if (patch.earcDspMode !== undefined) payload.earcDspMode = patch.earcDspMode;
+        if (patch.tvDspGuard !== undefined) payload.tvDspGuard = patch.tvDspGuard;
         var reqFn = typeof daemon.requestIfRunning === 'function' ? daemon.requestIfRunning : daemon.request;
         return reqFn('POST', '/internal/session/config', payload, 3000).then(function (r) {
             if (r && r.status === 200 && r.body && r.body.ok) {
@@ -461,10 +478,49 @@ module.exports = function (ctx) {
         });
     }
 
+    function buildBridgeCard() {
+        var st = daemon.getState();
+        var cfgNow = normalizedConfig();
+        var srvStats = server.stats();
+        var note = buildCardNote(st, cfgNow, srvStats);
+        if (!enabled) {
+            return {
+                rows: [
+                    { id: 'enable-bridge', label: 'Enable Bridge', value: 'Off', ticked: false }
+                ],
+                note: note,
+                choosable: true
+            };
+        }
+        var activeId = activePresetId(cfgNow);
+        var rows = [];
+        for (var i = 0; i < PRESETS.length; i++) {
+            var p = PRESETS[i];
+            rows.push({
+                id: p.id,
+                label: p.label,
+                value: '',
+                ticked: p.id === activeId
+            });
+        }
+        rows.push({
+            id: 'dialog-extra',
+            label: 'Extra Dialog +3 dB',
+            value: dialogExtraValue(cfgNow),
+            ticked: false
+        });
+        return {
+            rows: rows,
+            note: note,
+            choosable: true
+        };
+    }
+
     function setEnabledLive(nextEnabled) {
         return serial(function () {
             enabled = !!nextEnabled;
             writeConfig({ enabled: enabled });
+            syncCardVisibility();
             if (!running) {
                 lastError = null;
                 return Promise.resolve({ ok: true, status: snapshot() });
@@ -472,6 +528,7 @@ module.exports = function (ctx) {
             if (enabled) {
                 lastError = null;
                 return server.listen().then(function () {
+                    syncCardVisibility();
                     return { ok: true, status: snapshot() };
                 }, function (err) {
                     lastError = err && err.message ? err.message : String(err);
@@ -482,6 +539,7 @@ module.exports = function (ctx) {
             return server.close().then(function () {
                 return daemon.stop();
             }).then(function () {
+                syncCardVisibility();
                 return { ok: true, status: snapshot() };
             });
         });
@@ -493,6 +551,7 @@ module.exports = function (ctx) {
             lastError = null;
             cfg = readConfig();
             enabled = cfg.enabled !== false;
+            syncCardVisibility();
             return serial(function () {
                 if (!running) return Promise.resolve();
                 var listenP = enabled
@@ -532,39 +591,13 @@ module.exports = function (ctx) {
         card: function () {
             var st = daemon.getState();
             var cfgNow = normalizedConfig();
-            var srvStats = server.stats();
-            var note = buildCardNote(st, cfgNow, srvStats);
-            if (!enabled) {
-                return {
-                    rows: [
-                        { id: 'enable-bridge', label: 'Enable Bridge', value: 'Off', ticked: false }
-                    ],
-                    note: note,
-                    choosable: true
-                };
-            }
-            var activeId = activePresetId(cfgNow);
-            var rows = [];
-            for (var i = 0; i < PRESETS.length; i++) {
-                var p = PRESETS[i];
-                rows.push({
-                    id: p.id,
-                    label: p.label,
-                    value: '',
-                    ticked: p.id === activeId
+            if (enabled && cfgNow.smartCardMode && !st.activeSession) {
+                return tvSound.readTvSound(ctx.execute).then(function (tvState) {
+                    if (daemon.getState().activeSession) return buildBridgeCard();
+                    return tvSound.buildIdleTvCard(tvState);
                 });
             }
-            rows.push({
-                id: 'dialog-extra',
-                label: 'Dialog +3 dB',
-                value: dialogExtraValue(cfgNow),
-                ticked: false
-            });
-            return {
-                rows: rows,
-                note: note,
-                choosable: true
-            };
+            return buildBridgeCard();
         },
 
         cardSelect: function (rowId) {
@@ -578,6 +611,32 @@ module.exports = function (ctx) {
             }
             if (!enabled) {
                 return Promise.resolve({ ok: false, note: 'Bridge is off' });
+            }
+            if (rowId === 'tv-sound-standard' || rowId === 'tv-sound-amplify' || rowId === 'tv-auto-volume') {
+                if (daemon.getState().activeSession) {
+                    return Promise.resolve({ ok: false, note: 'Audio Bridge active' });
+                }
+                if (rowId === 'tv-sound-standard') {
+                    return tvSound.setTvSoundMode(ctx.execute, 1).then(function (r) {
+                        return r && r.ok ? { ok: true } : { ok: false, note: (r && r.note) || 'Apply failed' };
+                    });
+                }
+                if (rowId === 'tv-sound-amplify') {
+                    return tvSound.setTvSoundMode(ctx.execute, 5).then(function (r) {
+                        return r && r.ok ? { ok: true } : { ok: false, note: (r && r.note) || 'Apply failed' };
+                    });
+                }
+                return tvSound.readTvSound(ctx.execute, { force: true }).then(function (tvState) {
+                    if (daemon.getState().activeSession) {
+                        return { ok: false, note: 'Audio Bridge active' };
+                    }
+                    if (!tvState || !tvState.ok || !tvState.isTvSpeaker || !tvState.autoVolumeEditable) {
+                        return { ok: false, note: 'TV sound unavailable' };
+                    }
+                    return tvSound.toggleTvAutoVolume(ctx.execute, tvState.autoVolume).then(function (r) {
+                        return r && r.ok ? { ok: true } : { ok: false, note: (r && r.note) || 'Apply failed' };
+                    });
+                });
             }
             var preset = findPreset(rowId);
             if (preset) {
@@ -671,6 +730,8 @@ module.exports = function (ctx) {
                     if (typeof body.dialogBoostDb === 'number' && isFinite(body.dialogBoostDb)) patch.dialogBoostDb = Math.max(0, Math.min(9, Math.round(body.dialogBoostDb)));
                     if (body.nightMode === 'off' || body.nightMode === 'light' || body.nightMode === 'strong') patch.nightMode = body.nightMode;
                     if (body.earcDspMode === 'bit-exact' || body.earcDspMode === 'keep-dsp' || body.earcDspMode === 'off') patch.earcDspMode = body.earcDspMode;
+                    if (body.tvDspGuard === 'full' || body.tvDspGuard === 'keep-tone' || body.tvDspGuard === 'off') patch.tvDspGuard = body.tvDspGuard;
+                    if (typeof body.smartCardMode === 'boolean') patch.smartCardMode = body.smartCardMode;
                     if (typeof body.idleTimeoutSec === 'number' && isFinite(body.idleTimeoutSec)) patch.idleTimeoutSec = Math.max(10, Math.min(3600, Math.round(body.idleTimeoutSec)));
                     forwardConfigToDaemon(patch).then(function (r) {
                         if (!r.ok) {
@@ -678,6 +739,7 @@ module.exports = function (ctx) {
                             return;
                         }
                         writeConfig(patch);
+                        if (patch.smartCardMode !== undefined) syncCardVisibility();
                         json(res, 200, { ok: true, status: snapshot() });
                     });
                 });

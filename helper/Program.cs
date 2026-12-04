@@ -591,6 +591,71 @@ namespace VetroAudioBridge
                 }
             }
 
+            // 9. TV DSP Guard mode parsing, AVOC reply parsers, vconf parsers, and fail-closed speaker gate
+            {
+                if (AlsaControl.ParseTvDspGuardMode(null) != TvDspGuardMode.Full ||
+                    AlsaControl.ParseTvDspGuardMode("full") != TvDspGuardMode.Full ||
+                    AlsaControl.ParseTvDspGuardMode("keep-tone") != TvDspGuardMode.KeepTone ||
+                    AlsaControl.ParseTvDspGuardMode("off") != TvDspGuardMode.Off ||
+                    AlsaControl.FormatTvDspGuardMode(TvDspGuardMode.Full) != "full" ||
+                    AlsaControl.FormatTvDspGuardMode(TvDspGuardMode.KeepTone) != "keep-tone" ||
+                    AlsaControl.FormatTvDspGuardMode(TvDspGuardMode.Off) != "off")
+                {
+                    Console.Error.WriteLine("Self-test failed: TvDspGuardMode parse/format");
+                    return 1;
+                }
+                if (!AlsaControl.ShouldForceStandardMode(TvDspGuardMode.Full, false) ||
+                    !AlsaControl.ShouldForceStandardMode(TvDspGuardMode.Full, true) ||
+                    AlsaControl.ShouldForceStandardMode(TvDspGuardMode.KeepTone, false) ||
+                    !AlsaControl.ShouldForceStandardMode(TvDspGuardMode.KeepTone, true) ||
+                    AlsaControl.ShouldForceStandardMode(TvDspGuardMode.Off, true))
+                {
+                    Console.Error.WriteLine("Self-test failed: ShouldForceStandardMode matrix");
+                    return 1;
+                }
+                if (!AlsaControl.TryParseAvocIntReply("ui 5 0\n", out int smVal, out int smRc) || smVal != 5 || smRc != 0 ||
+                    !AlsaControl.TryParseAvocIntReply("ii 1 0\n", out int aiVal, out int aiRc) || aiVal != 1 || aiRc != 0 ||
+                    !AlsaControl.TryParseAvocIntReply("uu 0 0\n", out int avVal, out int avRc) || avVal != 0 || avRc != 0 ||
+                    !AlsaControl.TryParseAvocIntReply("i 1\n", out int chkVal, out _) || chkVal != 1 ||
+                    AlsaControl.TryParseAvocIntReply("ii 1 -1\n", out _, out _) ||
+                    AlsaControl.TryParseAvocIntReply("Call failed: timeout", out _, out _))
+                {
+                    Console.Error.WriteLine("Self-test failed: TryParseAvocIntReply");
+                    return 1;
+                }
+                if (!AlsaControl.ParseVconfIntValue("file/private/sound/feature/SpeakerSelection, value = 0 (Int32)\n", out int spk0) || spk0 != 0 ||
+                    !AlsaControl.ParseVconfIntValue("file/private/sound/feature/SpeakerSelection, value = 2 (Int32)\n", out int spk2) || spk2 != 2 ||
+                    AlsaControl.ParseVconfIntValue("key not found", out _))
+                {
+                    Console.Error.WriteLine("Self-test failed: vconf parser");
+                    return 1;
+                }
+                if (!AlsaControl.TryParseDnseSceneFirstValue("1,141557760,543,0", out int sc1) || sc1 != 1 ||
+                    !AlsaControl.TryParseDnseSceneFirstValue("0,141557760,543,0", out int sc0) || sc0 != 0 ||
+                    !AlsaControl.TryParseDnseSceneFirstValue(" 1 , 2 ", out int scSp) || scSp != 1 ||
+                    !AlsaControl.TryParseDnseSceneFirstValue("0", out int scSolo) || scSolo != 0 ||
+                    AlsaControl.TryParseDnseSceneFirstValue("abc,1", out _) ||
+                    AlsaControl.TryParseDnseSceneFirstValue("unknown", out _) ||
+                    AlsaControl.TryParseDnseSceneFirstValue("", out _))
+                {
+                    Console.Error.WriteLine("Self-test failed: TryParseDnseSceneFirstValue");
+                    return 1;
+                }
+                if (!AlsaControl.EvaluateAlsaSpeakerFallback("off", "off", "off", "0", "off", "off") ||
+                    AlsaControl.EvaluateAlsaSpeakerFallback("on", "off", "off", "0", "off", "off") ||
+                    AlsaControl.EvaluateAlsaSpeakerFallback("off", "on", "off", "0", "off", "off") ||
+                    AlsaControl.EvaluateAlsaSpeakerFallback("off", "off", "on", "0", "off", "off") ||
+                    AlsaControl.EvaluateAlsaSpeakerFallback("off", "off", "off", "1", "off", "off") ||
+                    AlsaControl.EvaluateAlsaSpeakerFallback("off", "off", "off", "0", "on", "off") ||
+                    AlsaControl.EvaluateAlsaSpeakerFallback("off", "off", "off", "0", "off", "on") ||
+                    AlsaControl.EvaluateAlsaSpeakerFallback("unknown", "off", "off", "0", "off", "off") ||
+                    AlsaControl.EvaluateAlsaSpeakerFallback("off", "off", "off", "unknown", "off", "off"))
+                {
+                    Console.Error.WriteLine("Self-test failed: EvaluateAlsaSpeakerFallback fail-closed gate");
+                    return 1;
+                }
+            }
+
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 ok = true,
@@ -735,13 +800,13 @@ namespace VetroAudioBridge
             {
                 DebugLog.RecordEvent("daemon", "process_exit");
                 DebugLog.Flush();
-                if (AlsaControl.IsRouteActive) AlsaControl.Restore();
+                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged) AlsaControl.Restore();
             };
             AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             {
                 DebugLog.WriteCrashLog("UnhandledException", e.ExceptionObject as Exception, e.ExceptionObject?.ToString());
                 DebugLog.Flush();
-                if (AlsaControl.IsRouteActive) AlsaControl.Restore();
+                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged) AlsaControl.Restore();
             };
             Console.CancelKeyPress += (_, e) =>
             {
@@ -749,7 +814,7 @@ namespace VetroAudioBridge
                 DebugLog.RecordEvent("daemon", "cancel_key");
                 DebugLog.Flush();
                 server.RequestShutdown();
-                if (AlsaControl.IsRouteActive) AlsaControl.Restore();
+                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged) AlsaControl.Restore();
             };
             try
             {
@@ -759,7 +824,7 @@ namespace VetroAudioBridge
                     DebugLog.RecordEvent("daemon", "sigterm");
                     DebugLog.Flush();
                     server.RequestShutdown();
-                    if (AlsaControl.IsRouteActive) AlsaControl.Restore();
+                    if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged) AlsaControl.Restore();
                 });
                 PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx =>
                 {
@@ -767,7 +832,7 @@ namespace VetroAudioBridge
                     DebugLog.RecordEvent("daemon", "sigint");
                     DebugLog.Flush();
                     server.RequestShutdown();
-                    if (AlsaControl.IsRouteActive) AlsaControl.Restore();
+                    if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged) AlsaControl.Restore();
                 });
             }
             catch

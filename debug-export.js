@@ -131,6 +131,19 @@ function buildSystemSnapshotCommand() {
         'for n in $(amixer -c $CARD controls 2>/dev/null | grep -iE "earc|arc|spdif|hdmi|pass|dec1|main out|avsync|delay|latency|lip|pcm|mat|edid|caps|sound|speaker|optical|bt|wifi|remote|qsymphony|audio info|spdiftx|all out" | cut -d, -f1 | cut -d= -f2 | head -n 48); do',
         '  amixer -c $CARD cget numid=$n 2>/dev/null || true',
         'done',
+        'echo "===SEC:TV_DSP==="',
+        'echo "spk=$(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null)"',
+        'echo "auto_vol_vconf=$(vconftool get db/menu/user_set/auto_volume 2>/dev/null)"',
+        'echo "aitech=$(vconftool get db/aitech/enable 2>/dev/null)"',
+        'echo "sm0=$(busctl --timeout=1 call org.tizen.tv.avoc /org/tizen/tv/avoc org.tizen.tv.avoc.AvOutputControl GetSoundMode u 0 2>/dev/null)"',
+        'echo "sm1=$(busctl --timeout=1 call org.tizen.tv.avoc /org/tizen/tv/avoc org.tizen.tv.avoc.AvOutputControl GetSoundMode u 1 2>/dev/null)"',
+        'echo "av0=$(busctl --timeout=1 call org.tizen.tv.avoc /org/tizen/tv/avoc org.tizen.tv.avoc.AvOutputControl GetAutoVolume u 0 2>/dev/null)"',
+        'echo "av1=$(busctl --timeout=1 call org.tizen.tv.avoc /org/tizen/tv/avoc org.tizen.tv.avoc.AvOutputControl GetAutoVolume u 1 2>/dev/null)"',
+        'echo "ai=$(busctl --timeout=1 call org.tizen.tv.avoc /org/tizen/tv/avoc org.tizen.tv.avoc.AvOutputControl GetAiAudioSceneBased 2>/dev/null)"',
+        'echo "chk_sm=$(busctl --timeout=1 call org.tizen.tv.avoc /org/tizen/tv/avoc org.tizen.tv.avoc.AvOutputControl CheckSoundMode 2>/dev/null)"',
+        'echo "chk_av=$(busctl --timeout=1 call org.tizen.tv.avoc /org/tizen/tv/avoc org.tizen.tv.avoc.AvOutputControl CheckAutoVolume 2>/dev/null)"',
+        'for c in "dnse ai sound" "dnse scene info" "dnse auto vol" "ai ava enable"; do amixer -c 0 cget "name=$c" 2>/dev/null || true; done',
+        'amixer -c 1 cget "name=amp eq enable" 2>/dev/null || true',
         'echo "===SEC:DMESG==="',
         'dmesg 2>/dev/null | wc -l || true',
         'echo "---FILTERED---"',
@@ -152,6 +165,7 @@ function parseSystemSnapshot(rawStdout) {
         ASOUND: '',
         AMIXER_CONTROLS: '',
         AMIXER_CGET: '',
+        TV_DSP: '',
         DMESG: '',
         SERVICE_SYS: ''
     };
@@ -356,6 +370,19 @@ function analyzeAnomalies(bundleData) {
                     message: 'User mentioned eARC/AVR/soundbar ("' + setupStr.slice(0, 60).replace(/\s+/g, ' ') + '"), but "earc out enable" reported "' + curEarc + '". Check Section 4 amixer controls for model-specific control names.'
                 });
             }
+        }
+
+        var guardMode = (t1 && t1.tvDspGuard) || sStatus.tvDspGuard || (st.config && st.config.tvDspGuard) || 'full';
+        var tvSpkActive = (t1 && t1.standaloneTvSpeakers === true) || sStatus.standaloneTvSpeakers === true ||
+            (t1 && String(t1.earcEnabled).toLowerCase() === 'off' && String(t1.arcEnabled).toLowerCase() === 'off' && t1.standaloneTvSpeakers !== false);
+        var guardEngagedAtT1 = t1 && t1.tvDspGuardEngaged === true;
+        var guardEngagedNow = sStatus.tvDspGuardEngaged === true;
+        if (guardMode !== 'off' && tvSpkActive && !guardEngagedAtT1 && !guardEngagedNow) {
+            list.push({
+                severity: 'WARN',
+                code: 'TV_DSP_GUARD_NOT_ENGAGED',
+                message: 'TV DSP Guard is set to "' + guardMode + '" on standalone TV speakers, but did not report engaged during playback.'
+            });
         }
 
         var peaks = session.pcmPeaks || {};
@@ -587,6 +614,8 @@ function formatAiReport(bundleData) {
     out.push(capBlock(sysParsed.AMIXER_CONTROLS || '(unavailable)', 14000));
     out.push('### Detailed Audio / eARC / ARC / SPDIF / DEC1 Controls (amixer cget)');
     out.push(capBlock(sysParsed.AMIXER_CGET || '(unavailable)', 28000));
+    out.push('### TV Sound & DSP State (AVOC / vconf / dnse)');
+    out.push(capBlock(sysParsed.TV_DSP || '(unavailable)', 4000));
 
     out.push('');
     out.push('## 5. In-Playback Hardware Snapshots (T0 / T1 / T2_LIVE / T3 / Manual)');

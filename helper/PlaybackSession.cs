@@ -207,6 +207,7 @@ namespace VetroAudioBridge
         private double _dialogBoostDb;
         private NightModeLevel _nightMode = NightModeLevel.Off;
         private EarcDspMode _earcDspMode = EarcDspMode.BitExact;
+        private TvDspGuardMode _tvDspGuard = TvDspGuardMode.Full;
         private double CurrentBaselineGainDb
         {
             get
@@ -335,7 +336,7 @@ namespace VetroAudioBridge
 
         public object Open(string url, Dictionary<string, string>? headers, int? streamIndex, int? audioOrdinal,
             long startPositionMs, bool paused, double gainDb, string? outputMode, int avOffsetMs, double gainTrimDb = 0.0,
-            double dialogBoostDb = 0.0, string? nightMode = null, string? earcDspMode = null)
+            double dialogBoostDb = 0.0, string? nightMode = null, string? earcDspMode = null, string? tvDspGuard = null)
         {
             _decoder.Open(url, headers);
             var track = _decoder.SelectTrack(streamIndex, audioOrdinal);
@@ -346,6 +347,7 @@ namespace VetroAudioBridge
             _dialogBoostDb = Math.Clamp(dialogBoostDb, 0.0, 9.0);
             _nightMode = ParseNightMode(nightMode);
             _earcDspMode = ParseEarcDspMode(earcDspMode);
+            _tvDspGuard = AlsaControl.ParseTvDspGuardMode(tvDspGuard);
             _avOffsetMs = Math.Clamp(avOffsetMs, -1000, 1000);
             _baseWrittenPtsMs = Math.Max(0, startPositionMs);
             _lastWrittenEndPtsMs = _baseWrittenPtsMs;
@@ -403,6 +405,7 @@ namespace VetroAudioBridge
                 track = FormatTrack(track),
                 earcActive = AlsaControl.IsEarcActive,
                 earcDspMode = FormatEarcDspMode(_earcDspMode),
+                tvDspGuard = AlsaControl.FormatTvDspGuardMode(_tvDspGuard),
                 gainTrimDb = _gainTrimDb,
                 dialogBoostDb = _dialogBoostDb,
                 nightMode = FormatNightMode(_nightMode)
@@ -559,7 +562,7 @@ namespace VetroAudioBridge
                     {
                         if (_needAlsaReassert || !AlsaControl.IsRouteActive)
                         {
-                            AlsaControl.ActivateDec1(!_stereoDownmix);
+                            AlsaControl.ActivateDec1(!_stereoDownmix, _tvDspGuard, CurrentEffectiveDsp.IsBitExact);
                             _needAlsaReassert = false;
                         }
                         if (!_playWall.IsRunning)
@@ -804,12 +807,15 @@ namespace VetroAudioBridge
         }
 
         public object UpdateConfig(string? outputMode, int? avOffsetMs, double? gainTrimDb = null,
-            double? dialogBoostDb = null, string? nightMode = null, string? earcDspMode = null)
+            double? dialogBoostDb = null, string? nightMode = null, string? earcDspMode = null, string? tvDspGuard = null)
         {
             Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
             Interlocked.Increment(ref _activeControlOps);
             try
             {
+                bool shouldUpdateTvDsp = false;
+                TvDspGuardMode nextTvDspGuard = _tvDspGuard;
+                bool nextIsBitExact = false;
                 lock (_ioLock)
                 {
                     lock (_stateLock)
@@ -852,23 +858,39 @@ namespace VetroAudioBridge
                         {
                             _gainTrimDb = Math.Clamp(gainTrimDb.Value, -10.0, 10.0);
                             _pcmHistory.Clear();
+                            shouldUpdateTvDsp = true;
                         }
                         if (dialogBoostDb.HasValue)
                         {
                             _dialogBoostDb = Math.Clamp(dialogBoostDb.Value, 0.0, 9.0);
                             _pcmHistory.Clear();
+                            shouldUpdateTvDsp = true;
                         }
                         if (!string.IsNullOrEmpty(nightMode))
                         {
                             _nightMode = ParseNightMode(nightMode);
                             _pcmHistory.Clear();
+                            shouldUpdateTvDsp = true;
                         }
                         if (!string.IsNullOrEmpty(earcDspMode))
                         {
                             _earcDspMode = ParseEarcDspMode(earcDspMode);
                             _pcmHistory.Clear();
+                            shouldUpdateTvDsp = true;
                         }
+                        if (!string.IsNullOrEmpty(tvDspGuard))
+                        {
+                            _tvDspGuard = AlsaControl.ParseTvDspGuardMode(tvDspGuard);
+                            shouldUpdateTvDsp = true;
+                        }
+                        nextTvDspGuard = _tvDspGuard;
+                        nextIsBitExact = CurrentEffectiveDsp.IsBitExact;
                     }
+                }
+                // Run AVOC TV DSP Guard outside _ioLock and _stateLock so 200 ms settle never stalls vab-feeder
+                if (shouldUpdateTvDsp && !_disposed && (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged))
+                {
+                    AlsaControl.UpdateTvDspGuard(nextTvDspGuard, nextIsBitExact);
                 }
             }
             finally
@@ -883,7 +905,8 @@ namespace VetroAudioBridge
                 gainTrimDb = _gainTrimDb,
                 dialogBoostDb = _dialogBoostDb,
                 nightMode = FormatNightMode(_nightMode),
-                earcDspMode = FormatEarcDspMode(_earcDspMode)
+                earcDspMode = FormatEarcDspMode(_earcDspMode),
+                tvDspGuard = AlsaControl.FormatTvDspGuardMode(_tvDspGuard)
             }, _sessionId);
             if (!string.IsNullOrEmpty(outputMode) && _playing && _audioOut.IsStarted)
             {
@@ -1161,7 +1184,7 @@ namespace VetroAudioBridge
         {
             if (_needAlsaReassert || !AlsaControl.IsRouteActive)
             {
-                AlsaControl.ActivateDec1(!_stereoDownmix);
+                AlsaControl.ActivateDec1(!_stereoDownmix, _tvDspGuard, CurrentEffectiveDsp.IsBitExact);
                 _needAlsaReassert = false;
             }
             return !_stopRequested && !_disposed && _playing && !_holdingForVideo;
@@ -1612,6 +1635,9 @@ namespace VetroAudioBridge
                 nightMode = FormatNightMode(_nightMode),
                 earcDspMode = FormatEarcDspMode(_earcDspMode),
                 earcActive = AlsaControl.IsEarcActive,
+                tvDspGuard = AlsaControl.FormatTvDspGuardMode(_tvDspGuard),
+                tvDspGuardEngaged = AlsaControl.IsTvDspGuardEngaged,
+                standaloneTvSpeakers = AlsaControl.IsStandaloneTvSpeakers,
                 effectiveDialogBoostDb = eff.DialogBoostDb,
                 effectiveNightMode = FormatNightMode(eff.NightMode),
                 bitExactActive = eff.IsBitExact,
@@ -1876,7 +1902,7 @@ namespace VetroAudioBridge
                 _resampler.Dispose();
                 _decoder.Dispose();
             }
-            if (AlsaControl.IsRouteActive)
+            if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged)
             {
                 AlsaControl.Restore();
             }

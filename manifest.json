@@ -1,7 +1,7 @@
 {
   "id": "audio-bridge",
   "name": "Lossless Audio Bridge",
-  "version": "0.1.1-beta.1",
+  "version": "0.2.0-beta.1",
   "apiVersion": 1,
   "permissions": ["exec"],
   "main": "index.js",
@@ -10,6 +10,6 @@
     "label": "Audio Bridge"
   },
   "controlCenter": {
-    "label": "Audio Bridge"
+    "label": "Sound mode"
   }
 }

@@ -25,6 +25,7 @@ function createDaemonManager(opts) {
     var ctx = opts.ctx || {};
     var log = opts.log || function () {};
     var onDebugEvent = typeof opts.onDebugEvent === 'function' ? opts.onDebugEvent : function () {};
+    var onSessionStateChange = typeof opts.onSessionStateChange === 'function' ? opts.onSessionStateChange : null;
     var getConfig = opts.getConfig || function () { return {}; };
     var ipcPort = typeof opts.ipcPort === 'number' ? opts.ipcPort : DEFAULT_IPC_PORT;
     var watchdogMs = typeof opts.watchdogMs === 'number' && opts.watchdogMs >= 50 ? opts.watchdogMs : WATCHDOG_MS;
@@ -68,7 +69,7 @@ function createDaemonManager(opts) {
     function restoreAlsaExecStopPostArg() {
         // Signed /bin/sh -c must be the executable because Samsung UEP blocks unsigned script files.
         // Guard on resolved 'MULTIMEDIA DEC1' index so clean idle exit never mutes native AVPlay (DEC0).
-        return quote('/bin/sh -c "d=$(amixer -c 0 cget \'name=main out source select\' 2>/dev/null | grep \'MULTIMEDIA DEC1\' | cut -d# -f2 | cut -d\' \' -f1); if amixer -c 0 cget \'name=main out source select\' 2>/dev/null | grep -q values=${d:-11}$; then amixer -c 0 cset \'name=main out mute\' on >/dev/null 2>&1 || true; amixer -c 0 cset \'name=main out source disconnect\' 0 >/dev/null 2>&1 || true; fi"');
+        return quote('/bin/sh -c "d=$(amixer -c 0 cget \'name=main out source select\' 2>/dev/null | grep \'MULTIMEDIA DEC1\' | cut -d# -f2 | cut -d\' \' -f1); if amixer -c 0 cget \'name=main out source select\' 2>/dev/null | grep -q values=${d:-11}$; then amixer -c 0 cset \'name=main out mute\' on >/dev/null 2>&1 || true; amixer -c 0 cset \'name=main out source disconnect\' 0 >/dev/null 2>&1 || true; ' + alsa.restoreTvDspSnippet() + '; fi"');
     }
 
     function ensureBinaryPrepared() {
@@ -285,6 +286,15 @@ function createDaemonManager(opts) {
         return startingPromise;
     }
 
+    function setActiveSession(next) {
+        var prevHas = Boolean(activeSession);
+        activeSession = next || null;
+        var nextHas = Boolean(activeSession);
+        if (prevHas !== nextHas && onSessionStateChange) {
+            try { onSessionStateChange(nextHas, activeSession); } catch (e) {}
+        }
+    }
+
     function clearWatchdog() {
         if (watchdogTimer) {
             clearInterval(watchdogTimer);
@@ -293,7 +303,7 @@ function createDaemonManager(opts) {
     }
 
     function armWatchdog(sessionSnapshot) {
-        activeSession = sessionSnapshot || activeSession;
+        setActiveSession(sessionSnapshot || activeSession);
         lastSyncAt = Date.now();
         if (watchdogTimer) return;
         watchdogTimer = setInterval(function () {
@@ -315,12 +325,12 @@ function createDaemonManager(opts) {
     }
 
     function touchWatchdog(sessionSnapshot) {
-        if (sessionSnapshot) activeSession = sessionSnapshot;
+        if (sessionSnapshot) setActiveSession(sessionSnapshot);
         lastSyncAt = Date.now();
     }
 
     function clearSessionState() {
-        activeSession = null;
+        setActiveSession(null);
         clearWatchdog();
     }
 
@@ -422,7 +432,7 @@ function createDaemonManager(opts) {
                     lastAlsaReadAt = Date.now();
                 }
                 if (r.body.activeSession) {
-                    activeSession = r.body.activeSession;
+                    setActiveSession(r.body.activeSession);
                 } else {
                     clearSessionState();
                 }

@@ -67,7 +67,7 @@ namespace VetroAudioBridge
             finally
             {
                 StopActiveSession();
-                if (AlsaControl.IsRouteActive)
+                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged)
                 {
                     AlsaControl.Restore();
                 }
@@ -133,10 +133,14 @@ namespace VetroAudioBridge
                 _session = null;
                 try { dying.Dispose(); } catch { }
                 _lastSessionDebugSummary = dying.LastDebugSummary;
+                if (forceAlsaRestore)
+                {
+                    AlsaControl.Restore(forceTvDsp: true);
+                }
             }
-            else if (forceAlsaRestore || AlsaControl.IsRouteActive)
+            else if (forceAlsaRestore || AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged)
             {
-                AlsaControl.Restore();
+                AlsaControl.Restore(forceTvDsp: forceAlsaRestore);
             }
             Volatile.Write(ref _lastActivityTickMs, Environment.TickCount64);
         }
@@ -233,6 +237,7 @@ namespace VetroAudioBridge
                 double dialogBoostDb = GetDouble(json, "dialogBoostDb") ?? 0.0;
                 string? nightMode = GetString(json, "nightMode");
                 string? earcDspMode = GetString(json, "earcDspMode");
+                string? tvDspGuard = GetString(json, "tvDspGuard");
                 string? outputMode = GetString(json, "outputMode");
                 int avOffsetMs = GetInt(json, "avOffsetMs") ?? 0;
 
@@ -251,7 +256,7 @@ namespace VetroAudioBridge
                 object res;
                 try
                 {
-                    res = s.Open(url, headers, streamIndex, audioOrdinal, startPos, paused, gainDb, outputMode, avOffsetMs, gainTrimDb, dialogBoostDb, nightMode, earcDspMode);
+                    res = s.Open(url, headers, streamIndex, audioOrdinal, startPos, paused, gainDb, outputMode, avOffsetMs, gainTrimDb, dialogBoostDb, nightMode, earcDspMode, tvDspGuard);
                 }
                 catch
                 {
@@ -317,7 +322,8 @@ namespace VetroAudioBridge
                     GetDouble(json, "gainTrimDb"),
                     GetDouble(json, "dialogBoostDb"),
                     GetString(json, "nightMode"),
-                    GetString(json, "earcDspMode")));
+                    GetString(json, "earcDspMode"),
+                    GetString(json, "tvDspGuard")));
             }
 
             if (method == "POST" && path == "/internal/session/sync")

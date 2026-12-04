@@ -1,6 +1,7 @@
 'use strict';
 
 var assert = require('assert');
+var childProcess = require('child_process');
 var fs = require('fs');
 var http = require('http');
 var os = require('os');
@@ -15,6 +16,7 @@ var daemonLib = require('./daemon.js');
 var debugExport = require('./debug-export.js');
 var httpApiLib = require('./http-api.js');
 var createPlugin = require('./index.js');
+var tvSoundLib = require('./tv-sound.js');
 var uiLib = require('./ui.js');
 var pack = require('./pack.cjs');
 
@@ -112,7 +114,7 @@ function httpJson(port, method, reqPath, bodyObj, headers) {
 
 function run() {
     // 1. Strict ES5 across all Shard JS files + ui.js inline script syntax & controls check
-    var jsFiles = ['index.js', 'address.js', 'alsa.js', 'daemon.js', 'debug-export.js', 'http-api.js', 'ui.js'];
+    var jsFiles = ['index.js', 'address.js', 'alsa.js', 'daemon.js', 'debug-export.js', 'http-api.js', 'tv-sound.js', 'ui.js'];
     for (var i = 0; i < jsFiles.length; i++) {
         checkStrictEs5File(path.join(__dirname, jsFiles[i]));
     }
@@ -122,8 +124,9 @@ function run() {
     assert.ok(uiLib.PAGE.indexOf('id="p_standard"') >= 0 && uiLib.PAGE.indexOf('id="p_cinema"') >= 0 &&
         uiLib.PAGE.indexOf('id="p_night"') >= 0 && uiLib.PAGE.indexOf('id="p_bitexact"') >= 0 &&
         uiLib.PAGE.indexOf('id="p_dialog_extra"') >= 0 && uiLib.PAGE.indexOf('id="p_dialog"') < 0 &&
-        uiLib.PAGE.indexOf('id="p_boost"') < 0,
-        'ui.js must include 4 dynamic presets and Dialog +3 dB speech toggle');
+        uiLib.PAGE.indexOf('id="p_boost"') < 0 && uiLib.PAGE.indexOf('id="tvDspGuard"') >= 0 &&
+        uiLib.PAGE.indexOf('id="smartCardMode"') >= 0,
+        'ui.js must include 4 dynamic presets, Extra Dialog +3 dB toggle, tvDspGuard & smartCardMode');
     assert.ok(uiLib.PAGE.indexOf('id="debugMode"') >= 0 && uiLib.PAGE.indexOf('id="dbgExport"') >= 0 &&
         uiLib.PAGE.indexOf('id="dbgSnap"') >= 0 && uiLib.PAGE.indexOf('id="dbgOut"') >= 0 &&
         uiLib.PAGE.indexOf('id="dbgCopyUrl"') >= 0,
@@ -134,8 +137,9 @@ function run() {
     // 1b. Execute ui.js inline script in a lightweight mock DOM to verify real clicks, sync, dirty guards & error recovery
     var uiElements = {};
     var uiIds = [
-        'enabled', 'p_standard', 'p_cinema', 'p_night', 'p_bitexact', 'p_dialog_extra',
-        'outputMode', 'gainTrimDb', 'gainTrimVal', 'dialogBoostDb', 'nightMode', 'earcDspMode',
+        'enabled', 'smartCardMode', 'smartCardNote',
+        'p_standard', 'p_cinema', 'p_night', 'p_bitexact', 'p_dialog_extra',
+        'outputMode', 'gainTrimDb', 'gainTrimVal', 'dialogBoostDb', 'nightMode', 'earcDspMode', 'tvDspGuard',
         'avOffsetMs', 'idleTimeoutSec', 'saveCfg', 'refresh', 'platCheck', 'restoreAlsa', 'msg',
         's_en', 's_ep', 's_pl', 's_dm', 's_tr', 's_of', 's_dsp', 's_sy', 's_al', 's_er', 'logs',
         'debugMode', 'debugBadge', 'dbgSetup', 'dbgSymptom', 'dbgSnap', 'dbgExport', 'dbgCopy',
@@ -163,6 +167,8 @@ function run() {
         dialogBoostDb: 0,
         nightMode: 'off',
         earcDspMode: 'bit-exact',
+        tvDspGuard: 'full',
+        smartCardMode: true,
         idleTimeoutSec: 60,
         port: 8103
     };
@@ -177,6 +183,7 @@ function run() {
             host: '127.0.0.1',
             port: 8103,
             mode: 'loopback',
+            supportsCardVisibility: true,
             platformReport: { supported: true },
             daemonRunning: Boolean(uiMockSession),
             activeSession: uiMockSession,
@@ -246,6 +253,9 @@ function run() {
     var packRes = pack.buildBundle(__dirname);
     var bundle = JSON.parse(fs.readFileSync(packRes.outFile, 'utf8'));
     pluginHost.checkBundle(bundle);
+    assert.strictEqual(bundle.manifest.version, '0.2.0-beta.1', 'bundle manifest version must be 0.2.0-beta.1');
+    assert.strictEqual(bundle.manifest.controlCenter && bundle.manifest.controlCenter.label, 'Sound mode', 'controlCenter label must be Sound mode');
+    assert.ok(typeof bundle.files['tv-sound.js'] === 'string' && bundle.files['tv-sound.js'].length > 100, 'bundle must include tv-sound.js');
     assert.ok(packRes.fileCount <= 20, 'file count within limit');
     assert.ok(packRes.filesBytes < 512 * 1024, 'bundle payload under 512 KB');
     console.log('PASS [unit] pack.cjs + checkBundle:', packRes.fileCount, 'files,', packRes.filesBytes, 'bytes');
@@ -267,10 +277,123 @@ function run() {
     assert.strictEqual(addressLib.isAllowedHost('127.0.0.1:9999', 8103, fakeIfaces), false);
     console.log('PASS [unit] address.js local/LAN/Host checks');
 
-    // 4. alsa.js tests
+    // 4. alsa.js tests (including quote-free BusyBox POSIX TV DSP restore snippet)
+    var tvSnip = alsaLib.restoreTvDspSnippet();
+    assert.ok(tvSnip.indexOf("'") < 0 && tvSnip.indexOf('"') < 0, 'restoreTvDspSnippet must be quote-free for systemd ExecStopPost safety');
+    assert.ok(tvSnip.indexOf('?(*') < 0, 'restoreTvDspSnippet must not contain unquoted ( in case patterns');
+    assert.ok(tvSnip.indexOf('busctl --timeout=1') >= 0, 'restoreTvDspSnippet must bound busctl with --timeout=1');
+    assert.ok(tvSnip.indexOf('SetSoundMode') >= 0 && tvSnip.indexOf('SetAutoVolume') >= 0 && tvSnip.indexOf('SetAiAudioSceneBased ii 1 0') >= 0);
+    assert.strictEqual(tvSnip.indexOf('SetAiAudioSceneBased ii 1 1'), -1, 'restoreTvDspSnippet must NEVER persist save_type=1 to .avoc.db');
+    assert.strictEqual(tvSnip.indexOf('db/aitech/enable'), -1, 'restoreTvDspSnippet must NOT guess from db/aitech/enable');
+    assert.ok(tvSnip.indexOf('SpeakerSelection') >= 0, 'restoreTvDspSnippet must gate on SpeakerSelection');
+    assert.ok(tvSnip.indexOf('[ ${4:-x} = 0 ]') >= 0, 'restoreTvDspSnippet must verify AVOC return code $4 == 0');
+    assert.ok(/;\s*true$/.test(tvSnip), 'restoreTvDspSnippet must always exit 0');
+    // Execute restoreTvDspSnippet under real POSIX sh with mock vconftool/busctl/amixer when sh is available
+    var shBin = process.platform === 'win32'
+        ? (fs.existsSync('C:\\Program Files\\Git\\bin\\sh.exe') ? 'C:\\Program Files\\Git\\bin\\sh.exe' : null)
+        : '/bin/sh';
+    if (shBin) {
+        var shDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vab-sh-'));
+        try {
+            var shLog = path.join(shDir, 'busctl.log');
+            var shBinDir = path.join(shDir, 'bin');
+            fs.mkdirSync(shBinDir);
+            fs.writeFileSync(path.join(shBinDir, 'vconftool'),
+                '#!/bin/sh\n' +
+                'case "$2" in\n' +
+                '  *SpeakerSelection) echo "file/private/sound/feature/SpeakerSelection, value = ${MOCK_SPK:-0} (Int)" ;;\n' +
+                '  *aitech/enable) echo "db/aitech/enable, value = ${MOCK_AITECH:-True} (Boolean)" ;;\n' +
+                'esac\n', { mode: 493 });
+            fs.writeFileSync(path.join(shBinDir, 'busctl'),
+                '#!/bin/sh\n' +
+                'echo "$*" >> "$MOCK_LOG"\n' +
+                'case "$*" in\n' +
+                '  *"GetSoundMode u 1"*) echo "${MOCK_SM1:-ui 5 0}" ;;\n' +
+                '  *"GetSoundMode u 0"*) echo "${MOCK_SM0:-ui 5 0}" ;;\n' +
+                '  *"GetAutoVolume u 1"*) echo "${MOCK_AV1:-uu 0 0}" ;;\n' +
+                '  *"GetAutoVolume u 0"*) echo "${MOCK_AV0:-uu 0 0}" ;;\n' +
+                '  *"GetAiAudioSceneBased"*) echo "${MOCK_AI:-ii 1 0}" ;;\n' +
+                'esac\n', { mode: 493 });
+            fs.writeFileSync(path.join(shBinDir, 'amixer'),
+                '#!/bin/sh\n' +
+                'case "$*" in\n' +
+                '  *controls*)\n' +
+                '    echo "numid=171,iface=MIXER,name=\'legacy dnse scene info\'"\n' +
+                '    echo "numid=172,iface=MIXER,name=\'dnse ai sound\'"\n' +
+                '    [ "${MOCK_NO_SCENE:-0}" = "1" ] || echo "numid=173,iface=MIXER,name=\'dnse scene info\'"\n' +
+                '    ;;\n' +
+                '  *"cget numid=171"*)\n' +
+                '    echo "numid=171,iface=MIXER,name=\'legacy dnse scene info\'"\n' +
+                '    echo "  ; type=INTEGER,access=rw------,values=1,min=0,max=1,step=0"\n' +
+                '    echo "  : values=1"\n' +
+                '    ;;\n' +
+                '  *"cget numid=173"*)\n' +
+                '    echo "numid=173,iface=MIXER,name=\'dnse scene info\'"\n' +
+                '    echo "  ; type=INTEGER,access=rw------,values=4,min=-2147483648,max=2147483647,step=0"\n' +
+                '    [ "${MOCK_NO_VAL_LINE:-0}" = "1" ] || echo "  : values=${MOCK_SCENE:-1,141557760,543,0}"\n' +
+                '    ;;\n' +
+                'esac\n', { mode: 493 });
+            var runSnip = function (envExtra) {
+                if (fs.existsSync(shLog)) fs.unlinkSync(shLog);
+                var env = Object.assign({}, process.env, {
+                    PATH: shBinDir + path.delimiter + (process.env.PATH || ''),
+                    MOCK_LOG: shLog
+                }, envExtra);
+                var r = childProcess.spawnSync(shBin, ['-c', tvSnip], { env: env, encoding: 'utf8' });
+                return { status: r.status, log: fs.existsSync(shLog) ? fs.readFileSync(shLog, 'utf8') : '' };
+            };
+            // Regression: when live dnse scene info is already 1,..., snippet must no-op and exit 0
+            var rNoop = runSnip({ MOCK_SPK: '0', MOCK_AITECH: 'True', MOCK_SM1: 'ui 5 0', MOCK_SM0: 'ui 5 0', MOCK_AV1: 'uu 0 0', MOCK_AV0: 'uu 0 0', MOCK_AI: 'ii 1 0', MOCK_SCENE: '1,141557760,543,0' });
+            assert.strictEqual(rNoop.status, 0, 'restoreTvDspSnippet must exit 0 when live dnse scene info is already 1');
+            assert.strictEqual(rNoop.log.indexOf('SetSoundMode'), -1, 'no-op skips SetSoundMode');
+            assert.strictEqual(rNoop.log.indexOf('SetAutoVolume'), -1, 'no-op skips SetAutoVolume');
+            assert.strictEqual(rNoop.log.indexOf('SetAiAudioSceneBased'), -1, 'no-op skips SetAiAudioSceneBased when live scene is 1');
+            // Regression: when DB GetAiAudioSceneBased is 0, MUST no-op exit 0 even if db/aitech/enable is True and scene is 0
+            var rDbOff = runSnip({ MOCK_SPK: '0', MOCK_AITECH: 'True', MOCK_SM1: 'ui 5 0', MOCK_SM0: 'ui 5 0', MOCK_AV1: 'uu 0 0', MOCK_AV0: 'uu 0 0', MOCK_AI: 'ii 0 0', MOCK_SCENE: '0,141557760,543,0' });
+            assert.strictEqual(rDbOff.status, 0, 'restoreTvDspSnippet must exit 0 when DB AI audio is 0');
+            assert.strictEqual(rDbOff.log.indexOf('SetAiAudioSceneBased'), -1, 'must NOT enable AI audio when DB GetAiAudioSceneBased is 0 even if db/aitech/enable is True');
+            // Regression: non-TV speaker (SpeakerSelection != 0) skips all busctl calls
+            var rExtSpk = runSnip({ MOCK_SPK: '2', MOCK_SM1: 'ui 5 0', MOCK_SM0: 'ui 1 0', MOCK_AI: 'ii 1 0', MOCK_SCENE: '0,141557760,543,0' });
+            assert.strictEqual(rExtSpk.status, 0);
+            assert.strictEqual(rExtSpk.log, '', 'non-TV speaker must skip all busctl calls');
+            // Regression: AVOC non-zero rc (-1) must skip SetSoundMode & SetAiAudioSceneBased
+            var rBadRc = runSnip({ MOCK_SPK: '0', MOCK_SM1: 'ui 5 -1', MOCK_SM0: 'ui 1 0', MOCK_AI: 'ii 1 -1', MOCK_SCENE: '0,141557760,543,0' });
+            assert.strictEqual(rBadRc.status, 0);
+            assert.strictEqual(rBadRc.log.indexOf('SetSoundMode'), -1, 'non-zero AVOC rc must not call SetSoundMode');
+            assert.strictEqual(rBadRc.log.indexOf('SetAiAudioSceneBased'), -1, 'non-zero AVOC rc must not call SetAiAudioSceneBased');
+            // Full restore path: mismatched SM/AV + untouched DB AI=1 + live dnse scene info=0,... -> calls RAM-only SetAiAudioSceneBased ii 1 0 (NEVER ii 1 1) and exits 0 (ignoring prefix-colliding legacy control)
+            var rFull = runSnip({ MOCK_SPK: '0', MOCK_AITECH: 'False', MOCK_SM1: 'ui 5 0', MOCK_SM0: 'ui 1 0', MOCK_AV1: 'uu 1 0', MOCK_AV0: 'uu 0 0', MOCK_AI: 'ii 1 0', MOCK_SCENE: '0,141557760,543,0' });
+            assert.strictEqual(rFull.status, 0);
+            assert.ok(rFull.log.indexOf('SetSoundMode uu 5 0') >= 0, 'restores DB sound mode 5');
+            assert.ok(rFull.log.indexOf('SetAutoVolume uu 1 0') >= 0, 'restores DB auto volume 1');
+            assert.ok(rFull.log.indexOf('SetAiAudioSceneBased ii 1 0') >= 0, 'restores AI audio scene-based RAM-only (save_type=0)');
+            assert.strictEqual(rFull.log.indexOf('SetAiAudioSceneBased ii 1 1'), -1, 'must NEVER call SetAiAudioSceneBased ii 1 1');
+            // Single-value dnse scene info=0 -> restores RAM-only ii 1 0
+            var rSoloZero = runSnip({ MOCK_SPK: '0', MOCK_SM1: 'ui 5 0', MOCK_SM0: 'ui 5 0', MOCK_AV1: 'uu 0 0', MOCK_AV0: 'uu 0 0', MOCK_AI: 'ii 1 0', MOCK_SCENE: '0' });
+            assert.strictEqual(rSoloZero.status, 0);
+            assert.ok(rSoloZero.log.indexOf('SetAiAudioSceneBased ii 1 0') >= 0, 'single-value scene=0 restores RAM-only ii 1 0');
+            // Non-S90C fallback: missing dnse scene info control with DB AI=1 falls back to RAM-only ii 1 0 (matching AlsaControl.cs)
+            var rNoCtrlOn = runSnip({ MOCK_SPK: '0', MOCK_SM1: 'ui 5 0', MOCK_SM0: 'ui 5 0', MOCK_AV1: 'uu 0 0', MOCK_AV0: 'uu 0 0', MOCK_AI: 'ii 1 0', MOCK_NO_SCENE: '1' });
+            assert.strictEqual(rNoCtrlOn.status, 0);
+            assert.ok(rNoCtrlOn.log.indexOf('SetAiAudioSceneBased ii 1 0') >= 0, 'missing dnse scene info with DB AI=1 falls back to RAM-only ii 1 0');
+            assert.strictEqual(rNoCtrlOn.log.indexOf('SetAiAudioSceneBased ii 1 1'), -1, 'fallback must NEVER write save_type=1');
+            // Non-S90C fallback: missing dnse scene info control with DB AI=0 stays strict no-op even when db/aitech/enable is True
+            var rNoCtrlOff = runSnip({ MOCK_SPK: '0', MOCK_AITECH: 'True', MOCK_SM1: 'ui 5 0', MOCK_SM0: 'ui 5 0', MOCK_AV1: 'uu 0 0', MOCK_AV0: 'uu 0 0', MOCK_AI: 'ii 0 0', MOCK_NO_SCENE: '1' });
+            assert.strictEqual(rNoCtrlOff.status, 0);
+            assert.strictEqual(rNoCtrlOff.log.indexOf('SetAiAudioSceneBased'), -1, 'missing dnse scene info with DB AI=0 must NOT call SetAiAudioSceneBased');
+            // Missing : values= line on cget (only metadata line with values=4) falls back safely to RAM-only ii 1 0 when DB AI=1
+            var rNoValLine = runSnip({ MOCK_SPK: '0', MOCK_SM1: 'ui 5 0', MOCK_SM0: 'ui 5 0', MOCK_AV1: 'uu 0 0', MOCK_AV0: 'uu 0 0', MOCK_AI: 'ii 1 0', MOCK_NO_VAL_LINE: '1' });
+            assert.strictEqual(rNoValLine.status, 0);
+            assert.ok(rNoValLine.log.indexOf('SetAiAudioSceneBased ii 1 0') >= 0, 'missing : values= line falls back to RAM-only ii 1 0');
+        } finally {
+            fs.rmSync(shDir, { recursive: true, force: true });
+        }
+    }
     assert.ok(alsaLib.restoreCommand().indexOf('name=main out mute') >= 0);
     assert.ok(alsaLib.restoreCommand().indexOf('name=main out source disconnect') >= 0);
+    assert.ok(alsaLib.restoreCommand().indexOf('SetSoundMode') >= 0, 'restoreCommand must include TV DSP restore snippet');
     assert.ok(alsaLib.restoreIfDec1Command().indexOf('MULTIMEDIA DEC1') >= 0, 'restoreIfDec1Command must guard on MULTIMEDIA DEC1');
+    assert.ok(alsaLib.restoreIfDec1Command().indexOf('SetSoundMode') >= 0, 'restoreIfDec1Command must include TV DSP restore snippet');
     var parsedAlsa = alsaLib.parseStatus(
         '; type=ENUMERATED,access=rw------,values=1,items=13\n  ; Item #11 \'MULTIMEDIA DEC1\'\n  : values=11\n===ALSA_SEP===\n' +
         '; type=BOOLEAN,access=rw------,values=1\n  : values=off\n===ALSA_SEP===\n' +
@@ -513,9 +636,11 @@ function run() {
                     probeSrvCard.close(function () { resolve(pCard); });
                 });
             }).then(function (freePortCard) {
-            var savedCfg = { port: freePortCard, enabled: true };
+            var savedCfg = { port: freePortCard, enabled: true, smartCardMode: false };
+            var visEvents = [];
             var plugin = createPlugin({
                 dir: tmpDir,
+                setCardVisible: function (v) { visEvents.push(Boolean(v)); },
                 config: {
                     get: function () { return savedCfg; },
                     set: function (v) { savedCfg = v; }
@@ -530,22 +655,28 @@ function run() {
                 }
             });
             return plugin.start().then(function () {
+                assert.strictEqual(plugin.status().version, '0.2.0-beta.1');
+                assert.strictEqual(plugin.status().supportsCardVisibility, true);
+                assert.strictEqual(visEvents[visEvents.length - 1], false, 'smartCardMode=false hides card when idle on start');
                 assert.strictEqual(plugin.status().config.gainTrimDb, 0, 'default gainTrimDb is 0 dB (Standard)');
                 assert.strictEqual(plugin.status().config.dialogBoostDb, 0);
                 assert.strictEqual(plugin.status().config.nightMode, 'off');
                 assert.strictEqual(plugin.status().config.earcDspMode, 'bit-exact');
+                assert.strictEqual(plugin.status().config.tvDspGuard, 'full');
+                assert.strictEqual(plugin.status().config.smartCardMode, false);
                 var card = plugin.card();
                 assertValidVetroCard(card, 'initial');
-                assert.strictEqual(card.rows.length, 5, 'enabled card must have 4 dynamic presets + Dialog +3 dB');
+                assert.strictEqual(card.rows.length, 5, 'enabled card must have 4 dynamic presets + Extra Dialog +3 dB');
                 assert.deepStrictEqual(
                     card.rows.map(function (r) { return r.id; }),
                     ['preset-standard', 'preset-cinema', 'preset-night', 'preset-bit-exact', 'dialog-extra']
                 );
+                assert.strictEqual(card.rows[4].label, 'Extra Dialog +3 dB');
                 assert.strictEqual(card.rows[0].ticked, true, 'Standard is ticked by default');
                 assert.strictEqual(card.rows[4].value, 'Off');
                 assert.strictEqual(card.note, 'Ready');
 
-                // Toggle Dialog +3 dB ON while Standard is active -> Standard stays ticked, dialogBoostDb=3, gainTrimDb stays 0
+                // Toggle Extra Dialog +3 dB ON while Standard is active -> Standard stays ticked, dialogBoostDb=3, gainTrimDb stays 0
                 return simulateVetroOk(plugin, 'dialog-extra');
             }).then(function (res) {
                 assert.strictEqual(res.ok, true);
@@ -553,12 +684,12 @@ function run() {
                 assert.strictEqual(plugin.status().config.gainTrimDb, 0);
                 assert.strictEqual(savedCfg.dialogBoostDb, 3);
                 var c = plugin.card();
-                assertValidVetroCard(c, 'Standard + Dialog +3 dB');
-                assert.strictEqual(c.rows[0].ticked, true, 'Standard remains ticked with Dialog +3 dB ON');
-                assert.strictEqual(c.rows[4].value, '+3 dB');
+                assertValidVetroCard(c, 'Standard + Extra Dialog +3 dB');
+                assert.strictEqual(c.rows[0].ticked, true, 'Standard remains ticked with Extra Dialog +3 dB ON');
+                assert.strictEqual(c.rows[4].value, 'On');
                 assert.strictEqual(c.note, 'Ready');
 
-                // Switch Standard -> Cinema while Dialog +3 dB is ON -> preserves +3 dB extra speech (dialogBoostDb=6, Light DRC)!
+                // Switch Standard -> Cinema while Extra Dialog +3 dB is ON -> preserves +3 dB extra speech (dialogBoostDb=6, Light DRC)!
                 return simulateVetroOk(plugin, 'preset-cinema');
             }).then(function (res) {
                 assert.strictEqual(res.ok, true);
@@ -566,11 +697,11 @@ function run() {
                 assert.strictEqual(savedCfg.dialogBoostDb, 6);
                 assert.strictEqual(savedCfg.nightMode, 'light');
                 var c = plugin.card();
-                assertValidVetroCard(c, 'Cinema + Dialog +3 dB');
+                assertValidVetroCard(c, 'Cinema + Extra Dialog +3 dB');
                 assert.strictEqual(c.rows[1].ticked, true, 'Cinema is ticked');
-                assert.strictEqual(c.rows[4].value, '+6 dB', 'Dialog +3 dB preserved across Cinema (+6 dB total)');
+                assert.strictEqual(c.rows[4].value, 'On', 'Extra Dialog +3 dB preserved across Cinema');
 
-                // Switch Cinema -> Night while Dialog +3 dB is ON -> preserves +3 dB extra speech (dialogBoostDb=6, Strong DRC)!
+                // Switch Cinema -> Night while Extra Dialog +3 dB is ON -> preserves +3 dB extra speech (dialogBoostDb=6, Strong DRC)!
                 return simulateVetroOk(plugin, 'preset-night');
             }).then(function (res) {
                 assert.strictEqual(res.ok, true);
@@ -578,11 +709,11 @@ function run() {
                 assert.strictEqual(savedCfg.dialogBoostDb, 6);
                 assert.strictEqual(savedCfg.nightMode, 'strong');
                 var c = plugin.card();
-                assertValidVetroCard(c, 'Night + Dialog +3 dB');
+                assertValidVetroCard(c, 'Night + Extra Dialog +3 dB');
                 assert.strictEqual(c.rows[2].ticked, true, 'Night is ticked');
-                assert.strictEqual(c.rows[4].value, '+6 dB');
+                assert.strictEqual(c.rows[4].value, 'On');
 
-                // Toggle Dialog +3 dB OFF in Night -> back to Night baseline (dialogBoostDb=3, Off)
+                // Toggle Extra Dialog +3 dB OFF in Night -> back to Night baseline (dialogBoostDb=3, Off)
                 return simulateVetroOk(plugin, 'dialog-extra');
             }).then(function (res) {
                 assert.strictEqual(res.ok, true);
@@ -603,10 +734,10 @@ function run() {
                 var c = plugin.card();
                 assertValidVetroCard(c, 'Bit-Exact');
                 assert.strictEqual(c.rows[3].ticked, true, 'Bit-Exact is ticked');
-                assert.strictEqual(c.rows[4].value, 'Off', 'Bit-Exact clears Dialog +3 dB');
+                assert.strictEqual(c.rows[4].value, 'Off', 'Bit-Exact clears Extra Dialog +3 dB');
                 assert.strictEqual(c.note, 'Ready');
 
-                // From Bit-Exact, toggling Dialog +3 dB ON switches cleanly to Standard + +3 dB speech
+                // From Bit-Exact, toggling Extra Dialog +3 dB ON switches cleanly to Standard + +3 dB speech
                 return simulateVetroOk(plugin, 'dialog-extra');
             }).then(function (res) {
                 assert.strictEqual(res.ok, true);
@@ -614,9 +745,9 @@ function run() {
                 assert.strictEqual(savedCfg.dialogBoostDb, 3);
                 assert.strictEqual(savedCfg.nightMode, 'off');
                 var c = plugin.card();
-                assertValidVetroCard(c, 'Bit-Exact -> Dialog +3 dB');
-                assert.strictEqual(c.rows[0].ticked, true, 'Standard ticked after enabling Dialog +3 dB from Bit-Exact');
-                assert.strictEqual(c.rows[4].value, '+3 dB');
+                assertValidVetroCard(c, 'Bit-Exact -> Extra Dialog +3 dB');
+                assert.strictEqual(c.rows[0].ticked, true, 'Standard ticked after enabling Extra Dialog +3 dB from Bit-Exact');
+                assert.strictEqual(c.rows[4].value, 'On');
 
                 // From Bit-Exact -> Cinema resets gainTrimDb from -10 to 0 and applies Cinema base (3 / light)
                 return simulateVetroOk(plugin, 'preset-bit-exact').then(function () {
@@ -638,14 +769,14 @@ function run() {
                 assert.strictEqual(c.rows[4].value, 'Off');
                 assert.strictEqual(c.note, 'Ready (+6 dB)');
 
-                // Non-Bit-Exact -10 dB (gainTrimDb=-10 with Dialog Boost +6) ticks NO preset and shows +6 dB on Dialog +3 dB row
+                // Non-Bit-Exact -10 dB (gainTrimDb=-10 with Dialog Boost +6) ticks NO preset and shows On on Extra Dialog +3 dB row
                 return postPluginRoute(plugin, 'config', { gainTrimDb: -10, dialogBoostDb: 6, nightMode: 'off' });
             }).then(function (r) {
                 assert.strictEqual(r.status, 200);
                 var c = plugin.card();
                 assertValidVetroCard(c, 'Non-Bit-Exact -10 dB');
                 assert.strictEqual(c.rows.some(function (row) { return row.ticked; }), false, 'Non-Bit-Exact -10 dB ticks no preset');
-                assert.strictEqual(c.rows[4].value, '+6 dB', 'Non-Bit-Exact -10 dB displays +6 dB on Dialog +3 dB row');
+                assert.strictEqual(c.rows[4].value, 'On', 'Non-Bit-Exact -10 dB displays On on Extra Dialog +3 dB row');
                 assert.strictEqual(c.note, 'Ready (-10 dB)');
                 return simulateVetroOk(plugin, 'preset-standard');
             }).then(function () {
@@ -654,18 +785,19 @@ function run() {
                 assert.strictEqual(savedCfg.nightMode, 'off');
                 assert.strictEqual(plugin.card().rows[0].ticked, true);
 
-                // POST config validates dialogBoostDb=9, nightMode=light, earcDspMode and yields Custom (0 ticked -> all 4 presets clickable)
-                return postPluginRoute(plugin, 'config', { dialogBoostDb: 9, nightMode: 'light', earcDspMode: 'keep-dsp' });
+                // POST config validates dialogBoostDb=9, nightMode=light, earcDspMode, tvDspGuard and yields Custom (0 ticked -> all 4 presets clickable)
+                return postPluginRoute(plugin, 'config', { dialogBoostDb: 9, nightMode: 'light', earcDspMode: 'keep-dsp', tvDspGuard: 'keep-tone' });
             }).then(function (r) {
                 assert.strictEqual(r.status, 200);
                 assert.ok(r.body && r.body.ok);
                 assert.strictEqual(savedCfg.dialogBoostDb, 9);
                 assert.strictEqual(savedCfg.nightMode, 'light');
                 assert.strictEqual(savedCfg.earcDspMode, 'keep-dsp');
+                assert.strictEqual(savedCfg.tvDspGuard, 'keep-tone');
                 var c = plugin.card();
                 assertValidVetroCard(c, 'Custom DSP');
                 assert.strictEqual(c.rows.some(function (row) { return row.ticked; }), false, 'Custom config ticks no preset so all 4 are selectable');
-                assert.strictEqual(c.rows[4].value, '+9 dB');
+                assert.strictEqual(c.rows[4].value, 'On');
                 return simulateVetroOk(plugin, 'dialog-extra');
             }).then(function () {
                 assert.strictEqual(savedCfg.dialogBoostDb, 3, 'Clicking Dialog +3 dB from +9 resets cleanly to mode base (+3 dB)');
@@ -788,11 +920,13 @@ function run() {
                         });
                     });
                 }).then(function (ports) {
-                    var liveCfg = { port: ports.httpPort, enabled: true };
+                    var liveCfg = { port: ports.httpPort, enabled: true, smartCardMode: false };
                     var liveExecs = [];
+                    var liveVis = [];
                     var livePlugin = createPlugin({
                         dir: path.join(tmpDir, 'live-card'),
                         ipcPort: ports.ipcPort,
+                        setCardVisible: function (v) { liveVis.push(Boolean(v)); },
                         config: {
                             get: function () { return liveCfg; },
                             set: function (v) { liveCfg = v; }
@@ -807,15 +941,17 @@ function run() {
                         }
                     });
                     return livePlugin.start().then(function () {
+                        assert.strictEqual(liveVis[liveVis.length - 1], false, 'smartCardMode=false hides card before session open');
                         // Open a session on the live HTTP API so daemonRunning=true and activeSession is populated
                         return httpJson(ports.httpPort, 'POST', '/session/open', { url: 'http://127.0.0.1/remux.mkv' });
                     }).then(function (openRes) {
                         assert.strictEqual(openRes.status, 200);
+                        assert.strictEqual(liveVis[liveVis.length - 1], true, 'session open makes hidden card visible');
                         var c1 = livePlugin.card();
                         assertValidVetroCard(c1, 'Live TrueHD 7.1');
                         assert.strictEqual(c1.note, 'TrueHD 7.1');
 
-                        // Dialog +3 dB forwards dialogBoostDb to daemon without changing global gainTrimDb
+                        // Extra Dialog +3 dB forwards dialogBoostDb to daemon without changing global gainTrimDb
                         return simulateVetroOk(livePlugin, 'dialog-extra');
                     }).then(function (r) {
                         assert.strictEqual(r.ok, true);
@@ -824,9 +960,15 @@ function run() {
                         assert.strictEqual(cfgCall.body.dialogBoostDb, 3);
                         assert.strictEqual(cfgCall.body.gainTrimDb, undefined);
                         var c2 = livePlugin.card();
-                        assertValidVetroCard(c2, 'Live TrueHD 7.1 Dialog +3 dB');
-                        assert.strictEqual(c2.rows[4].value, '+3 dB');
+                        assertValidVetroCard(c2, 'Live TrueHD 7.1 Extra Dialog +3 dB');
+                        assert.strictEqual(c2.rows[4].value, 'On');
                         assert.strictEqual(c2.note, 'TrueHD 7.1');
+
+                        // tvDspGuard live update forwards to /internal/session/config
+                        return postPluginRoute(livePlugin, 'config', { tvDspGuard: 'keep-tone' });
+                    }).then(function (rTg) {
+                        assert.strictEqual(rTg.status, 200);
+                        assert.strictEqual(ipcCalls[ipcCalls.length - 1].body.tvDspGuard, 'keep-tone');
 
                         // eARC Bit-Exact note when bitExactActive=true, and NOT falsely eARC Bit-Exact when bitExactActive=false
                         mockSession.earcActive = true;
@@ -904,7 +1046,7 @@ function run() {
                     var busyPlugin = createPlugin({
                         dir: path.join(tmpDir, 'busy-port'),
                         config: {
-                            get: function () { return { port: busyPort, enabled: true, proxy: 'loopback' }; },
+                            get: function () { return { port: busyPort, enabled: true, proxy: 'loopback', smartCardMode: false }; },
                             set: function () {}
                         },
                         execute: function () {
@@ -922,6 +1064,180 @@ function run() {
                         return busyPlugin.stop();
                     }).then(function () {
                         return new Promise(function (resolve) { blocker.close(resolve); });
+                    });
+                });
+            }).then(function () {
+                // 7d. Smart Card Mode (default ON): idle TV Sound card (Standard / Amplify / Auto Volume), external audio, race guard & toggle to OFF
+                tvSoundLib.clearCache();
+                var tvMode = 5;
+                var tvAv = 0;
+                var tvSpk = 0;
+                var tvVconfWrites = [];
+                var smartVis = [];
+                var smartCfg = { port: 0, enabled: true, proxy: 'loopback' };
+                var smartIpcSrv = http.createServer(function (req, res) {
+                    var chunks = [];
+                    req.on('data', function (c) { chunks.push(c); });
+                    req.on('end', function () {
+                        if (req.url === '/internal/health') {
+                            res.writeHead(200, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ ok: true, activeSession: null }));
+                            return;
+                        }
+                        if (req.url === '/internal/session/open') {
+                            res.writeHead(200, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({
+                                ok: true,
+                                sessionId: 'smart-s1',
+                                state: 'PLAYING',
+                                track: { codecName: 'dca', codecFamily: 'dts', channels: 6, sampleRate: 48000 }
+                            }));
+                            return;
+                        }
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ ok: true }));
+                    });
+                });
+                return new Promise(function (resolve) {
+                    smartIpcSrv.listen(0, '127.0.0.1', function () { resolve(smartIpcSrv.address().port); });
+                }).then(function (sIpcPort) {
+                    var probeSmart = http.createServer();
+                    return new Promise(function (resolve) {
+                        probeSmart.listen(0, '127.0.0.1', function () {
+                            var sp = probeSmart.address().port;
+                            probeSmart.close(function () { resolve({ ipcPort: sIpcPort, httpPort: sp }); });
+                        });
+                    });
+                }).then(function (ports) {
+                    smartCfg.port = ports.httpPort;
+                    var delayNextRead = null;
+                    var smartPlugin = createPlugin({
+                        dir: path.join(tmpDir, 'smart-card'),
+                        ipcPort: ports.ipcPort,
+                        setCardVisible: function (v) { smartVis.push(Boolean(v)); },
+                        config: {
+                            get: function () { return smartCfg; },
+                            set: function (v) { smartCfg = v; }
+                        },
+                        execute: function (cmd) {
+                            if (cmd.indexOf('SpeakerSelection') >= 0 && cmd.indexOf('CHK_SM') >= 0) {
+                                var reply = function () {
+                                    return {
+                                        exit_code: 0,
+                                        stdout: 'SPK|file/private/sound/feature/SpeakerSelection, value = ' + tvSpk + ' (int)\n' +
+                                            'SM|ui ' + tvMode + ' 0\n' +
+                                            'AV|ui ' + tvAv + ' 0\n' +
+                                            'AI|ii 1 0\n' +
+                                            'CHK_SM|i 1\n' +
+                                            'CHK_AV|ui 1 1\n',
+                                        stderr: ''
+                                    };
+                                };
+                                if (delayNextRead) {
+                                    var fn = delayNextRead;
+                                    delayNextRead = null;
+                                    return new Promise(function (resolve) { fn(function () { resolve(reply()); }); });
+                                }
+                                return Promise.resolve(reply());
+                            }
+                            if (cmd.indexOf('SetSoundMode uu 1 1') >= 0) {
+                                tvMode = 1;
+                                return Promise.resolve({ exit_code: 0, stdout: 'SM0|ui 1 0\nSM1|ui 1 0\n', stderr: '' });
+                            }
+                            if (cmd.indexOf('SetSoundMode uu 5 1') >= 0) {
+                                tvMode = 5;
+                                return Promise.resolve({ exit_code: 0, stdout: 'SM0|ui 5 0\nSM1|ui 5 0\n', stderr: '' });
+                            }
+                            if (cmd.indexOf('SetAutoVolume uu ') >= 0) {
+                                var mAv = /SetAutoVolume uu (\d) 1/.exec(cmd);
+                                tvAv = mAv ? parseInt(mAv[1], 10) : tvAv;
+                                if (cmd.indexOf('db/menu/user_set/auto_volume') >= 0) tvVconfWrites.push(cmd);
+                                return Promise.resolve({ exit_code: 0, stdout: 'AV0|ui ' + tvAv + ' 0\nAV1|ui ' + tvAv + ' 0\n', stderr: '' });
+                            }
+                            return Promise.resolve({ exit_code: 0, stdout: JSON.stringify({ ok: true, supported: true }), stderr: '' });
+                        }
+                    });
+                    return smartPlugin.start().then(function () {
+                        assert.strictEqual(smartPlugin.status().config.smartCardMode, true, 'smartCardMode defaults to true');
+                        assert.strictEqual(smartVis[smartVis.length - 1], true, 'smartCardMode=true keeps card visible while idle');
+                        return Promise.resolve(smartPlugin.card());
+                    }).then(function (cIdle) {
+                        assertValidVetroCard(cIdle, 'Smart Mode idle TV Sound');
+                        assert.strictEqual(cIdle.note, 'TV speakers');
+                        assert.deepStrictEqual(cIdle.rows.map(function (r) { return r.id; }), ['tv-sound-standard', 'tv-sound-amplify', 'tv-auto-volume']);
+                        assert.strictEqual(cIdle.rows[1].ticked, true, 'Amplify ticked when tvMode=5');
+                        assert.strictEqual(cIdle.rows[2].value, 'Off');
+                        assert.strictEqual(cIdle.rows[2].ticked, false);
+
+                        // Select Standard -> persists mode=1
+                        return smartPlugin.cardSelect('tv-sound-standard');
+                    }).then(function (rStd) {
+                        assert.strictEqual(rStd.ok, true);
+                        assert.strictEqual(tvMode, 1);
+                        return Promise.resolve(smartPlugin.card());
+                    }).then(function (cStd) {
+                        assert.strictEqual(cStd.rows[0].ticked, true, 'Standard now ticked');
+
+                        // Toggle Auto Volume ON -> syncs vconftool
+                        return smartPlugin.cardSelect('tv-auto-volume');
+                    }).then(function (rAv) {
+                        assert.strictEqual(rAv.ok, true);
+                        assert.strictEqual(tvAv, 1);
+                        assert.ok(tvVconfWrites.length === 1 && tvVconfWrites[0].indexOf('db/menu/user_set/auto_volume 1') >= 0, 'toggleTvAutoVolume syncs vconf bool with numeric 1/0');
+                        return Promise.resolve(smartPlugin.card());
+                    }).then(function (cAv) {
+                        assert.strictEqual(cAv.rows[2].value, 'On');
+
+                        // Regression: external TV menu change within 1.5s cache TTL must not cause stale toggle
+                        tvAv = 0; // changed externally without clearing tvSoundLib cache
+                        return smartPlugin.cardSelect('tv-auto-volume');
+                    }).then(function (rAvFresh) {
+                        assert.strictEqual(rAvFresh.ok, true);
+                        assert.strictEqual(tvAv, 1, 'cardSelect tv-auto-volume must force-read live TV state and toggle 0 -> 1');
+
+                        // External audio (SpeakerSelection=1) -> choosable: false, note: External audio
+                        tvSpk = 1;
+                        tvSoundLib.clearCache();
+                        return Promise.resolve(smartPlugin.card());
+                    }).then(function (cExt) {
+                        assert.strictEqual(cExt.choosable, false);
+                        assert.strictEqual(cExt.rows.length, 0);
+                        assert.strictEqual(cExt.note, 'External audio');
+
+                        // Race guard: start card() read while idle, open session before read resolves -> MUST return 5-row bridge card!
+                        tvSpk = 0;
+                        tvSoundLib.clearCache();
+                        var releaseRead = null;
+                        delayNextRead = function (fn) { releaseRead = fn; };
+                        var pendingCard = Promise.resolve(smartPlugin.card());
+                        return httpJson(ports.httpPort, 'POST', '/session/open', { url: 'http://127.0.0.1/dts.mkv' }).then(function (openRes) {
+                            assert.strictEqual(openRes.status, 200);
+                            releaseRead();
+                            return pendingCard;
+                        });
+                    }).then(function (cRace) {
+                        assertValidVetroCard(cRace, 'Smart Mode race guard');
+                        assert.strictEqual(cRace.rows.length, 5, 'in-flight idle read resolving after session open must return 5-row Audio Bridge card');
+                        assert.strictEqual(cRace.note, 'DTS-HD 5.1');
+
+                        // cardSelect('tv-sound-standard') while active session exists must refuse
+                        return smartPlugin.cardSelect('tv-sound-standard');
+                    }).then(function (rGuard) {
+                        assert.strictEqual(rGuard.ok, false);
+                        assert.strictEqual(rGuard.note, 'Audio Bridge active');
+
+                        // Stop session + toggle smartCardMode=false -> card hides via setCardVisible(false)
+                        return httpJson(ports.httpPort, 'POST', '/session/stop', { sessionId: 'smart-s1' });
+                    }).then(function () {
+                        return postPluginRoute(smartPlugin, 'config', { smartCardMode: false });
+                    }).then(function () {
+                        assert.strictEqual(smartVis[smartVis.length - 1], false, 'toggling smartCardMode=false hides idle card');
+                        return postPluginRoute(smartPlugin, 'config', { smartCardMode: true });
+                    }).then(function () {
+                        assert.strictEqual(smartVis[smartVis.length - 1], true, 'toggling smartCardMode=true shows idle card');
+                        return smartPlugin.stop();
+                    }).then(function () {
+                        return new Promise(function (resolve) { smartIpcSrv.close(resolve); });
                     });
                 });
             });
@@ -1079,9 +1395,11 @@ function run() {
                 return flushTicks().then(function () {
                     assert.strictEqual(uiElements.p_standard.className, 'pbtn on', 'ui.js highlights Standard initially');
                     assert.strictEqual(uiElements.p_standard.getAttribute('aria-pressed'), 'true');
-                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Dialog +3 dB: Off');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Extra Dialog +3 dB: Off');
+                    assert.strictEqual(uiElements.tvDspGuard.value, 'full');
+                    assert.strictEqual(uiElements.smartCardMode.checked, true);
 
-                    // Click Dialog +3 dB -> Standard stays active, speech toggle turns amber +3 dB, gainTrimDb stays 0
+                    // Click Extra Dialog +3 dB -> Standard stays active, speech toggle turns amber On, gainTrimDb stays 0
                     uiElements.p_dialog_extra.onclick();
                     return flushTicks();
                 }).then(function () {
@@ -1089,20 +1407,20 @@ function run() {
                     assert.strictEqual(uiServerCfg.dialogBoostDb, 3);
                     assert.strictEqual(uiElements.p_standard.className, 'pbtn on');
                     assert.strictEqual(uiElements.p_dialog_extra.className, 'pbtn boost on');
-                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Dialog +3 dB: +3 dB');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Extra Dialog +3 dB: On');
 
-                    // Edit A/V Offset mid-typing (oninput), then click Cinema -> preserves Dialog +3 dB extra (+6 dB), A/V Offset NOT wiped!
+                    // Edit A/V Offset mid-typing (oninput), then click Cinema -> preserves Extra Dialog +3 dB extra (+6 dB), A/V Offset NOT wiped!
                     uiElements.avOffsetMs.value = '-50';
                     uiElements.avOffsetMs.oninput();
                     uiElements.p_cinema.onclick();
                     return flushTicks();
                 }).then(function () {
-                    assert.strictEqual(uiServerCfg.dialogBoostDb, 6, 'Cinema preserves Dialog +3 dB extra (+6 dB total)');
+                    assert.strictEqual(uiServerCfg.dialogBoostDb, 6, 'Cinema preserves Extra Dialog +3 dB extra (+6 dB total)');
                     assert.strictEqual(uiServerCfg.nightMode, 'light');
                     assert.strictEqual(uiServerCfg.gainTrimDb, 0);
                     assert.strictEqual(uiElements.p_cinema.className, 'pbtn on');
                     assert.strictEqual(uiElements.p_dialog_extra.className, 'pbtn boost on');
-                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Dialog +3 dB: +6 dB');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Extra Dialog +3 dB: On');
                     assert.strictEqual(uiElements.avOffsetMs.value, '-50', 'preset click must not wipe unsaved A/V Offset input');
 
                     // Click Bit-Exact -> gainTrimDb=-10, clears dialog boost & nightMode, shows -10 dB (Bit-Exact)
@@ -1114,16 +1432,28 @@ function run() {
                     assert.strictEqual(uiServerCfg.nightMode, 'off');
                     assert.strictEqual(uiElements.p_bitexact.className, 'pbtn on');
                     assert.strictEqual(uiElements.gainTrimVal.textContent, '-10 dB (Bit-Exact)');
-                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Dialog +3 dB: Off');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Extra Dialog +3 dB: Off');
 
-                    // Drag/set Dialog Boost +6 while gainTrimDb is -10 -> MUST say -10 dB (0 dB gain), NOT (Bit-Exact), and p_dialog_extra shows +6 dB
+                    // Drag/set Dialog Boost +6 while gainTrimDb is -10 -> MUST say -10 dB (0 dB gain), NOT (Bit-Exact), and p_dialog_extra shows On
                     uiElements.dialogBoostDb.value = '6';
                     uiElements.dialogBoostDb.onchange();
                     return flushTicks();
                 }).then(function () {
                     assert.strictEqual(uiElements.gainTrimVal.textContent, '-10 dB (0 dB gain)');
                     assert.strictEqual(uiElements.p_bitexact.className, 'pbtn');
-                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Dialog +3 dB: +6 dB');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Extra Dialog +3 dB: On');
+
+                    // tvDspGuard & smartCardMode apply live immediately
+                    uiElements.tvDspGuard.value = 'keep-tone';
+                    uiElements.tvDspGuard.onchange();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.tvDspGuard, 'keep-tone');
+                    uiElements.smartCardMode.checked = false;
+                    uiElements.smartCardMode.onchange();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.smartCardMode, false);
 
                     // Output Mode applies live immediately
                     uiElements.outputMode.value = 'stereo-downmix';
@@ -1229,6 +1559,18 @@ function run() {
                 assert.ok(codes.indexOf('HTTP_403_REJECTED') >= 0);
                 assert.ok(codes.indexOf('KERNEL_OOM_OR_SEGV_IN_DMESG') < 0, 'clonezoom must NOT trigger false-positive OOM');
 
+                var tvGuardTriage = debugExport.analyzeAnomalies({
+                    status: { config: { tvDspGuard: 'full' } },
+                    daemon: {
+                        diskLastSession: {
+                            status: { tvDspGuard: 'full', standaloneTvSpeakers: true, tvDspGuardEngaged: false },
+                            alsa: { lastAfterActivate: { earcEnabled: 'off', arcEnabled: 'off', standaloneTvSpeakers: true, tvDspGuard: 'full', tvDspGuardEngaged: false } }
+                        }
+                    }
+                });
+                assert.ok(tvGuardTriage.anomalies.some(function (a) { return a.code === 'TV_DSP_GUARD_NOT_ENGAGED'; }),
+                    'analyzeAnomalies must flag TV_DSP_GUARD_NOT_ENGAGED when guard=full on standalone TV speakers is not engaged');
+
                 // Plugin debug routes + 0 MB idle guarantee + graceful ctx.execute failure fallback
                 var dbgPortSrv = http.createServer();
                 return new Promise(function (resolve) {
@@ -1256,7 +1598,7 @@ function run() {
                                 }
                                 return Promise.resolve({
                                     exit_code: 0,
-                                    stdout: '===SEC:TIME===\n2026-12-04T02:00:00Z\n1234.56 100.0\n===SEC:OS===\nTizen 9.0.0\n===SEC:AMIXER_CONTROLS===\nactive_card=0\nnumid=35,iface=MIXER,name=\'earc out enable\'\n===SEC:DMESG===\n[1234.500] FirstFeed ok\n[1234.505880] MCH PCM Renderer Start\n',
+                                    stdout: '===SEC:TIME===\n2026-12-04T02:00:00Z\n1234.56 100.0\n===SEC:OS===\nTizen 9.0.0\n===SEC:AMIXER_CONTROLS===\nactive_card=0\nnumid=35,iface=MIXER,name=\'earc out enable\'\n===SEC:TV_DSP===\nSpeakerSelection=0\nGetSoundMode_live=ui 5 0\n===SEC:DMESG===\n[1234.500] FirstFeed ok\n[1234.505880] MCH PCM Renderer Start\n',
                                     stderr: ''
                                 });
                             }
@@ -1282,6 +1624,7 @@ function run() {
                             assert.strictEqual(rExp.body.ok, true);
                             assert.ok(rExp.body.bytes > 200 && rExp.body.bytes <= debugExport.MAX_REPORT_BYTES);
                             assert.ok(rExp.body.reportText.indexOf('=== END OF AUDIO BRIDGE DEBUG REPORT') >= 0);
+                            assert.ok(rExp.body.reportText.indexOf('### TV Sound & DSP State') >= 0 && rExp.body.reportText.indexOf('GetSoundMode_live=ui 5 0') >= 0, 'exported report must include TV_DSP section');
                             assert.ok(rExp.body.reportText.indexOf('192.168.1.10') < 0, 'exported report must redact LAN IP');
                             assert.ok(rExp.body.reportText.indexOf('secret.example') < 0, 'exported report must redact URLs');
                             assert.strictEqual(dbgPlugin.status().daemonRunning, false, 'debug/export must preserve 0 MB idle');

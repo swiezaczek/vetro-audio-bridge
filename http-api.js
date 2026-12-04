@@ -77,7 +77,7 @@ function createHttpServer(opts) {
     opts = opts || {};
     var host = opts.host || '127.0.0.1';
     var port = typeof opts.port === 'number' ? opts.port : DEFAULT_PORT;
-    var version = opts.version || '0.1.1-beta.1';
+    var version = opts.version || '0.2.0-beta.1';
     var mode = opts.mode || 'loopback';
     var displayHost = opts.displayHost || function () { return host; };
     var getConfig = opts.getConfig || function () { return {}; };
@@ -263,6 +263,7 @@ function createHttpServer(opts) {
                     dialogBoostDb: typeof body.dialogBoostDb === 'number' ? body.dialogBoostDb : (typeof cfg.dialogBoostDb === 'number' ? cfg.dialogBoostDb : 0),
                     nightMode: body.nightMode || cfg.nightMode || 'off',
                     earcDspMode: body.earcDspMode || cfg.earcDspMode || 'bit-exact',
+                    tvDspGuard: body.tvDspGuard || cfg.tvDspGuard || 'full',
                     outputMode: body.outputMode || cfg.outputMode || 'auto-mch',
                     avOffsetMs: typeof body.avOffsetMs === 'number' ? body.avOffsetMs : (cfg.avOffsetMs || 0)
                 };

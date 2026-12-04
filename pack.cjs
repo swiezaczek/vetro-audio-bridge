@@ -15,7 +15,7 @@ try {
     pluginHost = null;
 }
 
-var PLUGIN_FILES = ['index.js', 'address.js', 'alsa.js', 'daemon.js', 'debug-export.js', 'http-api.js', 'ui.js', 'audio-bridge.dll.gz.b64'];
+var PLUGIN_FILES = ['index.js', 'address.js', 'alsa.js', 'daemon.js', 'debug-export.js', 'http-api.js', 'tv-sound.js', 'ui.js', 'audio-bridge.dll.gz.b64'];
 
 function resolveDotnetExe() {
     if (process.env.DOTNET_EXE) return process.env.DOTNET_EXE;
