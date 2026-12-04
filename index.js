@@ -83,6 +83,9 @@ module.exports = function (ctx) {
                     schedulePlatformRetry();
                 } else {
                     clearPlatformRetry();
+                    if (running && idleAudioState.updatedAt === 0) {
+                        probeIdleSpeakerForVisibility();
+                    }
                 }
             });
         }, delayMs);
@@ -208,6 +211,28 @@ module.exports = function (ctx) {
         return dlg > base ? 'On' : 'Off';
     }
 
+    function isExtBitExact(cfgNow) {
+        if (cfgNow.earcDspMode === 'bit-exact') return true;
+        if (isPureBitExact(cfgNow)) return true;
+        if (cfgNow.earcDspMode === 'keep-dsp' && cfgNow.nightMode === 'off' && (cfgNow.dialogBoostDb || 0) === 0) return true;
+        return false;
+    }
+
+    function activeExtPresetId(cfgNow) {
+        if (isExtBitExact(cfgNow)) return 'preset-bit-exact';
+        if (cfgNow.earcDspMode !== 'keep-dsp') return null;
+        if (cfgNow.nightMode === 'light' && (cfgNow.dialogBoostDb === 3 || cfgNow.dialogBoostDb === 6)) return 'preset-cinema';
+        if (cfgNow.nightMode === 'strong' && (cfgNow.dialogBoostDb === 3 || cfgNow.dialogBoostDb === 6)) return 'preset-night';
+        return null;
+    }
+
+    function extDialogExtraValue(cfgNow) {
+        if (isExtBitExact(cfgNow)) return 'Off';
+        var dlg = cfgNow.dialogBoostDb || 0;
+        var base = baseDialogForNightMode(cfgNow.nightMode);
+        return dlg > base ? 'On' : 'Off';
+    }
+
     function shortCodecName(track) {
         var name = String((track && track.codecName) || '').toLowerCase();
         var family = String((track && track.codecFamily) || '').toLowerCase();
@@ -244,16 +269,22 @@ module.exports = function (ctx) {
         var pureBe = isPureBitExact(cfgNow);
         var ses = st.activeSession;
         if (ses && ses.track) {
+            var isExt = isSessionExternalAudio(st);
             var earcBitExact = Boolean(ses.earcActive) && (typeof ses.bitExactActive === 'boolean'
                 ? ses.bitExactActive
                 : cfgNow.earcDspMode === 'bit-exact');
             if (earcBitExact) {
                 return 'eARC Bit-Exact';
             }
+            if (isExt && Boolean(ses.arcActive) && (typeof ses.bitExactActive === 'boolean'
+                ? ses.bitExactActive
+                : cfgNow.earcDspMode === 'bit-exact')) {
+                return 'ARC Bit-Exact';
+            }
             var codec = shortCodecName(ses.track);
             var ch = shortChannelLabel(ses.track);
             var base = ch ? (codec + ' ' + ch) : codec;
-            var trimBypassed = Boolean(ses.earcActive) && cfgNow.earcDspMode !== 'off';
+            var trimBypassed = isExt && cfgNow.earcDspMode !== 'off';
             var suffix = trimBypassed
                 ? ''
                 : (trim > 0 ? (' +' + trim + 'dB') : (trim < 0 && !pureBe ? (' ' + trim + 'dB') : ''));
@@ -270,20 +301,202 @@ module.exports = function (ctx) {
     }
 
     var supportsCardVisibility = typeof ctx.setCardVisible === 'function';
+    var speakerPollMs = typeof ctx.speakerPollMs === 'number' && ctx.speakerPollMs >= 20 ? ctx.speakerPollMs : 15000;
+    var idleSpeakerTimer = null;
+    var idleSpeakerInFlight = false;
+    var lastReportedVisible = null;
+    var idleAudioState = {
+        speakerSelection: null,
+        earcOn: null,
+        arcOn: null,
+        updatedAt: 0
+    };
+
+    function isIdleExternalAudio(st) {
+        if (idleAudioState.speakerSelection !== null && idleAudioState.speakerSelection !== 0) return true;
+        if (idleAudioState.earcOn === true || idleAudioState.arcOn === true) return true;
+        if (idleAudioState.earcOn === null && idleAudioState.arcOn === null && st && st.lastAlsa) {
+            if (st.lastAlsa.earcEnabled === 'on' || st.lastAlsa.arcEnabled === 'on') return true;
+        }
+        return false;
+    }
+
+    function isSessionHardwareProbed(ses) {
+        if (!ses || typeof ses !== 'object') return false;
+        if (ses.earcActive === true || ses.arcActive === true || ses.externalAudioActive === true) return true;
+        if (ses.standaloneTvSpeakers === true) return true;
+        if (typeof ses.speakerSelection === 'number' && ses.speakerSelection >= 0) return true;
+        if (typeof ses.speakerSelection === 'number' && ses.speakerSelection < 0) return false;
+        return ses.earcActive === false || ses.arcActive === false || ses.externalAudioActive === false;
+    }
+
+    function isSessionExternalAudio(st) {
+        var ses = st && st.activeSession;
+        if (!ses) return false;
+        if (ses.earcActive === true || ses.arcActive === true || ses.externalAudioActive === true) return true;
+        if (typeof ses.speakerSelection === 'number' && ses.speakerSelection > 0) return true;
+        if (!isSessionHardwareProbed(ses)) {
+            if (idleAudioState.speakerSelection !== null && idleAudioState.speakerSelection !== 0) return true;
+            if (idleAudioState.earcOn === true || idleAudioState.arcOn === true) return true;
+        }
+        return false;
+    }
+
+    function updateIdleAudioFromTvSound(tvState) {
+        if (!tvState || !tvState.ok) return;
+        if (tvState.speakerSelection !== null && tvState.speakerSelection !== undefined) {
+            idleAudioState.speakerSelection = tvState.speakerSelection;
+        }
+        if (tvState.earcOn !== null && tvState.earcOn !== undefined) {
+            idleAudioState.earcOn = tvState.earcOn;
+        }
+        if (tvState.arcOn !== null && tvState.arcOn !== undefined) {
+            idleAudioState.arcOn = tvState.arcOn;
+        }
+        idleAudioState.updatedAt = Date.now();
+    }
+
+    function updateIdleAudioFromSpeakerProbe(probe) {
+        if (!probe || !probe.ok) return;
+        if (probe.speakerSelection !== null) idleAudioState.speakerSelection = probe.speakerSelection;
+        if (probe.earcOn !== null) idleAudioState.earcOn = probe.earcOn;
+        if (probe.arcOn !== null) idleAudioState.arcOn = probe.arcOn;
+        idleAudioState.updatedAt = Date.now();
+    }
+
+    function updateIdleAudioFromAlsa(al) {
+        if (!al || typeof al !== 'object') return;
+        var changed = false;
+        if (typeof al.speakerSelection === 'number' && al.speakerSelection >= 0) {
+            idleAudioState.speakerSelection = al.speakerSelection;
+            changed = true;
+        }
+        if (al.earcEnabled === 'on' || al.earcEnabled === 'off') {
+            idleAudioState.earcOn = al.earcEnabled === 'on';
+            changed = true;
+        }
+        if (al.arcEnabled === 'on' || al.arcEnabled === 'off') {
+            idleAudioState.arcOn = al.arcEnabled === 'on';
+            changed = true;
+        }
+        if (changed) idleAudioState.updatedAt = Date.now();
+    }
+
+    function updateIdleAudioFromEndedSession(prevSes) {
+        if (!isSessionHardwareProbed(prevSes)) return;
+        var changed = false;
+        if (typeof prevSes.speakerSelection === 'number' && prevSes.speakerSelection >= 0) {
+            idleAudioState.speakerSelection = prevSes.speakerSelection;
+            changed = true;
+        }
+        if (prevSes.earcActive === true) {
+            idleAudioState.earcOn = true;
+            changed = true;
+        } else if (prevSes.earcActive === false && idleAudioState.earcOn === true) {
+            idleAudioState.earcOn = false;
+            changed = true;
+        }
+        if (prevSes.arcActive === true) {
+            idleAudioState.arcOn = true;
+            changed = true;
+        } else if (prevSes.arcActive === false && idleAudioState.arcOn === true) {
+            idleAudioState.arcOn = false;
+            changed = true;
+        }
+        if (prevSes.standaloneTvSpeakers === true && prevSes.earcActive !== true && prevSes.arcActive !== true) {
+            idleAudioState.speakerSelection = 0;
+            idleAudioState.earcOn = false;
+            idleAudioState.arcOn = false;
+            changed = true;
+        }
+        if (changed) idleAudioState.updatedAt = Date.now();
+    }
 
     function syncCardVisibility() {
         if (!supportsCardVisibility) return;
         var cfgNow = normalizedConfig();
         var st = daemon ? daemon.getState() : null;
-        var visible = cfgNow.smartCardMode ? true : Boolean(st && st.activeSession);
+        var hasSession = Boolean(st && st.activeSession);
+        var visible;
+        if (hasSession) {
+            visible = true;
+        } else if (!cfgNow.smartCardMode) {
+            visible = false;
+        } else if (!enabled) {
+            visible = true;
+        } else {
+            visible = !isIdleExternalAudio(st);
+        }
+        if (lastReportedVisible === visible) return;
+        lastReportedVisible = visible;
         try { ctx.setCardVisible(visible); } catch (e) {}
+    }
+
+    function clearIdleSpeakerPoll() {
+        if (idleSpeakerTimer) {
+            clearInterval(idleSpeakerTimer);
+            idleSpeakerTimer = null;
+        }
+    }
+
+    function probeIdleSpeakerForVisibility() {
+        if (!supportsCardVisibility || !running || !enabled || idleSpeakerInFlight) {
+            return Promise.resolve();
+        }
+        var cfgNow = normalizedConfig();
+        var st = daemon ? daemon.getState() : null;
+        if (!cfgNow.smartCardMode || (st && st.activeSession)) {
+            return Promise.resolve();
+        }
+        idleSpeakerInFlight = true;
+        return tvSound.readSpeakerOutput(ctx.execute).then(function (probe) {
+            idleSpeakerInFlight = false;
+            if (!running) return;
+            updateIdleAudioFromSpeakerProbe(probe);
+            syncCardVisibility();
+        }, function () {
+            idleSpeakerInFlight = false;
+        });
+    }
+
+    function syncIdleSpeakerPollTimer() {
+        if (!supportsCardVisibility || !running || !enabled || !normalizedConfig().smartCardMode) {
+            clearIdleSpeakerPoll();
+            return;
+        }
+        if (idleSpeakerTimer) return;
+        idleSpeakerTimer = setInterval(function () {
+            if (!running || !enabled) {
+                clearIdleSpeakerPoll();
+                return;
+            }
+            var cfgNow = normalizedConfig();
+            if (!cfgNow.smartCardMode) {
+                clearIdleSpeakerPoll();
+                return;
+            }
+            var st = daemon ? daemon.getState() : null;
+            if (st && st.activeSession) return;
+            probeIdleSpeakerForVisibility();
+        }, speakerPollMs);
+        if (idleSpeakerTimer && idleSpeakerTimer.unref) idleSpeakerTimer.unref();
     }
 
     var daemon = daemonLib.createDaemonManager({
         ctx: ctx,
         log: log,
         onDebugEvent: recordShardEvent,
-        onSessionStateChange: function () { syncCardVisibility(); },
+        onSessionStateChange: function (hasSession, curSes, prevSes) {
+            if (!hasSession && prevSes) {
+                updateIdleAudioFromEndedSession(prevSes);
+            }
+            if (running) {
+                syncCardVisibility();
+                if (!hasSession) {
+                    probeIdleSpeakerForVisibility();
+                }
+            }
+        },
         getConfig: normalizedConfig,
         ipcPort: ctx.ipcPort
     });
@@ -492,6 +705,21 @@ module.exports = function (ctx) {
                 choosable: true
             };
         }
+        if (st.activeSession && isSessionExternalAudio(st)) {
+            var activeExtId = activeExtPresetId(cfgNow);
+            var extRows = [
+                { id: 'preset-bit-exact', label: 'Bit-Exact', value: '', ticked: activeExtId === 'preset-bit-exact' },
+                { id: 'preset-cinema', label: 'Cinema', value: '', ticked: activeExtId === 'preset-cinema' },
+                { id: 'preset-night', label: 'Night', value: '', ticked: activeExtId === 'preset-night' },
+                { id: 'dialog-extra', label: 'Extra Dialog +3 dB', value: extDialogExtraValue(cfgNow), ticked: false },
+                { id: 'output-mode', label: 'Output', value: cfgNow.outputMode === 'stereo-downmix' ? 'Stereo' : 'MCH', ticked: false }
+            ];
+            return {
+                rows: extRows,
+                note: note,
+                choosable: true
+            };
+        }
         var activeId = activePresetId(cfgNow);
         var rows = [];
         for (var i = 0; i < PRESETS.length; i++) {
@@ -521,6 +749,7 @@ module.exports = function (ctx) {
             enabled = !!nextEnabled;
             writeConfig({ enabled: enabled });
             syncCardVisibility();
+            syncIdleSpeakerPollTimer();
             if (!running) {
                 lastError = null;
                 return Promise.resolve({ ok: true, status: snapshot() });
@@ -529,6 +758,8 @@ module.exports = function (ctx) {
                 lastError = null;
                 return server.listen().then(function () {
                     syncCardVisibility();
+                    syncIdleSpeakerPollTimer();
+                    probeIdleSpeakerForVisibility();
                     return { ok: true, status: snapshot() };
                 }, function (err) {
                     lastError = err && err.message ? err.message : String(err);
@@ -540,6 +771,7 @@ module.exports = function (ctx) {
                 return daemon.stop();
             }).then(function () {
                 syncCardVisibility();
+                syncIdleSpeakerPollTimer();
                 return { ok: true, status: snapshot() };
             });
         });
@@ -549,9 +781,11 @@ module.exports = function (ctx) {
         start: function () {
             running = true;
             lastError = null;
+            lastReportedVisible = null;
             cfg = readConfig();
             enabled = cfg.enabled !== false;
             syncCardVisibility();
+            syncIdleSpeakerPollTimer();
             return serial(function () {
                 if (!running) return Promise.resolve();
                 var listenP = enabled
@@ -562,13 +796,18 @@ module.exports = function (ctx) {
                     : Promise.resolve();
                 return listenP.then(function () {
                     if (!running) return Promise.resolve();
-                    // One-shot platform check on start (process exits immediately -> 0 MB RAM idle)
-                    return daemon.platformCheck().catch(function () {}).then(function () {
-                        if (running && typeof daemon.needsPlatformRetry === 'function' && daemon.needsPlatformRetry()) {
-                            schedulePlatformRetry();
-                        } else {
-                            clearPlatformRetry();
-                        }
+                    // Fast idle speaker probe (~30 ms) before heavy .NET platformCheck so soundbar/AVR
+                    // users hide the idle card immediately on boot instead of waiting 3-5 s.
+                    return probeIdleSpeakerForVisibility().then(function () {
+                        if (!running) return Promise.resolve();
+                        // One-shot platform check on start (process exits immediately -> 0 MB RAM idle)
+                        return daemon.platformCheck().catch(function () {}).then(function () {
+                            if (running && typeof daemon.needsPlatformRetry === 'function' && daemon.needsPlatformRetry()) {
+                                schedulePlatformRetry();
+                            } else {
+                                clearPlatformRetry();
+                            }
+                        });
                     });
                 });
             });
@@ -577,6 +816,7 @@ module.exports = function (ctx) {
         stop: function () {
             running = false;
             clearPlatformRetry();
+            clearIdleSpeakerPoll();
             return serial(function () {
                 return server.close().then(function () {
                     return daemon.stop();
@@ -593,7 +833,13 @@ module.exports = function (ctx) {
             var cfgNow = normalizedConfig();
             if (enabled && cfgNow.smartCardMode && !st.activeSession) {
                 return tvSound.readTvSound(ctx.execute).then(function (tvState) {
-                    if (daemon.getState().activeSession) return buildBridgeCard();
+                    updateIdleAudioFromTvSound(tvState);
+                    var stNow = daemon.getState();
+                    if (stNow.activeSession) return buildBridgeCard();
+                    syncCardVisibility();
+                    if (tvState && tvState.ok && tvState.isTvSpeaker && isIdleExternalAudio(stNow)) {
+                        return { rows: [], note: 'External audio', choosable: false };
+                    }
                     return tvSound.buildIdleTvCard(tvState);
                 });
             }
@@ -638,11 +884,36 @@ module.exports = function (ctx) {
                     });
                 });
             }
+            var stSel = daemon.getState();
+            var isExtSel = Boolean(stSel.activeSession && isSessionExternalAudio(stSel));
+            if (rowId === 'output-mode') {
+                var omCfg = normalizedConfig();
+                var nextOutMode = omCfg.outputMode === 'stereo-downmix' ? 'auto-mch' : 'stereo-downmix';
+                var omPatch = { outputMode: nextOutMode };
+                return forwardConfigToDaemon(omPatch).then(function (r) {
+                    if (!r.ok) return { ok: false, note: r.error || 'Apply failed' };
+                    writeConfig(omPatch);
+                    return { ok: true };
+                });
+            }
             var preset = findPreset(rowId);
             if (preset) {
                 var curCfg = normalizedConfig();
                 var patch;
-                if (preset.bitExact) {
+                if (isExtSel) {
+                    if (preset.bitExact) {
+                        patch = { earcDspMode: 'bit-exact', dialogBoostDb: 0, nightMode: 'off' };
+                    } else if (rowId === 'preset-cinema' || rowId === 'preset-night') {
+                        var keepExtExtra = extDialogExtraValue(curCfg) === 'On';
+                        patch = {
+                            earcDspMode: 'keep-dsp',
+                            dialogBoostDb: preset.baseDialogDb + (keepExtExtra ? 3 : 0),
+                            nightMode: preset.nightMode
+                        };
+                    } else {
+                        patch = { earcDspMode: 'bit-exact', dialogBoostDb: 0, nightMode: 'off' };
+                    }
+                } else if (preset.bitExact) {
                     patch = { gainTrimDb: -10, dialogBoostDb: 0, nightMode: 'off' };
                 } else {
                     var curPreset = activePresetObj(curCfg);
@@ -664,7 +935,21 @@ module.exports = function (ctx) {
             if (rowId === 'dialog-extra') {
                 var dlgCfg = normalizedConfig();
                 var dlgPatch;
-                if (isPureBitExact(dlgCfg)) {
+                if (isExtSel) {
+                    if (isExtBitExact(dlgCfg)) {
+                        dlgPatch = { earcDspMode: 'keep-dsp', dialogBoostDb: 3, nightMode: 'off' };
+                    } else if (dlgCfg.nightMode === 'off') {
+                        if ((dlgCfg.dialogBoostDb || 0) > 0) {
+                            dlgPatch = { earcDspMode: 'bit-exact', dialogBoostDb: 0, nightMode: 'off' };
+                        } else {
+                            dlgPatch = { earcDspMode: 'keep-dsp', dialogBoostDb: 3, nightMode: 'off' };
+                        }
+                    } else {
+                        var extBase = baseDialogForNightMode(dlgCfg.nightMode);
+                        var nextExtDlg = (dlgCfg.dialogBoostDb || 0) > extBase ? extBase : (extBase + 3);
+                        dlgPatch = { earcDspMode: 'keep-dsp', dialogBoostDb: nextExtDlg };
+                    }
+                } else if (isPureBitExact(dlgCfg)) {
                     dlgPatch = { gainTrimDb: 0, dialogBoostDb: 3, nightMode: 'off' };
                 } else {
                     var base = baseDialogForNightMode(dlgCfg.nightMode);
@@ -699,6 +984,12 @@ module.exports = function (ctx) {
                     })
                     : daemon.readAlsaStatus({ maxAgeMs: 15000 });
                 refreshP.then(function () {
+                    var stAfter = daemon.getState();
+                    if (!stAfter.activeSession && stAfter.lastAlsaSource === 'exec' &&
+                        stAfter.lastAlsaReadAt > idleAudioState.updatedAt) {
+                        updateIdleAudioFromAlsa(stAfter.lastAlsa);
+                    }
+                    syncCardVisibility();
                     json(res, 200, snapshot());
                 }, function () {
                     json(res, 200, snapshot());
@@ -739,7 +1030,11 @@ module.exports = function (ctx) {
                             return;
                         }
                         writeConfig(patch);
-                        if (patch.smartCardMode !== undefined) syncCardVisibility();
+                        if (patch.smartCardMode !== undefined) {
+                            syncCardVisibility();
+                            syncIdleSpeakerPollTimer();
+                            if (patch.smartCardMode) probeIdleSpeakerForVisibility();
+                        }
                         json(res, 200, { ok: true, status: snapshot() });
                     });
                 });
@@ -755,6 +1050,8 @@ module.exports = function (ctx) {
             }
             if (sub === 'restore-alsa' && req.method === 'POST') {
                 daemon.restoreAlsa().then(function (al) {
+                    updateIdleAudioFromAlsa(al);
+                    syncCardVisibility();
                     json(res, 200, { ok: true, alsa: al, status: snapshot() });
                 }, function (e) {
                     json(res, 500, { ok: false, error: e && e.message ? e.message : String(e) });

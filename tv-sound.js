@@ -29,10 +29,64 @@ function parseCheckAutoVolume(line) {
     return /^\s*ui\s+1\b/.test(String(line || ''));
 }
 
+function parseAlsaBool(line) {
+    var m = /values=(on|off)\b/i.exec(String(line || ''));
+    if (!m) return null;
+    return m[1].toLowerCase() === 'on';
+}
+
+function buildSpeakerOutputCommand() {
+    return [
+        'echo "SPK|$(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null)"',
+        'echo "EARC|$(amixer -c 0 cget \'name=earc out enable\' 2>/dev/null | grep \': *values=\' | tail -n 1)"',
+        'echo "ARC|$(amixer -c 0 cget \'name=arc out enable\' 2>/dev/null | grep \': *values=\' | tail -n 1)"'
+    ].join('; ');
+}
+
+function parseSpeakerOutput(stdout) {
+    var lines = String(stdout || '').split(/\r?\n/);
+    var map = {};
+    for (var i = 0; i < lines.length; i++) {
+        var idx = lines[i].indexOf('|');
+        if (idx > 0) {
+            map[lines[i].slice(0, idx)] = lines[i].slice(idx + 1);
+        }
+    }
+    var spk = parseVconfInt(map.SPK);
+    var earcOn = parseAlsaBool(map.EARC);
+    var arcOn = parseAlsaBool(map.ARC);
+    var ok = spk !== null || earcOn !== null || arcOn !== null;
+    var isExternal = (spk !== null && spk !== 0) || earcOn === true || arcOn === true;
+    var isTvSpeaker = spk === 0 && earcOn !== true && arcOn !== true;
+    return {
+        ok: ok,
+        speakerSelection: spk,
+        earcOn: earcOn,
+        arcOn: arcOn,
+        isExternal: isExternal,
+        isTvSpeaker: isTvSpeaker
+    };
+}
+
+function readSpeakerOutput(execFn) {
+    if (typeof execFn !== 'function') {
+        return Promise.resolve({ ok: false, speakerSelection: null, earcOn: null, arcOn: null, isExternal: false, isTvSpeaker: false });
+    }
+    return Promise.resolve().then(function () {
+        return execFn(buildSpeakerOutputCommand(), 3000);
+    }).then(function (r) {
+        return parseSpeakerOutput(r && r.stdout);
+    }, function () {
+        return { ok: false, speakerSelection: null, earcOn: null, arcOn: null, isExternal: false, isTvSpeaker: false };
+    });
+}
+
 function buildReadCommand() {
     var base = 'busctl --timeout=2 call ' + AVOC_DEST + ' ' + AVOC_PATH + ' ' + AVOC_IFACE + ' ';
     return [
         'echo "SPK|$(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null)"',
+        'echo "EARC|$(amixer -c 0 cget \'name=earc out enable\' 2>/dev/null | grep \': *values=\' | tail -n 1)"',
+        'echo "ARC|$(amixer -c 0 cget \'name=arc out enable\' 2>/dev/null | grep \': *values=\' | tail -n 1)"',
         'echo "SM|$(' + base + 'GetSoundMode u 0 2>/dev/null)"',
         'echo "AV|$(' + base + 'GetAutoVolume u 0 2>/dev/null)"',
         'echo "AI|$(' + base + 'GetAiAudioSceneBased 2>/dev/null)"',
@@ -51,16 +105,22 @@ function parseReadOutput(stdout) {
         }
     }
     var spk = parseVconfInt(map.SPK);
+    var earcOn = parseAlsaBool(map.EARC);
+    var arcOn = parseAlsaBool(map.ARC);
     var sm = parseAvocTwoInt(map.SM);
     var av = parseAvocTwoInt(map.AV);
     var ai = parseAvocTwoInt(map.AI);
     var smEdit = parseCheckSoundMode(map.CHK_SM);
     var avEdit = parseCheckAutoVolume(map.CHK_AV);
-    var ok = spk !== null && (spk !== 0 || (sm !== null && av !== null));
+    var isExternal = (spk !== null && spk !== 0) || earcOn === true || arcOn === true;
+    var isTvSpeaker = spk === 0 && earcOn !== true && arcOn !== true;
+    var ok = isExternal || (spk === 0 && sm !== null && av !== null);
     return {
         ok: ok,
         speakerSelection: spk,
-        isTvSpeaker: spk === 0,
+        earcOn: earcOn,
+        arcOn: arcOn,
+        isTvSpeaker: isTvSpeaker,
         soundMode: sm,
         autoVolume: av,
         aiAudioSceneBased: ai,
@@ -81,7 +141,7 @@ function readTvSound(execFn, opts) {
         return Promise.resolve(cacheState);
     }
     if (typeof execFn !== 'function') {
-        return Promise.resolve({ ok: false, speakerSelection: null, isTvSpeaker: false, soundMode: null, autoVolume: null, aiAudioSceneBased: null, soundModeEditable: false, autoVolumeEditable: false });
+        return Promise.resolve({ ok: false, speakerSelection: null, earcOn: null, arcOn: null, isTvSpeaker: false, soundMode: null, autoVolume: null, aiAudioSceneBased: null, soundModeEditable: false, autoVolumeEditable: false });
     }
     return Promise.resolve().then(function () {
         return execFn(buildReadCommand(), 4000);
@@ -93,7 +153,7 @@ function readTvSound(execFn, opts) {
         }
         return parsed;
     }, function () {
-        return { ok: false, speakerSelection: null, isTvSpeaker: false, soundMode: null, autoVolume: null, aiAudioSceneBased: null, soundModeEditable: false, autoVolumeEditable: false };
+        return { ok: false, speakerSelection: null, earcOn: null, arcOn: null, isTvSpeaker: false, soundMode: null, autoVolume: null, aiAudioSceneBased: null, soundModeEditable: false, autoVolumeEditable: false };
     });
 }
 
@@ -196,10 +256,14 @@ module.exports = {
     CACHE_TTL_MS: CACHE_TTL_MS,
     buildReadCommand: buildReadCommand,
     parseReadOutput: parseReadOutput,
+    buildSpeakerOutputCommand: buildSpeakerOutputCommand,
+    parseSpeakerOutput: parseSpeakerOutput,
+    parseAlsaBool: parseAlsaBool,
     parseCheckSoundMode: parseCheckSoundMode,
     parseCheckAutoVolume: parseCheckAutoVolume,
     clearCache: clearCache,
     readTvSound: readTvSound,
+    readSpeakerOutput: readSpeakerOutput,
     setTvSoundMode: setTvSoundMode,
     toggleTvAutoVolume: toggleTvAutoVolume,
     buildIdleTvCard: buildIdleTvCard

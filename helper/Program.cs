@@ -654,6 +654,16 @@ namespace VetroAudioBridge
                     Console.Error.WriteLine("Self-test failed: EvaluateAlsaSpeakerFallback fail-closed gate");
                     return 1;
                 }
+                if (AlsaControl.ComputeExternalAudioActive(false, false, -1) ||
+                    AlsaControl.ComputeExternalAudioActive(false, false, 0) ||
+                    !AlsaControl.ComputeExternalAudioActive(true, false, 0) ||
+                    !AlsaControl.ComputeExternalAudioActive(false, true, 0) ||
+                    !AlsaControl.ComputeExternalAudioActive(false, false, 1) ||
+                    !AlsaControl.ComputeExternalAudioActive(false, false, 2))
+                {
+                    Console.Error.WriteLine("Self-test failed: ComputeExternalAudioActive matrix");
+                    return 1;
+                }
             }
 
             Console.WriteLine(JsonSerializer.Serialize(new

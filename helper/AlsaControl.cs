@@ -41,6 +41,8 @@ namespace VetroAudioBridge
         private static readonly object _alsaLock = new object();
         private static volatile bool _routeActive;
         private static volatile bool _earcActive;
+        private static volatile bool _arcActive;
+        private static volatile int _speakerSelection = -1;
         private static volatile bool _tvDspGuardEngaged;
         private static volatile bool _standaloneTvSpeakers;
 
@@ -76,8 +78,14 @@ namespace VetroAudioBridge
 
         public static bool IsRouteActive => _routeActive;
         public static bool IsEarcActive => _earcActive;
+        public static bool IsArcActive => _arcActive;
+        public static int SpeakerSelection => _speakerSelection;
+        public static bool IsExternalAudioActive => ComputeExternalAudioActive(_earcActive, _arcActive, _speakerSelection);
         public static bool IsTvDspGuardEngaged => _tvDspGuardEngaged;
         public static bool IsStandaloneTvSpeakers => _standaloneTvSpeakers;
+
+        internal static bool ComputeExternalAudioActive(bool earcActive, bool arcActive, int speakerSelection) =>
+            earcActive || arcActive || speakerSelection > 0;
 
         public static TvDspGuardMode ParseTvDspGuardMode(string? s) =>
             string.Equals(s, "keep-tone", StringComparison.OrdinalIgnoreCase) ? TvDspGuardMode.KeepTone :
@@ -246,6 +254,9 @@ namespace VetroAudioBridge
         {
             if (mode == TvDspGuardMode.Off)
             {
+                bool standaloneOff = IsStandaloneTvSpeakersLocked(out _, out int spkSelOff);
+                _standaloneTvSpeakers = standaloneOff;
+                _speakerSelection = spkSelOff;
                 if (_tvDspGuardEngaged)
                 {
                     RestoreTvDspGuardLocked(force: false);
@@ -264,6 +275,7 @@ namespace VetroAudioBridge
 
             bool standalone = IsStandaloneTvSpeakersLocked(out string spkSource, out int spkSel);
             _standaloneTvSpeakers = standalone;
+            _speakerSelection = spkSel;
             if (!standalone)
             {
                 if (_tvDspGuardEngaged)
@@ -407,6 +419,7 @@ namespace VetroAudioBridge
             {
                 bool standalone = IsStandaloneTvSpeakersLocked(out string spkSource, out int spkSel);
                 _standaloneTvSpeakers = standalone;
+                _speakerSelection = spkSel;
                 if (force && !_tvDspGuardEngaged && !standalone)
                 {
                     return;
@@ -657,6 +670,7 @@ namespace VetroAudioBridge
                 string arc = GetControlValue(CtrlArcEnable);
                 bool earcOn = string.Equals(earc, "on", StringComparison.OrdinalIgnoreCase);
                 _earcActive = earcOn;
+                _arcActive = string.Equals(arc, "on", StringComparison.OrdinalIgnoreCase);
                 _lastArcEnabled = arc;
                 int ptRc = 0;
                 int fmtRc = 0;
@@ -912,7 +926,9 @@ namespace VetroAudioBridge
                 passThrough = _lastPassThrough,
                 tvDspGuardEngaged = _tvDspGuardEngaged,
                 tvDspGuardMode = FormatTvDspGuardMode(_engagedTvDspMode),
-                standaloneTvSpeakers = _standaloneTvSpeakers
+                standaloneTvSpeakers = _standaloneTvSpeakers,
+                speakerSelection = _speakerSelection,
+                externalAudioActive = IsExternalAudioActive
             };
             _cachedStatusTickMs = Environment.TickCount64;
         }
@@ -937,7 +953,9 @@ namespace VetroAudioBridge
                     passThrough = _lastPassThrough,
                     tvDspGuardEngaged = _tvDspGuardEngaged,
                     tvDspGuardMode = FormatTvDspGuardMode(_engagedTvDspMode),
-                    standaloneTvSpeakers = _standaloneTvSpeakers
+                    standaloneTvSpeakers = _standaloneTvSpeakers,
+                    speakerSelection = _speakerSelection,
+                    externalAudioActive = IsExternalAudioActive
                 };
             }
         }
@@ -969,6 +987,10 @@ namespace VetroAudioBridge
             string earc = GetControlValue(CtrlEarcEnable);
             _earcActive = string.Equals(earc, "on", StringComparison.OrdinalIgnoreCase);
             string arc = GetControlValue(CtrlArcEnable);
+            _arcActive = string.Equals(arc, "on", StringComparison.OrdinalIgnoreCase);
+            bool standalone = IsStandaloneTvSpeakersLocked(out _, out int spkSel);
+            _standaloneTvSpeakers = standalone;
+            _speakerSelection = spkSel;
             string spdifRaw = GetControlValue(CtrlSpdifFormat);
             string spdifLabel = labelsSnapshot.TryGetValue(spdifRaw, out string? mapped) ? mapped : spdifRaw;
             string pt = GetControlValue(CtrlPassThrough);
@@ -985,7 +1007,9 @@ namespace VetroAudioBridge
                 passThrough = pt,
                 tvDspGuardEngaged = _tvDspGuardEngaged,
                 tvDspGuardMode = FormatTvDspGuardMode(_engagedTvDspMode),
-                standaloneTvSpeakers = _standaloneTvSpeakers
+                standaloneTvSpeakers = _standaloneTvSpeakers,
+                speakerSelection = _speakerSelection,
+                externalAudioActive = IsExternalAudioActive
             };
             lock (_alsaLock)
             {

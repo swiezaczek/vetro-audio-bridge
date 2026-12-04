@@ -44,6 +44,7 @@ function createDaemonManager(opts) {
     var lastError = null;
     var lastAlsa = null;
     var lastAlsaReadAt = 0;
+    var lastAlsaSource = null;
 
     var TRANSIENT_PLATFORM_ERR_RE = /no root agent|not connected|timed out|timeout|econnrefused|epipe|broken pipe|busy/i;
 
@@ -287,11 +288,12 @@ function createDaemonManager(opts) {
     }
 
     function setActiveSession(next) {
-        var prevHas = Boolean(activeSession);
+        var prev = activeSession;
+        var prevHas = Boolean(prev);
         activeSession = next || null;
         var nextHas = Boolean(activeSession);
         if (prevHas !== nextHas && onSessionStateChange) {
-            try { onSessionStateChange(nextHas, activeSession); } catch (e) {}
+            try { onSessionStateChange(nextHas, activeSession, prev); } catch (e) {}
         }
     }
 
@@ -416,6 +418,7 @@ function createDaemonManager(opts) {
         return execCmd(alsa.readStatusCommand(), 4000).then(function (r) {
             lastAlsa = alsa.parseStatus(r && r.stdout);
             lastAlsaReadAt = Date.now();
+            lastAlsaSource = 'exec';
             return lastAlsa;
         }, function () {
             return lastAlsa;
@@ -430,6 +433,7 @@ function createDaemonManager(opts) {
                 if (r.body.alsa) {
                     lastAlsa = r.body.alsa;
                     lastAlsaReadAt = Date.now();
+                    lastAlsaSource = 'daemon-cache';
                 }
                 if (r.body.activeSession) {
                     setActiveSession(r.body.activeSession);
@@ -606,6 +610,8 @@ function createDaemonManager(opts) {
                 platformReport: platformReport,
                 activeSession: activeSession,
                 lastAlsa: lastAlsa,
+                lastAlsaReadAt: lastAlsaReadAt,
+                lastAlsaSource: lastAlsaSource,
                 lastError: lastError
             };
         }

@@ -154,6 +154,7 @@ function run() {
                 checked: false,
                 className: '',
                 textContent: '',
+                style: {},
                 setAttribute: function (k, v) { attrs[k] = String(v); },
                 getAttribute: function (k) { return attrs[k]; }
             };
@@ -1195,7 +1196,7 @@ function run() {
                         assert.strictEqual(rAvFresh.ok, true);
                         assert.strictEqual(tvAv, 1, 'cardSelect tv-auto-volume must force-read live TV state and toggle 0 -> 1');
 
-                        // External audio (SpeakerSelection=1) -> choosable: false, note: External audio
+                        // External audio (SpeakerSelection=1) -> choosable: false, note: External audio AND hides card via setCardVisible(false)
                         tvSpk = 1;
                         tvSoundLib.clearCache();
                         return Promise.resolve(smartPlugin.card());
@@ -1203,6 +1204,7 @@ function run() {
                         assert.strictEqual(cExt.choosable, false);
                         assert.strictEqual(cExt.rows.length, 0);
                         assert.strictEqual(cExt.note, 'External audio');
+                        assert.strictEqual(smartVis[smartVis.length - 1], false, 'idle external audio must hide card via setCardVisible(false) even when smartCardMode=true');
 
                         // Race guard: start card() read while idle, open session before read resolves -> MUST return 5-row bridge card!
                         tvSpk = 0;
@@ -1240,6 +1242,553 @@ function run() {
                         return new Promise(function (resolve) { smartIpcSrv.close(resolve); });
                     });
                 });
+            }).then(function () {
+                // 7e. External audio (eARC / ARC / Optical / BT):
+                //     - tv-sound.js readSpeakerOutput / parseSpeakerOutput
+                //     - Idle auto-hide on boot & dynamic speaker switching via lightweight poll (even with smartCardMode=true)
+                //     - Older Vetro degradation without setCardVisible (zero background speaker polling)
+                //     - Soundbar/AVR active card (Bit-Exact, Cinema, Night, Extra Dialog +3 dB, Output) + live IPC earcDspMode switching
+                //     - TV-speaker active card remains 100% unchanged
+                var spkTv = tvSoundLib.parseSpeakerOutput('SPK|file/private/sound/feature/SpeakerSelection, value = 0 (Int32)\nEARC|  : values=off\nARC|  : values=off\n');
+                assert.strictEqual(spkTv.ok, true);
+                assert.strictEqual(spkTv.speakerSelection, 0);
+                assert.strictEqual(spkTv.earcOn, false);
+                assert.strictEqual(spkTv.arcOn, false);
+                assert.strictEqual(spkTv.isExternal, false);
+                assert.strictEqual(spkTv.isTvSpeaker, true);
+
+                var spkEarc = tvSoundLib.parseSpeakerOutput('SPK|file/private/sound/feature/SpeakerSelection, value = 2 (Int32)\nEARC|  : values=on\nARC|  : values=off\n');
+                assert.strictEqual(spkEarc.ok, true);
+                assert.strictEqual(spkEarc.isExternal, true);
+                assert.strictEqual(spkEarc.isTvSpeaker, false);
+
+                var spkOpt = tvSoundLib.parseSpeakerOutput('SPK|file/private/sound/feature/SpeakerSelection, value = 1 (Int32)\nEARC|  : values=off\nARC|  : values=off\n');
+                assert.strictEqual(spkOpt.ok, true);
+                assert.strictEqual(spkOpt.isExternal, true);
+                assert.strictEqual(spkOpt.isTvSpeaker, false);
+
+                var spkOnlyArc = tvSoundLib.parseSpeakerOutput('SPK|\nEARC|  : values=off\nARC|  : values=on\n');
+                assert.strictEqual(spkOnlyArc.ok, true);
+                assert.strictEqual(spkOnlyArc.arcOn, true);
+                assert.strictEqual(spkOnlyArc.isExternal, true);
+
+                var spkEmpty = tvSoundLib.parseSpeakerOutput('');
+                assert.strictEqual(spkEmpty.ok, false);
+                assert.strictEqual(spkEmpty.isExternal, false);
+
+                // parseReadOutput detects earc/arc ON even when SpeakerSelection=0 (Q-Symphony / laggy vconf)
+                var readEarcSpk0 = tvSoundLib.parseReadOutput(
+                    'SPK|file/private/sound/feature/SpeakerSelection, value = 0 (Int32)\n' +
+                    'EARC|  : values=on\nARC|  : values=off\n' +
+                    'SM|ui 1 0\nAV|ui 0 0\nAI|ii 0 0\nCHK_SM|i 1\nCHK_AV|ui 1 1\n'
+                );
+                assert.strictEqual(readEarcSpk0.ok, true);
+                assert.strictEqual(readEarcSpk0.earcOn, true);
+                assert.strictEqual(readEarcSpk0.isTvSpeaker, false, 'earc=on must classify as external even if SpeakerSelection=0');
+                var cardEarcSpk0 = tvSoundLib.buildIdleTvCard(readEarcSpk0);
+                assert.strictEqual(cardEarcSpk0.choosable, false);
+                assert.strictEqual(cardEarcSpk0.note, 'External audio');
+
+                var extIpcCalls = [];
+                var extFail500 = false;
+                var extOpenPausedUnprobed = false;
+                var extHealthAlsa = null;
+                var extHealthSession = null;
+                var extSession = {
+                    ok: true,
+                    sessionId: 'earc-s1',
+                    state: 'PLAYING',
+                    track: { codecName: 'truehd', codecFamily: 'truehd', channels: 8, sampleRate: 48000 },
+                    outputFormat: { sampleRate: 48000, bitDepth: 24, channels: 8, mode: 'auto-mch' },
+                    earcActive: true,
+                    arcActive: false,
+                    speakerSelection: 2,
+                    externalAudioActive: true,
+                    standaloneTvSpeakers: false,
+                    earcDspMode: 'bit-exact',
+                    gainTrimDb: 6,
+                    dialogBoostDb: 0,
+                    nightMode: 'off',
+                    effectiveGainDb: 0,
+                    effectiveDialogBoostDb: 0,
+                    effectiveNightMode: 'off',
+                    bitExactActive: true
+                };
+                function recomputeExtSessionDsp() {
+                    var ext = Boolean(extSession.earcActive || extSession.arcActive || extSession.externalAudioActive || extSession.speakerSelection > 0);
+                    if (ext && extSession.earcDspMode === 'bit-exact') {
+                        extSession.effectiveGainDb = 0;
+                        extSession.effectiveDialogBoostDb = 0;
+                        extSession.effectiveNightMode = 'off';
+                        extSession.bitExactActive = true;
+                    } else if (ext && extSession.earcDspMode === 'keep-dsp') {
+                        extSession.effectiveGainDb = 0;
+                        extSession.effectiveDialogBoostDb = extSession.dialogBoostDb;
+                        extSession.effectiveNightMode = extSession.nightMode;
+                        extSession.bitExactActive = extSession.dialogBoostDb === 0 && extSession.nightMode === 'off';
+                    } else {
+                        extSession.effectiveGainDb = extSession.gainTrimDb <= -10 ? 0 : Math.max(0, 8 + extSession.gainTrimDb);
+                        extSession.effectiveDialogBoostDb = extSession.dialogBoostDb;
+                        extSession.effectiveNightMode = extSession.nightMode;
+                        extSession.bitExactActive = extSession.effectiveGainDb === 0 && extSession.dialogBoostDb === 0 && extSession.nightMode === 'off';
+                    }
+                }
+                var extIpcSrv = http.createServer(function (req, res) {
+                    var chunks = [];
+                    req.on('data', function (c) { chunks.push(c); });
+                    req.on('end', function () {
+                        var body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+                        extIpcCalls.push({ method: req.method, url: req.url, body: body });
+                        if (req.url === '/internal/health') {
+                            res.writeHead(200, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({
+                                ok: true,
+                                alsa: extHealthAlsa,
+                                activeSession: extHealthSession !== null ? extHealthSession : extSession
+                            }));
+                            return;
+                        }
+                        if (req.url === '/internal/session/open') {
+                            if (extOpenPausedUnprobed) {
+                                res.writeHead(200, { 'Content-Type': 'application/json' });
+                                res.end(JSON.stringify({
+                                    ok: true,
+                                    sessionId: 'earc-unprobed-1',
+                                    state: 'PAUSED',
+                                    track: { codecName: 'truehd', codecFamily: 'truehd', channels: 8, sampleRate: 48000 },
+                                    outputFormat: { sampleRate: 48000, bitDepth: 24, channels: 8, mode: 'auto-mch' },
+                                    earcActive: false,
+                                    arcActive: false,
+                                    speakerSelection: -1,
+                                    externalAudioActive: false,
+                                    standaloneTvSpeakers: false,
+                                    earcDspMode: 'bit-exact',
+                                    gainTrimDb: 6,
+                                    dialogBoostDb: 0,
+                                    nightMode: 'off',
+                                    bitExactActive: false
+                                }));
+                                return;
+                            }
+                            if (body.earcDspMode) extSession.earcDspMode = body.earcDspMode;
+                            if (typeof body.dialogBoostDb === 'number') extSession.dialogBoostDb = body.dialogBoostDb;
+                            if (body.nightMode) extSession.nightMode = body.nightMode;
+                            if (body.outputMode) extSession.outputFormat.mode = body.outputMode;
+                            recomputeExtSessionDsp();
+                            res.writeHead(200, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify(extSession));
+                            return;
+                        }
+                        if (req.url === '/internal/session/config') {
+                            if (extFail500) {
+                                res.writeHead(500, { 'Content-Type': 'application/json' });
+                                res.end(JSON.stringify({ ok: false, error: 'eARC DSP apply failed' }));
+                                return;
+                            }
+                            if (body.earcDspMode) extSession.earcDspMode = body.earcDspMode;
+                            if (typeof body.gainTrimDb === 'number') extSession.gainTrimDb = body.gainTrimDb;
+                            if (typeof body.dialogBoostDb === 'number') extSession.dialogBoostDb = body.dialogBoostDb;
+                            if (body.nightMode) extSession.nightMode = body.nightMode;
+                            if (body.outputMode) extSession.outputFormat.mode = body.outputMode;
+                            recomputeExtSessionDsp();
+                            res.writeHead(200, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify(extSession));
+                            return;
+                        }
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ ok: true }));
+                    });
+                });
+                return new Promise(function (resolve) {
+                    extIpcSrv.listen(0, '127.0.0.1', function () { resolve(extIpcSrv.address().port); });
+                }).then(function (extIpcPort) {
+                    var pSrv = http.createServer();
+                    return new Promise(function (resolve) {
+                        pSrv.listen(0, '127.0.0.1', function () {
+                            var hp = pSrv.address().port;
+                            pSrv.close(function () { resolve({ ipcPort: extIpcPort, httpPort: hp }); });
+                        });
+                    });
+                }).then(function (ports) {
+                    tvSoundLib.clearCache();
+                    var hwSpk = 2;
+                    var hwEarc = 'on';
+                    var hwArc = 'off';
+                    var extVis = [];
+                    var speakerPollCount = 0;
+                    var extCfg = { port: ports.httpPort, enabled: true, proxy: 'loopback', smartCardMode: true, gainTrimDb: 6 };
+                    var extPlugin = createPlugin({
+                        dir: path.join(tmpDir, 'ext-audio-card'),
+                        ipcPort: ports.ipcPort,
+                        speakerPollMs: 40,
+                        setCardVisible: function (v) { extVis.push(Boolean(v)); },
+                        config: {
+                            get: function () { return extCfg; },
+                            set: function (v) { extCfg = v; }
+                        },
+                        execute: function (cmd) {
+                            if (cmd.indexOf('SpeakerSelection') >= 0 && cmd.indexOf('CHK_SM') >= 0) {
+                                return Promise.resolve({
+                                    exit_code: 0,
+                                    stdout: 'SPK|file/private/sound/feature/SpeakerSelection, value = ' + hwSpk + ' (Int32)\n' +
+                                        'EARC|  : values=' + hwEarc + '\n' +
+                                        'ARC|  : values=' + hwArc + '\n' +
+                                        'SM|ui 1 0\nAV|ui 0 0\nAI|ii 0 0\nCHK_SM|i 1\nCHK_AV|ui 1 1\n',
+                                    stderr: ''
+                                });
+                            }
+                            if (cmd.indexOf('EARC|') >= 0 && cmd.indexOf('SpeakerSelection') >= 0) {
+                                speakerPollCount++;
+                                return Promise.resolve({
+                                    exit_code: 0,
+                                    stdout: 'SPK|file/private/sound/feature/SpeakerSelection, value = ' + hwSpk + ' (Int32)\n' +
+                                        'EARC|  : values=' + hwEarc + '\n' +
+                                        'ARC|  : values=' + hwArc + '\n',
+                                    stderr: ''
+                                });
+                            }
+                            if (cmd.indexOf('===ALSA_SEP===') >= 0) {
+                                return Promise.resolve({
+                                    exit_code: 0,
+                                    stdout: ': values=12===ALSA_SEP===: values=on===ALSA_SEP===: values=0===ALSA_SEP===: values=' + hwEarc + '===ALSA_SEP===: values=' + hwArc + '===ALSA_SEP===: values=3===ALSA_SEP===: values=off',
+                                    stderr: ''
+                                });
+                            }
+                            return Promise.resolve({ exit_code: 0, stdout: JSON.stringify({ ok: true, supported: true }), stderr: '' });
+                        }
+                    });
+                    return extPlugin.start().then(function () {
+                        // Boot on eARC soundbar with smartCardMode=true -> hides idle card via setCardVisible(false)!
+                        assert.strictEqual(extVis[extVis.length - 1], false, 'idle boot on eARC soundbar must hide card even with smartCardMode=true');
+                        // Switch idle TV output to standalone TV speakers -> lightweight poll detects change & shows card!
+                        hwSpk = 0;
+                        hwEarc = 'off';
+                        hwArc = 'off';
+                        return new Promise(function (resolve) { setTimeout(resolve, 90); });
+                    }).then(function () {
+                        assert.strictEqual(extVis[extVis.length - 1], true, 'switching idle output to TV speakers must re-show card automatically');
+                        tvSoundLib.clearCache();
+                        return Promise.resolve(extPlugin.card());
+                    }).then(function (cTvIdle) {
+                        assertValidVetroCard(cTvIdle, 'Idle switched back to TV speakers');
+                        assert.strictEqual(cTvIdle.note, 'TV speakers');
+                        assert.strictEqual(cTvIdle.rows.length, 3);
+
+                        // Switch idle output to Optical soundbar (SpeakerSelection=1, earc=off, arc=off) -> hides card!
+                        hwSpk = 1;
+                        return new Promise(function (resolve) { setTimeout(resolve, 90); });
+                    }).then(function () {
+                        assert.strictEqual(extVis[extVis.length - 1], false, 'switching idle output to Optical/BT (SpeakerSelection=1) must hide card');
+
+                        // Regression: SpeakerSelection=0 while earc=on -> card() MUST NOT falsely un-hide the card!
+                        hwSpk = 0;
+                        hwEarc = 'on';
+                        hwArc = 'off';
+                        tvSoundLib.clearCache();
+                        return Promise.resolve(extPlugin.card());
+                    }).then(function (cSpk0Earc) {
+                        assert.strictEqual(cSpk0Earc.choosable, false);
+                        assert.strictEqual(cSpk0Earc.note, 'External audio');
+                        assert.strictEqual(extVis[extVis.length - 1], false, 'card() with SpeakerSelection=0 + earc=on must keep card hidden');
+
+                        // Regression: Real C# Open(paused:true) snapshot (earcActive:false, speakerSelection:-1, standaloneTvSpeakers:false)
+                        // while idleAudioState knows eARC -> card() MUST still show 5-row soundbar card,
+                        // and stopping before Play() MUST NOT flash setCardVisible(true)!
+                        hwSpk = 2;
+                        hwEarc = 'on';
+                        extOpenPausedUnprobed = true;
+                        return httpJson(ports.httpPort, 'POST', '/session/open', { url: 'http://127.0.0.1/truehd71.mkv', paused: true });
+                    }).then(function (openUnprobed) {
+                        assert.strictEqual(openUnprobed.status, 200);
+                        extOpenPausedUnprobed = false;
+                        var cPrePlay = extPlugin.card();
+                        assertValidVetroCard(cPrePlay, 'eARC pre-play unprobed Open(paused:true)');
+                        assert.deepStrictEqual(
+                            cPrePlay.rows.map(function (r) { return r.id; }),
+                            ['preset-bit-exact', 'preset-cinema', 'preset-night', 'dialog-extra', 'output-mode'],
+                            'unprobed Open(paused:true) on eARC must fall back to idleAudioState and show soundbar card'
+                        );
+                        var visLenBeforeCancel = extVis.length;
+                        return httpJson(ports.httpPort, 'POST', '/session/stop', { sessionId: 'earc-unprobed-1' }).then(function () {
+                            var added = extVis.slice(visLenBeforeCancel);
+                            assert.strictEqual(extVis[extVis.length - 1], false, 'cancelling pre-play eARC session must keep card hidden');
+                            assert.strictEqual(added.indexOf(true), -1, 'cancelling pre-play eARC session must never flash card visible');
+                        });
+                    }).then(function () {
+                        // Switch back to eARC soundbar & start active lossless playback -> card becomes visible with 5 soundbar rows!
+                        hwSpk = 2;
+                        hwEarc = 'on';
+                        return httpJson(ports.httpPort, 'POST', '/session/open', { url: 'http://127.0.0.1/truehd71.mkv' });
+                    }).then(function (openRes) {
+                        assert.strictEqual(openRes.status, 200);
+                        assert.strictEqual(extVis[extVis.length - 1], true, 'starting playback on eARC soundbar must show card');
+                        var c0 = extPlugin.card();
+                        assertValidVetroCard(c0, 'eARC active Bit-Exact');
+                        assert.deepStrictEqual(
+                            c0.rows.map(function (r) { return r.id; }),
+                            ['preset-bit-exact', 'preset-cinema', 'preset-night', 'dialog-extra', 'output-mode']
+                        );
+                        assert.strictEqual(c0.rows[0].ticked, true, 'Bit-Exact ticked by default on eARC');
+                        assert.strictEqual(c0.rows[3].value, 'Off');
+                        assert.strictEqual(c0.rows[3].ticked, false);
+                        assert.strictEqual(c0.rows[4].label, 'Output');
+                        assert.strictEqual(c0.rows[4].value, 'MCH');
+                        assert.strictEqual(c0.rows[4].ticked, false);
+                        assert.strictEqual(c0.note, 'eARC Bit-Exact');
+
+                        // Toggle Extra Dialog +3 dB ON from Bit-Exact -> switches earcDspMode='keep-dsp', nightMode='off', dialogBoostDb=3 (clean speech-only lift)
+                        return simulateVetroOk(extPlugin, 'dialog-extra');
+                    }).then(function (r) {
+                        assert.strictEqual(r.ok, true);
+                        var ipc = extIpcCalls[extIpcCalls.length - 1];
+                        assert.strictEqual(ipc.url, '/internal/session/config');
+                        assert.strictEqual(ipc.body.earcDspMode, 'keep-dsp');
+                        assert.strictEqual(ipc.body.dialogBoostDb, 3);
+                        assert.strictEqual(ipc.body.nightMode, 'off');
+                        assert.strictEqual(ipc.body.gainTrimDb, undefined, 'eARC speech lift must NOT touch TV gainTrimDb');
+                        assert.strictEqual(extCfg.gainTrimDb, 6, 'TV speaker gainTrimDb preserved untouched');
+                        var c1 = extPlugin.card();
+                        assertValidVetroCard(c1, 'eARC speech-only lift');
+                        assert.strictEqual(c1.rows.some(function (row) { return row.ticked; }), false, 'speech-only lift ticks no preset so Bit-Exact/Cinema/Night are all selectable');
+                        assert.strictEqual(c1.rows[3].value, 'On');
+                        assert.strictEqual(c1.note, 'TrueHD 7.1', 'bypassed TV +6dB trim must not appear in eARC note');
+
+                        // Toggle Extra Dialog +3 dB OFF from speech-only lift -> returns cleanly to Bit-Exact!
+                        return simulateVetroOk(extPlugin, 'dialog-extra');
+                    }).then(function (r) {
+                        assert.strictEqual(r.ok, true);
+                        var ipc = extIpcCalls[extIpcCalls.length - 1];
+                        assert.strictEqual(ipc.body.earcDspMode, 'bit-exact');
+                        assert.strictEqual(ipc.body.dialogBoostDb, 0);
+                        assert.strictEqual(ipc.body.nightMode, 'off');
+                        var c2 = extPlugin.card();
+                        assertValidVetroCard(c2, 'eARC returned to Bit-Exact');
+                        assert.strictEqual(c2.rows[0].ticked, true);
+                        assert.strictEqual(c2.rows[3].value, 'Off');
+                        assert.strictEqual(c2.note, 'eARC Bit-Exact');
+
+                        // Turn Extra Dialog ON, then select Cinema -> switches earcDspMode='keep-dsp', nightMode='light', dialogBoostDb=6!
+                        return simulateVetroOk(extPlugin, 'dialog-extra').then(function () {
+                            return simulateVetroOk(extPlugin, 'preset-cinema');
+                        });
+                    }).then(function (r) {
+                        assert.strictEqual(r.ok, true);
+                        var ipc = extIpcCalls[extIpcCalls.length - 1];
+                        assert.strictEqual(ipc.body.earcDspMode, 'keep-dsp');
+                        assert.strictEqual(ipc.body.nightMode, 'light');
+                        assert.strictEqual(ipc.body.dialogBoostDb, 6);
+                        var c3 = extPlugin.card();
+                        assertValidVetroCard(c3, 'eARC Cinema + Extra Dialog');
+                        assert.strictEqual(c3.rows[1].ticked, true);
+                        assert.strictEqual(c3.rows[3].value, 'On');
+
+                        // Select Night while Extra Dialog ON -> earcDspMode='keep-dsp', nightMode='strong', dialogBoostDb=6
+                        return simulateVetroOk(extPlugin, 'preset-night');
+                    }).then(function (r) {
+                        assert.strictEqual(r.ok, true);
+                        var ipc = extIpcCalls[extIpcCalls.length - 1];
+                        assert.strictEqual(ipc.body.earcDspMode, 'keep-dsp');
+                        assert.strictEqual(ipc.body.nightMode, 'strong');
+                        assert.strictEqual(ipc.body.dialogBoostDb, 6);
+                        var c4 = extPlugin.card();
+                        assertValidVetroCard(c4, 'eARC Night + Extra Dialog');
+                        assert.strictEqual(c4.rows[2].ticked, true);
+                        assert.strictEqual(c4.rows[3].value, 'On');
+
+                        // Toggle Extra Dialog OFF in Night -> dialogBoostDb 6 -> 3 while keeping earcDspMode='keep-dsp'
+                        return simulateVetroOk(extPlugin, 'dialog-extra');
+                    }).then(function (r) {
+                        assert.strictEqual(r.ok, true);
+                        var ipc = extIpcCalls[extIpcCalls.length - 1];
+                        assert.strictEqual(ipc.body.earcDspMode, 'keep-dsp');
+                        assert.strictEqual(ipc.body.dialogBoostDb, 3);
+                        var c5 = extPlugin.card();
+                        assert.strictEqual(c5.rows[2].ticked, true);
+                        assert.strictEqual(c5.rows[3].value, 'Off');
+
+                        // Click Bit-Exact -> earcDspMode='bit-exact', dialogBoostDb=0, nightMode='off'
+                        return simulateVetroOk(extPlugin, 'preset-bit-exact');
+                    }).then(function (r) {
+                        assert.strictEqual(r.ok, true);
+                        var ipc = extIpcCalls[extIpcCalls.length - 1];
+                        assert.strictEqual(ipc.body.earcDspMode, 'bit-exact');
+                        assert.strictEqual(ipc.body.dialogBoostDb, 0);
+                        assert.strictEqual(ipc.body.nightMode, 'off');
+                        assert.strictEqual(extPlugin.card().rows[0].ticked, true);
+
+                        // Click Cinema directly from Bit-Exact -> earcDspMode='keep-dsp', nightMode='light', dialogBoostDb=3 (not 6!)
+                        return simulateVetroOk(extPlugin, 'preset-cinema');
+                    }).then(function (r) {
+                        assert.strictEqual(r.ok, true);
+                        var ipc = extIpcCalls[extIpcCalls.length - 1];
+                        assert.strictEqual(ipc.body.earcDspMode, 'keep-dsp');
+                        assert.strictEqual(ipc.body.nightMode, 'light');
+                        assert.strictEqual(ipc.body.dialogBoostDb, 3);
+                        assert.strictEqual(extPlugin.card().rows[1].ticked, true);
+                        assert.strictEqual(extPlugin.card().rows[3].value, 'Off');
+
+                        // Output toggle: MCH -> Stereo -> MCH over live IPC
+                        return simulateVetroOk(extPlugin, 'output-mode');
+                    }).then(function (r) {
+                        assert.strictEqual(r.ok, true);
+                        var ipc = extIpcCalls[extIpcCalls.length - 1];
+                        assert.strictEqual(ipc.body.outputMode, 'stereo-downmix');
+                        var cSt = extPlugin.card();
+                        assertValidVetroCard(cSt, 'eARC Output Stereo');
+                        assert.strictEqual(cSt.rows[4].value, 'Stereo');
+                        assert.strictEqual(cSt.rows[4].ticked, false);
+
+                        // Daemon 500 error on output-mode must not commit unapplied mode
+                        extFail500 = true;
+                        return simulateVetroOk(extPlugin, 'output-mode');
+                    }).then(function (rErr) {
+                        assert.strictEqual(rErr.ok, false);
+                        assert.strictEqual(extCfg.outputMode, 'stereo-downmix');
+                        extFail500 = false;
+                        return simulateVetroOk(extPlugin, 'output-mode');
+                    }).then(function (rBack) {
+                        assert.strictEqual(rBack.ok, true);
+                        assert.strictEqual(extIpcCalls[extIpcCalls.length - 1].body.outputMode, 'auto-mch');
+                        assert.strictEqual(extPlugin.card().rows[4].value, 'MCH');
+
+                        // ARC session (earcActive=false, arcActive=true) also uses soundbar card & shows 'ARC Bit-Exact'
+                        extSession.earcActive = false;
+                        extSession.arcActive = true;
+                        extSession.speakerSelection = 2;
+                        extSession.externalAudioActive = true;
+                        return simulateVetroOk(extPlugin, 'preset-bit-exact');
+                    }).then(function () {
+                        var cArc = extPlugin.card();
+                        assertValidVetroCard(cArc, 'ARC Bit-Exact');
+                        assert.deepStrictEqual(
+                            cArc.rows.map(function (r) { return r.id; }),
+                            ['preset-bit-exact', 'preset-cinema', 'preset-night', 'dialog-extra', 'output-mode']
+                        );
+                        assert.strictEqual(cArc.note, 'ARC Bit-Exact');
+
+                        // Optical / BT session (earcActive=false, arcActive=false, speakerSelection=1) also uses soundbar card
+                        extSession.arcActive = false;
+                        extSession.speakerSelection = 1;
+                        extSession.externalAudioActive = true;
+                        return simulateVetroOk(extPlugin, 'preset-cinema');
+                    }).then(function () {
+                        var cOpt = extPlugin.card();
+                        assertValidVetroCard(cOpt, 'Optical Cinema');
+                        assert.strictEqual(cOpt.rows[4].id, 'output-mode');
+                        assert.strictEqual(cOpt.rows[1].ticked, true);
+                        assert.strictEqual(cOpt.note, 'TrueHD 7.1', 'Optical soundbar bypasses TV +6dB gainTrimDb in note');
+
+                        // Standalone TV speakers session (earcActive=false, arcActive=false, speakerSelection=0, standaloneTvSpeakers=true) uses classic 5-row TV card!
+                        extSession.speakerSelection = 0;
+                        extSession.externalAudioActive = false;
+                        extSession.standaloneTvSpeakers = true;
+                        return postPluginRoute(extPlugin, 'config', { earcDspMode: 'bit-exact' });
+                    }).then(function () {
+                        var cTvPlay = extPlugin.card();
+                        assertValidVetroCard(cTvPlay, 'Standalone TV speaker playback');
+                        assert.deepStrictEqual(
+                            cTvPlay.rows.map(function (r) { return r.id; }),
+                            ['preset-standard', 'preset-cinema', 'preset-night', 'preset-bit-exact', 'dialog-extra']
+                        );
+
+                        // Restore eARC session and stop -> immediately hides card (zero flash of empty External audio card!)
+                        extSession.earcActive = true;
+                        extSession.speakerSelection = 2;
+                        extSession.externalAudioActive = true;
+                        extSession.standaloneTvSpeakers = false;
+                        return postPluginRoute(extPlugin, 'config', { earcDspMode: 'bit-exact' });
+                    }).then(function () {
+                        return httpJson(ports.httpPort, 'POST', '/session/stop', { sessionId: 'earc-s1' });
+                    }).then(function () {
+                        assert.strictEqual(extVis[extVis.length - 1], false, 'stopping playback on eARC soundbar must immediately hide idle card');
+                        // Regression: Warm daemon stays running while user switches idle output to TV speakers;
+                        // GET /api/status receives stale /internal/health cached ALSA (earc=on, speakerSelection=2)
+                        // and MUST NOT overwrite fresh idle TV-speaker state or re-hide the card!
+                        hwSpk = 0;
+                        hwEarc = 'off';
+                        hwArc = 'off';
+                        extHealthSession = false;
+                        extHealthAlsa = {
+                            routeActive: false,
+                            sourceSelect: 'disconnected',
+                            mainOutMute: 'on',
+                            disconnect: '0',
+                            earcEnabled: 'on',
+                            arcEnabled: 'off',
+                            speakerSelection: 2,
+                            externalAudioActive: true
+                        };
+                        return new Promise(function (resolve) { setTimeout(resolve, 90); });
+                    }).then(function () {
+                        assert.strictEqual(extVis[extVis.length - 1], true, 'idle poll detected switch back to TV speakers');
+                        return new Promise(function (resolve) {
+                            var sc = 200;
+                            var fakeRes = {
+                                headersSent: false,
+                                writeHead: function (code) { sc = code; },
+                                end: function (txt) { resolve({ status: sc, body: JSON.parse(txt) }); }
+                            };
+                            extPlugin.route({ method: 'GET' }, fakeRes, 'status');
+                        });
+                    }).then(function (stRes) {
+                        assert.strictEqual(stRes.status, 200);
+                        assert.strictEqual(extVis[extVis.length - 1], true, 'stale warm-daemon /internal/health ALSA cache must not re-hide TV speakers card on /api/status');
+                        extHealthAlsa = null;
+                        extHealthSession = null;
+                        return extPlugin.stop();
+                    }).then(function () {
+                        var pollsAtStop = speakerPollCount;
+                        return new Promise(function (resolve) { setTimeout(resolve, 90); }).then(function () {
+                            assert.strictEqual(speakerPollCount, pollsAtStop, 'stop() must clear idle speaker poll timer cleanly');
+                        });
+                    }).then(function () {
+                        // Older Vetro without setCardVisible: zero background speaker polls & clean External audio fallback
+                        var legacyExecs = [];
+                        var legacyPortSrv = http.createServer();
+                        return new Promise(function (resolve) {
+                            legacyPortSrv.listen(0, '127.0.0.1', function () {
+                                var lp = legacyPortSrv.address().port;
+                                legacyPortSrv.close(function () { resolve(lp); });
+                            });
+                        }).then(function (legacyPort) {
+                            var legacyPlugin = createPlugin({
+                                dir: path.join(tmpDir, 'legacy-vetro'),
+                                speakerPollMs: 25,
+                                config: {
+                                    get: function () { return { port: legacyPort, enabled: true, proxy: 'loopback', smartCardMode: true }; },
+                                    set: function () {}
+                                },
+                                execute: function (cmd) {
+                                    legacyExecs.push(cmd);
+                                    if (cmd.indexOf('SpeakerSelection') >= 0 && cmd.indexOf('CHK_SM') >= 0) {
+                                        return Promise.resolve({
+                                            exit_code: 0,
+                                            stdout: 'SPK|file/private/sound/feature/SpeakerSelection, value = 2 (Int32)\nSM|ui 1 0\nAV|ui 0 0\nAI|ii 0 0\nCHK_SM|i 1\nCHK_AV|ui 1 1\n',
+                                            stderr: ''
+                                        });
+                                    }
+                                    return Promise.resolve({ exit_code: 0, stdout: JSON.stringify({ ok: true, supported: true }), stderr: '' });
+                                }
+                            });
+                            return legacyPlugin.start().then(function () {
+                                assert.strictEqual(legacyPlugin.status().supportsCardVisibility, false);
+                                var execsAfterStart = legacyExecs.length;
+                                return new Promise(function (resolve) { setTimeout(resolve, 75); }).then(function () {
+                                    assert.strictEqual(legacyExecs.length, execsAfterStart, 'older Vetro without setCardVisible must not run background speaker polls');
+                                    tvSoundLib.clearCache();
+                                    return Promise.resolve(legacyPlugin.card());
+                                });
+                            }).then(function (cLeg) {
+                                assert.strictEqual(cLeg.choosable, false);
+                                assert.strictEqual(cLeg.rows.length, 0);
+                                assert.strictEqual(cLeg.note, 'External audio');
+                                return legacyPlugin.stop();
+                            });
+                        });
+                    }).then(function () {
+                        return new Promise(function (resolve) { extIpcSrv.close(resolve); });
+                    });
+                });
             });
             }).then(function () {
                 // 8. Transient boot error ("no root agent connected") retries & recovers automatically,
@@ -1253,18 +1802,31 @@ function run() {
                 });
             }).then(function (freePort2) {
                 var bootAttempts = 0;
+                var bootRootReady = false;
+                var bootVis = [];
                 var bootPlugin = createPlugin({
                     dir: path.join(tmpDir, 'boot-retry'),
                     platformRetryDelays: [25, 25],
+                    speakerPollMs: 60000,
+                    setCardVisible: function (v) { bootVis.push(Boolean(v)); },
                     config: {
-                        get: function () { return { port: freePort2, enabled: true }; },
+                        get: function () { return { port: freePort2, enabled: true, smartCardMode: true }; },
                         set: function () {}
                     },
-                    execute: function () {
+                    execute: function (cmd) {
+                        if (cmd.indexOf('EARC|') >= 0 && cmd.indexOf('SpeakerSelection') >= 0) {
+                            if (!bootRootReady) return Promise.reject(new Error('no root agent connected'));
+                            return Promise.resolve({
+                                exit_code: 0,
+                                stdout: 'SPK|file/private/sound/feature/SpeakerSelection, value = 2 (Int32)\nEARC|  : values=on\nARC|  : values=off\n',
+                                stderr: ''
+                            });
+                        }
                         bootAttempts++;
                         if (bootAttempts === 1) {
                             return Promise.reject(new Error('no root agent connected'));
                         }
+                        bootRootReady = true;
                         return Promise.resolve({
                             exit_code: 0,
                             stdout: JSON.stringify({ ok: true, supported: true, dec1MixerPresent: true }),
@@ -1283,6 +1845,7 @@ function run() {
                     assert.ok(bootAttempts >= 2, 'must auto-retry after transient root-agent error');
                     assert.strictEqual(bootPlugin.status().platformReport.supported, true);
                     assert.strictEqual(bootPlugin.status().lastError, null);
+                    assert.strictEqual(bootVis[bootVis.length - 1], false, 'root-agent recovery must immediately hide idle eARC card without waiting for 60s poll');
                     return httpJson(freePort2, 'GET', '/health');
                 }).then(function (hr2) {
                     assert.strictEqual(hr2.status, 200);
@@ -1491,6 +2054,68 @@ function run() {
                 }).then(function () {
                     assert.ok(uiElements.dbgOut.value.indexOf('Mock Report') >= 0);
                     assert.ok(uiElements.dbgAnomalies.textContent.indexOf('TEST') >= 0);
+
+                    // Active eARC session in ui.js: presets & Extra Dialog +3 dB switch earcDspMode consistently
+                    uiServerCfg.gainTrimDb = 0;
+                    uiServerCfg.dialogBoostDb = 0;
+                    uiServerCfg.nightMode = 'off';
+                    uiServerCfg.earcDspMode = 'bit-exact';
+                    uiMockSession = {
+                        sessionId: 'ui-earc-1',
+                        state: 'PLAYING',
+                        earcActive: true,
+                        externalAudioActive: true,
+                        bitExactActive: true,
+                        effectiveGainDb: 0,
+                        effectiveDialogBoostDb: 0,
+                        effectiveNightMode: 'off',
+                        track: { codecName: 'truehd', sampleRate: 48000, channels: 8 },
+                        outputFormat: { sampleRate: 48000, bitDepth: 24, channels: 8, mode: 'auto-mch' }
+                    };
+                    uiElements.refresh.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiElements.p_bitexact.className, 'pbtn on', 'ui.js highlights Bit-Exact during eARC bit-exact playback');
+                    assert.strictEqual(uiElements.p_standard.style.display, 'none', 'ui.js hides TV-calibration Standard button during active eARC session');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Extra Dialog +3 dB: Off');
+                    uiElements.p_dialog_extra.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.earcDspMode, 'keep-dsp', 'ui.js Extra Dialog +3 dB from eARC Bit-Exact switches earcDspMode=keep-dsp');
+                    assert.strictEqual(uiServerCfg.dialogBoostDb, 3);
+                    assert.strictEqual(uiServerCfg.nightMode, 'off');
+                    assert.strictEqual(uiElements.p_dialog_extra.textContent, 'Extra Dialog +3 dB: On');
+                    uiElements.p_cinema.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.earcDspMode, 'keep-dsp');
+                    assert.strictEqual(uiServerCfg.nightMode, 'light');
+                    assert.strictEqual(uiServerCfg.dialogBoostDb, 6);
+                    assert.strictEqual(uiElements.p_cinema.className, 'pbtn on');
+                    // Regression: programmatic click on p_standard during eARC must not corrupt TV gainTrimDb
+                    uiServerCfg.gainTrimDb = -10;
+                    uiElements.gainTrimDb.value = '-10';
+                    uiElements.p_standard.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.earcDspMode, 'bit-exact');
+                    assert.strictEqual(uiServerCfg.gainTrimDb, -10, 'ui.js Standard click during eARC must never corrupt TV gainTrimDb');
+                    assert.strictEqual(uiElements.p_bitexact.className, 'pbtn on');
+                    uiElements.p_cinema.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    uiElements.p_bitexact.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiServerCfg.earcDspMode, 'bit-exact');
+                    assert.strictEqual(uiServerCfg.dialogBoostDb, 0);
+                    assert.strictEqual(uiServerCfg.nightMode, 'off');
+                    assert.strictEqual(uiElements.p_bitexact.className, 'pbtn on');
+                    uiMockSession = null;
+                    uiElements.refresh.onclick();
+                    return flushTicks();
+                }).then(function () {
+                    assert.strictEqual(uiElements.p_standard.style.display, '', 'ui.js restores Standard button once external session ends');
                     console.log('PASS [unit] ui.js DOM interaction, presets, dirty guards & error recovery');
                 });
             }).then(function () {

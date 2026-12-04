@@ -258,7 +258,7 @@ namespace VetroAudioBridge
         }
 
         private DspParams CurrentEffectiveDsp => ResolveEffectiveDsp(
-            CurrentBaselineGainDb, _gainTrimDb, _clientGainDb, _dialogBoostDb, _nightMode, _earcDspMode, AlsaControl.IsEarcActive);
+            CurrentBaselineGainDb, _gainTrimDb, _clientGainDb, _dialogBoostDb, _nightMode, _earcDspMode, AlsaControl.IsExternalAudioActive);
         private double EffectiveGainDb => CurrentEffectiveDsp.GainDb;
         private int _avOffsetMs;
         private double _discardBeforeMs;
@@ -1635,6 +1635,9 @@ namespace VetroAudioBridge
                 nightMode = FormatNightMode(_nightMode),
                 earcDspMode = FormatEarcDspMode(_earcDspMode),
                 earcActive = AlsaControl.IsEarcActive,
+                arcActive = AlsaControl.IsArcActive,
+                speakerSelection = AlsaControl.SpeakerSelection,
+                externalAudioActive = AlsaControl.IsExternalAudioActive,
                 tvDspGuard = AlsaControl.FormatTvDspGuardMode(_tvDspGuard),
                 tvDspGuardEngaged = AlsaControl.IsTvDspGuardEngaged,
                 standaloneTvSpeakers = AlsaControl.IsStandaloneTvSpeakers,
