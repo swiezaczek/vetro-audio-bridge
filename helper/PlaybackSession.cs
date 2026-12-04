@@ -322,11 +322,41 @@ namespace VetroAudioBridge
         private volatile bool _liveProbeScheduled;
         private object? _lastDebugSummary;
 
+        public const long ActiveDec1DeadmanMs = 3000;
+
         public string SessionId => _sessionId;
         public object? LastDebugSummary => _lastDebugSummary;
         public long LastActivityTickMs => Volatile.Read(ref _lastSyncTickMs);
         public bool HasActiveControlOp => Volatile.Read(ref _activeControlOps) > 0;
+        public bool IsActivelyFeedingDec1 => _playing && !_holdingForVideo && _audioOut.IsOpen;
+        public bool WasDeadmanTripped => _deadmanTripped;
         public void CancelNetwork() => _decoder.CancelNetwork();
+
+        private volatile bool _deadmanTripped;
+
+        private bool IsSyncDeadmanExpired() =>
+            _audioOut.IsOpen &&
+            _playing &&
+            !_holdingForVideo &&
+            !HasActiveControlOp &&
+            (Environment.TickCount64 - Volatile.Read(ref _lastSyncTickMs)) > ActiveDec1DeadmanMs;
+
+        private bool TripDeadmanIfExpiredLocked()
+        {
+            if (!IsSyncDeadmanExpired()) return false;
+            long syncAgeMs = Math.Max(0L, Environment.TickCount64 - Volatile.Read(ref _lastSyncTickMs));
+            _deadmanTripped = true;
+            _audioOut.CloseAndFlush();
+            lock (_stateLock)
+            {
+                _playing = false;
+                _needAlsaReassert = true;
+                _playWall.Reset();
+                Monitor.PulseAll(_stateLock);
+            }
+            DebugLog.RecordEvent("watchdog", "feeder_deadman_close_dec1", new { syncAgeMs }, _sessionId);
+            return true;
+        }
 
         public PlaybackSession(string sessionId)
         {
@@ -573,6 +603,7 @@ namespace VetroAudioBridge
                     }
                     _buffering = false;
                     _eof = false;
+                    _deadmanTripped = false;
                     _highDriftStreak = 0;
                     _holdingForVideo = false;
                     _needResamplerReset = false;
@@ -1261,6 +1292,7 @@ namespace VetroAudioBridge
                     lock (_ioLock)
                     {
                         if (_stopRequested || _disposed || !_playing || _holdingForVideo || _eof) continue;
+                        if (TripDeadmanIfExpiredLocked()) continue;
                         bool doResetResampler = false;
                         lock (_stateLock)
                         {
@@ -1338,7 +1370,7 @@ namespace VetroAudioBridge
                                     _playWall.Restart();
                                 }
                                 SampleOutputPeaks(replayBuf, replayBytes, _audioOut.Channels);
-                                if (_audioOut.WriteBlocking(replayBuf, 0, replayBytes, () => _stopRequested || _disposed || !_playing || _holdingForVideo))
+                                if (_audioOut.WriteBlocking(replayBuf, 0, replayBytes, () => _stopRequested || _disposed || !_playing || _holdingForVideo || IsSyncDeadmanExpired()))
                                 {
                                     Volatile.Write(ref _lastWrittenEndPtsMs, replayEndPtsMs);
                                     if (firstFrame)
@@ -1347,6 +1379,7 @@ namespace VetroAudioBridge
                                         ScheduleLivePlaybackProbeIfNeeded();
                                     }
                                 }
+                                TripDeadmanIfExpiredLocked();
                                 continue;
                             }
                         }
@@ -1378,6 +1411,7 @@ namespace VetroAudioBridge
                             if (!WaitForHttpPrebuffer()) continue;
                             if (!EnsureAlsaRouteReady()) continue;
                         }
+                        if (TripDeadmanIfExpiredLocked()) continue;
 
                         double discardBefore = _discardBeforeMs;
                         Func<double>? liveDiscardFn = _catchUpToLiveVideo ? ComputeLiveDiscardBeforeMs : null;
@@ -1400,7 +1434,7 @@ namespace VetroAudioBridge
                             discardBefore,
                             (buf, bytes, outSamples, framePtsMs, frameEndPtsMs) =>
                             {
-                                if (jumpedTooFarAhead || _stopRequested || _disposed || !_playing || _holdingForVideo) return;
+                                if (jumpedTooFarAhead || _stopRequested || _disposed || !_playing || _holdingForVideo || IsSyncDeadmanExpired()) return;
                                 bool firstFrame = !_hasWrittenPts;
                                 if (firstFrame && _catchUpToLiveVideo)
                                 {
@@ -1425,6 +1459,7 @@ namespace VetroAudioBridge
                                 }
                                 _discardBeforeMs = 0;
                                 _catchUpToLiveVideo = false;
+                                if (IsSyncDeadmanExpired()) return;
                                 if (!_audioOut.IsOpen || NeedsAudioOutReopenForChannels(true, _audioOut.Channels, outCh))
                                 {
                                     if (!EnsureAudioOutOpenForPlayback(allowHttpPrebuffer: false)) return;
@@ -1450,7 +1485,7 @@ namespace VetroAudioBridge
                                     }, _sessionId);
                                 }
                                 SampleOutputPeaks(buf, bytes, outCh);
-                                if (_audioOut.WriteBlocking(buf, 0, bytes, () => _stopRequested || _disposed || !_playing || _holdingForVideo))
+                                if (_audioOut.WriteBlocking(buf, 0, bytes, () => _stopRequested || _disposed || !_playing || _holdingForVideo || IsSyncDeadmanExpired()))
                                 {
                                     _pcmHistory.Append(buf, 0, bytes, framePtsMs, frameEndPtsMs, outCh, _stereoDownmix);
                                     Volatile.Write(ref _lastWrittenEndPtsMs, frameEndPtsMs);
@@ -1464,7 +1499,7 @@ namespace VetroAudioBridge
                             liveDiscardFn,
                             () =>
                             {
-                                if (_stopRequested || _disposed || !_playing || _holdingForVideo) return true;
+                                if (_stopRequested || _disposed || !_playing || _holdingForVideo || IsSyncDeadmanExpired()) return true;
                                 if (_catchUpToLiveVideo && !_catchUpLeapfrogUsed &&
                                     (Environment.TickCount64 - _catchUpStartTickMs) > 2500 &&
                                     _decoder.HasCurrentPts)
@@ -1479,6 +1514,8 @@ namespace VetroAudioBridge
                                 return false;
                             },
                             minBatchSamples);
+
+                        if (TripDeadmanIfExpiredLocked()) continue;
 
                         if (needLeapfrog && !_stopRequested && !_disposed && _playing && !_holdingForVideo)
                         {

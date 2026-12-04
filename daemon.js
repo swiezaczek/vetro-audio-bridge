@@ -15,6 +15,24 @@ function quote(value) {
     return "'" + String(value || '').replace(/'/g, "'\\''") + "'";
 }
 
+function parseProcStatStartTicks(statText) {
+    var txt = String(statText || '');
+    var closeParen = txt.lastIndexOf(')');
+    if (closeParen < 0) return '0';
+    var rest = txt.slice(closeParen + 1).replace(/^\s+/, '').split(/\s+/);
+    var ticks = rest.length > 19 ? rest[19] : '';
+    return /^\d+$/.test(ticks) ? ticks : '0';
+}
+
+function readProcStartTicks(pid) {
+    try {
+        if (!pid || pid <= 0) return '0';
+        return parseProcStatStartTicks(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'));
+    } catch (e) {
+        return '0';
+    }
+}
+
 function shellScriptCmd(script) {
     var bytes = Buffer.from ? Buffer.from(script) : new Buffer(script);
     return 'echo ' + bytes.toString('base64') + ' | base64 -d | sh';
@@ -238,6 +256,8 @@ function createDaemonManager(opts) {
             var idleTimeout = typeof cfg.idleTimeoutSec === 'number' && cfg.idleTimeoutSec >= 10
                 ? Math.floor(cfg.idleTimeoutSec) : 60;
             var useDebug = Boolean(cfg.debugMode && (!cfg.debugUntilMs || Date.now() < cfg.debugUntilMs));
+            var parentPid = process.pid > 0 ? process.pid : 0;
+            var parentStartTicks = parentPid > 0 ? readProcStartTicks(parentPid) : '0';
 
             var cmd = shellScriptCmd(
                 'set -e\n' +
@@ -254,6 +274,8 @@ function createDaemonManager(opts) {
                 '-p StandardOutput=null -p StandardError=null ' +
                 '/usr/bin/dotnet ' + quote(prep.dllPath) + ' --daemon --port ' + ipcPort +
                 ' --idle-timeout ' + idleTimeout + ' --state-dir ' + quote(rt) +
+                (parentPid > 0 ? ' --parent-pid ' + parentPid : '') +
+                (parentStartTicks && parentStartTicks !== '0' ? ' --parent-start-ticks ' + parentStartTicks : '') +
                 (useDebug ? ' --debug' : '') + ' >/dev/null 2>&1\n' +
                 'fi\n'
             );
@@ -620,6 +642,7 @@ function createDaemonManager(opts) {
 
 module.exports = {
     createDaemonManager: createDaemonManager,
+    parseProcStatStartTicks: parseProcStatStartTicks,
     UNIT_NAME: UNIT_NAME,
     DEFAULT_IPC_PORT: DEFAULT_IPC_PORT
 };

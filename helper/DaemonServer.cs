@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -14,6 +15,8 @@ namespace VetroAudioBridge
     {
         private readonly int _port;
         private readonly int _idleTimeoutSec;
+        private readonly int _parentPid;
+        private readonly long _parentStartTicks;
         private readonly object _sessionLock = new object();
         private readonly CancellationTokenSource _shutdownCts = new CancellationTokenSource();
 
@@ -23,11 +26,48 @@ namespace VetroAudioBridge
         private long _openGeneration;
         private long _lastActivityTickMs = Environment.TickCount64;
         private TcpListener? _listener;
+        private int _watchdogRunning;
 
-        public DaemonServer(int port, int idleTimeoutSec)
+        public DaemonServer(int port, int idleTimeoutSec, int parentPid = 0, long parentStartTicks = 0)
         {
             _port = port;
             _idleTimeoutSec = Math.Clamp(idleTimeoutSec, 5, 3600);
+            _parentPid = parentPid > 0 ? parentPid : 0;
+            _parentStartTicks = parentStartTicks > 0 ? parentStartTicks : 0;
+        }
+
+        internal static long ComputeSessionWatchdogMs(bool activeDec1) =>
+            activeDec1 ? PlaybackSession.ActiveDec1DeadmanMs : 12000L;
+
+        internal static bool TryParseProcStat(string? statText, out char state, out long startTicks)
+        {
+            state = '\0';
+            startTicks = 0;
+            if (string.IsNullOrEmpty(statText)) return false;
+            int closeParen = statText.LastIndexOf(')');
+            if (closeParen < 0 || closeParen + 1 >= statText.Length) return false;
+            string[] tokens = statText.Substring(closeParen + 1).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length <= 19 || tokens[0].Length == 0) return false;
+            if (!long.TryParse(tokens[19], NumberStyles.Integer, CultureInfo.InvariantCulture, out startTicks) || startTicks <= 0) return false;
+            state = tokens[0][0];
+            return true;
+        }
+
+        internal static bool IsParentAlive(int parentPid, long expectedStartTicks)
+        {
+            if (parentPid <= 0 || !OperatingSystem.IsLinux() || !Directory.Exists("/proc")) return true;
+            try
+            {
+                string statText = File.ReadAllText($"/proc/{parentPid}/stat");
+                if (!TryParseProcStat(statText, out char state, out long actualStartTicks)) return false;
+                if (state == 'Z' || state == 'X' || state == 'x') return false;
+                if (expectedStartTicks > 0 && actualStartTicks != expectedStartTicks) return false;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public void RequestShutdown()
@@ -41,7 +81,7 @@ namespace VetroAudioBridge
             _listener = new TcpListener(IPAddress.Loopback, _port);
             _listener.Start();
 
-            using var watchdogTimer = new Timer(_ => CheckWatchdogAndIdle(), null, 1000, 1000);
+            using var watchdogTimer = new Timer(_ => CheckWatchdogAndIdle(), null, 250, 250);
 
             try
             {
@@ -78,40 +118,69 @@ namespace VetroAudioBridge
 
         private void CheckWatchdogAndIdle()
         {
-            long now = Environment.TickCount64;
-            bool shouldExit = false;
+            if (_shutdownCts.IsCancellationRequested) return;
+            if (Interlocked.CompareExchange(ref _watchdogRunning, 1, 0) != 0) return;
 
-            lock (_sessionLock)
+            try
             {
-                if (_session != null)
+                long now = Environment.TickCount64;
+                bool shouldExit = false;
+                bool parentDead = !IsParentAlive(_parentPid, _parentStartTicks);
+
+                lock (_sessionLock)
                 {
-                    if (!_session.HasActiveControlOp)
+                    if (parentDead)
                     {
-                        long idleSessionMs = now - _session.LastActivityTickMs;
-                        // 12s heartbeat watchdog while playing (stops & restores ALSA if client crashed/exited)
-                        if (idleSessionMs > 12000)
+                        DebugLog.RecordEvent("watchdog", "parent_exited", new
                         {
-                            DebugLog.RecordEvent("watchdog", "daemon_session_expired", new
+                            parentPid = _parentPid,
+                            parentStartTicks = _parentStartTicks
+                        }, _session?.SessionId);
+                        _openGeneration++;
+                        _openingSession?.CancelNetwork();
+                        StopActiveSessionLocked();
+                        shouldExit = true;
+                    }
+                    else if (_session != null)
+                    {
+                        if (!_session.HasActiveControlOp)
+                        {
+                            bool activeDec1 = _session.IsActivelyFeedingDec1;
+                            bool deadmanTripped = _session.WasDeadmanTripped;
+                            long limitMs = ComputeSessionWatchdogMs(activeDec1);
+                            long idleSessionMs = now - _session.LastActivityTickMs;
+                            // 3s dead-man's switch while actively feeding DEC1 (12s when paused/preparing)
+                            if (deadmanTripped || idleSessionMs > limitMs)
                             {
-                                idleSessionMs,
-                                hasActiveControlOp = _session.HasActiveControlOp
-                            }, _session.SessionId);
-                            StopActiveSessionLocked();
+                                DebugLog.RecordEvent("watchdog", "daemon_session_expired", new
+                                {
+                                    idleSessionMs,
+                                    limitMs,
+                                    activeDec1,
+                                    deadmanTripped,
+                                    hasActiveControlOp = _session.HasActiveControlOp
+                                }, _session.SessionId);
+                                StopActiveSessionLocked();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if ((now - _lastActivityTickMs) > (_idleTimeoutSec * 1000L))
+                        {
+                            shouldExit = true;
                         }
                     }
                 }
-                else
+
+                if (shouldExit)
                 {
-                    if ((now - _lastActivityTickMs) > (_idleTimeoutSec * 1000L))
-                    {
-                        shouldExit = true;
-                    }
+                    RequestShutdown();
                 }
             }
-
-            if (shouldExit)
+            finally
             {
-                _shutdownCts.Cancel();
+                Volatile.Write(ref _watchdogRunning, 0);
             }
         }
 
@@ -203,6 +272,7 @@ namespace VetroAudioBridge
                 {
                     ok = true,
                     pid = Environment.ProcessId,
+                    parentPid = _parentPid,
                     alsa = probeAlsa ? AlsaControl.ReadStatusCached(10000) : AlsaControl.GetCachedStatus(),
                     activeSession = active
                 });

@@ -59,6 +59,8 @@ namespace VetroAudioBridge
             {
                 int port = int.TryParse(GetArgValue(args, "--port"), out int p) ? p : 18103;
                 int idleTimeout = int.TryParse(GetArgValue(args, "--idle-timeout"), out int it) ? it : 60;
+                int parentPid = int.TryParse(GetArgValue(args, "--parent-pid"), out int pp) ? pp : 0;
+                long parentStartTicks = long.TryParse(GetArgValue(args, "--parent-start-ticks"), NumberStyles.Integer, CultureInfo.InvariantCulture, out long pst) ? pst : 0;
                 string? stateDir = GetArgValue(args, "--state-dir");
                 bool debugEnabled = HasFlag(args, "--debug");
 
@@ -66,12 +68,14 @@ namespace VetroAudioBridge
                 try
                 {
                     NativeInterop.EnsureInitialized();
-                    var server = new DaemonServer(port, idleTimeout);
+                    var server = new DaemonServer(port, idleTimeout, parentPid, parentStartTicks);
                     RegisterEmergencyAlsaHooks(server);
                     DebugLog.RecordEvent("daemon", "start", new
                     {
                         port,
                         idleTimeout,
+                        parentPid,
+                        parentStartTicks,
                         debugEnabled,
                         intPtrSize = IntPtr.Size,
                         pid = Environment.ProcessId
@@ -662,6 +666,26 @@ namespace VetroAudioBridge
                     !AlsaControl.ComputeExternalAudioActive(false, false, 2))
                 {
                     Console.Error.WriteLine("Self-test failed: ComputeExternalAudioActive matrix");
+                    return 1;
+                }
+            }
+
+            // 10. Parent proc stat parsing & active DEC1 3s dead-man's switch watchdog budget
+            {
+                if (DaemonServer.ComputeSessionWatchdogMs(true) != 3000 ||
+                    DaemonServer.ComputeSessionWatchdogMs(false) != 12000)
+                {
+                    Console.Error.WriteLine("Self-test failed: ComputeSessionWatchdogMs");
+                    return 1;
+                }
+                string statNormal = "4321 (node) S 1 4321 4321 0 -1 4194560 1 0 0 0 1 0 0 0 20 0 4 0 987654 1234 56 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0";
+                string statWeird = "4321 (node (worker) 1) Z 1 4321 4321 0 -1 4194560 1 0 0 0 1 0 0 0 20 0 4 0 112233 1234 56 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0";
+                if (!DaemonServer.TryParseProcStat(statNormal, out char st1, out long tk1) || st1 != 'S' || tk1 != 987654 ||
+                    !DaemonServer.TryParseProcStat(statWeird, out char st2, out long tk2) || st2 != 'Z' || tk2 != 112233 ||
+                    DaemonServer.TryParseProcStat("4321 (broken", out _, out _) ||
+                    DaemonServer.TryParseProcStat("4321 (short) S 1 2", out _, out _))
+                {
+                    Console.Error.WriteLine("Self-test failed: TryParseProcStat");
                     return 1;
                 }
             }

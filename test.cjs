@@ -2290,9 +2290,54 @@ function run() {
                 });
             }).then(function () {
                 fs.rmSync(tmpDir, { recursive: true, force: true });
-                console.log('PASS [unit] debug-export.js redaction, anomaly detection, routes & 0 MB idle');
-                console.log('PASS [unit] daemon.js unpack, non-launching stop/sync, watchdog guard & index.js lifecycle');
-                console.log('ALL UNIT TESTS PASSED');
+                // 8b. Parent PID & /proc/<pid>/stat starttime parsing (Stage 1.2 Kernel Panic guard)
+                var statNormal = '4321 (node) S 1 4321 4321 0 -1 4194560 1 0 0 0 1 0 0 0 20 0 4 0 987654 1234 56';
+                var statWeird = '4321 (node (svc) 1) S 1 4321 4321 0 -1 4194560 1 0 0 0 1 0 0 0 20 0 4 0 554433 1234 56';
+                assert.strictEqual(daemonLib.parseProcStatStartTicks(statNormal), '987654');
+                assert.strictEqual(daemonLib.parseProcStatStartTicks(statWeird), '554433');
+                assert.strictEqual(daemonLib.parseProcStatStartTicks('bad (stat'), '0');
+                var launchCmds = [];
+                var parentDir = path.join(os.tmpdir(), 'vab-parent-test-' + Date.now());
+                var healthCalls = 0;
+                var fakeParentIpc = http.createServer(function (req, res) {
+                    healthCalls++;
+                    // First call (ensureRunning pre-check) fails with 503 so launchDaemon() runs; subsequent waitForHealth calls succeed.
+                    if (healthCalls === 1) {
+                        res.writeHead(503, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ ok: false }));
+                        return;
+                    }
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ ok: true, pid: 101 }));
+                });
+                return new Promise(function (resolve) {
+                    fakeParentIpc.listen(0, '127.0.0.1', function () { resolve(fakeParentIpc.address().port); });
+                }).then(function (pPort) {
+                    var dmParent = daemonLib.createDaemonManager({
+                        ctx: {
+                            dir: parentDir,
+                            execute: function (cmd) {
+                                launchCmds.push(cmd);
+                                return Promise.resolve({ exit_code: 0, stdout: '', stderr: '' });
+                            }
+                        },
+                        ipcPort: pPort
+                    });
+                    return dmParent.ensureRunning().then(function () {
+                        assert.strictEqual(launchCmds.length, 1);
+                        var b64m = /^echo ([A-Za-z0-9+/=]+) \| base64 -d \| sh$/.exec(launchCmds[0]);
+                        assert.ok(b64m, 'launch command must be base64 sh wrapper');
+                        var decoded = Buffer.from(b64m[1], 'base64').toString('utf8');
+                        assert.ok(decoded.indexOf('--parent-pid ' + process.pid) >= 0, 'launchDaemon must pass --parent-pid');
+                    }).then(function () {
+                        return new Promise(function (resolve) { fakeParentIpc.close(resolve); });
+                    }).then(function () {
+                        fs.rmSync(parentDir, { recursive: true, force: true });
+                        console.log('PASS [unit] debug-export.js redaction, anomaly detection, routes & 0 MB idle');
+                        console.log('PASS [unit] daemon.js unpack, non-launching stop/sync, watchdog guard, parent-pid & index.js lifecycle');
+                        console.log('ALL UNIT TESTS PASSED');
+                    });
+                });
             });
             });
         });
