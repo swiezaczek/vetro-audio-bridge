@@ -107,7 +107,7 @@ namespace VetroAudioBridge
             finally
             {
                 StopActiveSession();
-                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged)
+                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged || AlsaControl.IsTvDspDirty)
                 {
                     AlsaControl.Restore();
                 }
@@ -207,7 +207,7 @@ namespace VetroAudioBridge
                     AlsaControl.Restore(forceTvDsp: true);
                 }
             }
-            else if (forceAlsaRestore || AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged)
+            else if (forceAlsaRestore || AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged || AlsaControl.IsTvDspDirty)
             {
                 AlsaControl.Restore(forceTvDsp: forceAlsaRestore);
             }
@@ -364,6 +364,14 @@ namespace VetroAudioBridge
                 var s = RequireSession(GetString(json, "sessionId"));
                 if (s == null) return (404, new { ok = false, error = "No matching session" });
                 return (200, s.Pause(GetLong(json, "positionMs")));
+            }
+
+            if (method == "POST" && path == "/internal/session/seek-start")
+            {
+                var s = RequireSession(GetString(json, "sessionId"));
+                if (s == null) return (404, new { ok = false, error = "No matching session" });
+                long? targetMs = GetLong(json, "targetMs") ?? GetLong(json, "positionMs");
+                return (200, s.SeekStart(targetMs));
             }
 
             if (method == "POST" && path == "/internal/session/seek")
@@ -594,8 +602,16 @@ namespace VetroAudioBridge
         private static int? GetInt(JsonElement el, string prop) =>
             el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int i) ? i : null;
 
-        private static long? GetLong(JsonElement el, string prop) =>
-            el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long l) ? l : null;
+        private static long? GetLong(JsonElement el, string prop)
+        {
+            if (el.ValueKind != JsonValueKind.Object || !el.TryGetProperty(prop, out var v) || v.ValueKind != JsonValueKind.Number)
+            {
+                return null;
+            }
+            if (v.TryGetInt64(out long l)) return l;
+            if (v.TryGetDouble(out double d) && double.IsFinite(d)) return (long)Math.Round(d);
+            return null;
+        }
 
         private static double? GetDouble(JsonElement el, string prop) =>
             el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out double d) ? d : null;

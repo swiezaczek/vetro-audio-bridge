@@ -133,6 +133,7 @@ function createHttpServer(opts) {
                 if (reqBody.sessionId) data.sid = reqBody.sessionId;
                 if (reqBody.outputMode) data.outMode = reqBody.outputMode;
                 if (reqBody.paused !== undefined) data.paused = reqBody.paused;
+                if (reqBody.targetMs !== undefined) data.targetMs = reqBody.targetMs;
             }
             if (resBody && typeof resBody === 'object') {
                 if (resBody.ok !== undefined) data.ok = resBody.ok;
@@ -304,6 +305,21 @@ function createHttpServer(opts) {
                     ? daemon.requestIfRunning('POST', '/internal/session/pause', body, 8000)
                     : daemon.request('POST', '/internal/session/pause', body, 8000);
                 pauseReq.then(function (r) {
+                    if (r.status === 200 && r.body && r.body.ok) daemon.touchWatchdog(r.body);
+                    reply(r.status, r.body);
+                }, function (e) {
+                    errors++;
+                    reply(502, { ok: false, error: e && e.message ? e.message : String(e) });
+                });
+                return;
+            }
+
+            if (routePath === '/session/seek-start') {
+                if (typeof daemon.touchWatchdog === 'function') daemon.touchWatchdog();
+                var seekStartReq = typeof daemon.requestIfRunning === 'function'
+                    ? daemon.requestIfRunning('POST', '/internal/session/seek-start', body, 12000)
+                    : daemon.request('POST', '/internal/session/seek-start', body, 12000);
+                seekStartReq.then(function (r) {
                     if (r.status === 200 && r.body && r.body.ok) daemon.touchWatchdog(r.body);
                     reply(r.status, r.body);
                 }, function (e) {

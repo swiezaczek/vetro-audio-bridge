@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace VetroAudioBridge
 {
@@ -39,16 +40,21 @@ namespace VetroAudioBridge
         private static readonly Regex AvocOneIntRe = new Regex(@"^\s*[ui]\s+(-?\d+)\b", RegexOptions.Compiled | RegexOptions.Multiline);
         private static readonly Regex VconfIntRe = new Regex(@"value\s*=\s*(-?\d+)\b", RegexOptions.Compiled);
         private static readonly object _alsaLock = new object();
+        private static readonly object _tvDspLock = new object();
+        private static readonly object _metaLock = new object();
         private static volatile bool _routeActive;
         private static volatile bool _earcActive;
         private static volatile bool _arcActive;
         private static volatile int _speakerSelection = -1;
+        private static volatile string _speakerSource = "";
         private static volatile bool _tvDspGuardEngaged;
         private static volatile bool _standaloneTvSpeakers;
+        private static long _tvDspGen;
+        private static volatile bool _tvDspDirty;
 
-        private static TvDspGuardMode _engagedTvDspMode = TvDspGuardMode.Off;
-        private static bool _engagedTvDspBitExact;
-        private static bool _tvDspSoundModeForced;
+        private static volatile TvDspGuardMode _engagedTvDspMode = TvDspGuardMode.Off;
+        private static volatile bool _engagedTvDspBitExact;
+        private static volatile bool _tvDspSoundModeForced;
         private static object? _lastTvDspGuardInfo;
         private static object? _lastTvDspRestoreInfo;
 
@@ -66,9 +72,9 @@ namespace VetroAudioBridge
         private static string? _prevPassThrough;
         private static object? _cachedStatus;
         private static long _cachedStatusTickMs;
-        private static string _lastArcEnabled = "off";
-        private static string _lastSpdifLabel = "PCM";
-        private static string _lastPassThrough = "off";
+        private static volatile string _lastArcEnabled = "off";
+        private static volatile string _lastSpdifLabel = "PCM";
+        private static volatile string _lastPassThrough = "off";
 
         private static object? _lastResolveInfo;
         private static object? _lastBeforeActivate;
@@ -82,7 +88,9 @@ namespace VetroAudioBridge
         public static int SpeakerSelection => _speakerSelection;
         public static bool IsExternalAudioActive => ComputeExternalAudioActive(_earcActive, _arcActive, _speakerSelection);
         public static bool IsTvDspGuardEngaged => _tvDspGuardEngaged;
+        public static bool IsTvDspDirty => _tvDspDirty;
         public static bool IsStandaloneTvSpeakers => _standaloneTvSpeakers;
+        public static void CancelTvDspWarmup() => Interlocked.Increment(ref _tvDspGen);
 
         internal static bool ComputeExternalAudioActive(bool earcActive, bool arcActive, int speakerSelection) =>
             earcActive || arcActive || speakerSelection > 0;
@@ -202,12 +210,29 @@ namespace VetroAudioBridge
             return ExecuteProcess("busctl", 3000, out exitCode, args);
         }
 
-        private static bool IsStandaloneTvSpeakersLocked(out string source, out int speakerSelection)
+        public static bool HasOutputRouteChangedFast()
+        {
+            if (!OperatingSystem.IsLinux()) return false;
+            if (!string.Equals(_speakerSource, "capi", StringComparison.Ordinal)) return true;
+            try
+            {
+                int rc = NativeGetSpeakerSelection(out int sel);
+                if (rc != 0) return true;
+                return sel != _speakerSelection;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool IsStandaloneTvSpeakersProbe(out string source, out int speakerSelection)
         {
             speakerSelection = -1;
             if (!OperatingSystem.IsLinux())
             {
                 source = "non_linux";
+                _speakerSource = source;
                 return false;
             }
             try
@@ -217,6 +242,7 @@ namespace VetroAudioBridge
                 {
                     speakerSelection = sel;
                     source = "capi";
+                    _speakerSource = source;
                     return sel == 0;
                 }
             }
@@ -231,6 +257,7 @@ namespace VetroAudioBridge
                 {
                     speakerSelection = sel;
                     source = "vconf";
+                    _speakerSource = source;
                     return sel == 0;
                 }
             }
@@ -245,19 +272,24 @@ namespace VetroAudioBridge
             string bt = GetControlValue(CtrlBtKernelOutEnable);
             string spkMute = GetControlValue(CtrlSpeakerOutMute);
             source = "alsa_fallback";
+            _speakerSource = source;
             bool ok = EvaluateAlsaSpeakerFallback(earc, arc, symphony, wifi, bt, spkMute);
             speakerSelection = ok ? 0 : -1;
             return ok;
         }
 
-        private static void ApplyTvDspGuardLocked(TvDspGuardMode mode, bool isBitExact)
+        private static void ApplyTvDspGuardLocked(TvDspGuardMode mode, bool isBitExact, long? expectedGen = null)
         {
+            bool IsCancelled() => expectedGen.HasValue && expectedGen.Value != Volatile.Read(ref _tvDspGen);
+
+            if (IsCancelled()) return;
+
             if (mode == TvDspGuardMode.Off)
             {
-                bool standaloneOff = IsStandaloneTvSpeakersLocked(out _, out int spkSelOff);
+                bool standaloneOff = IsStandaloneTvSpeakersProbe(out _, out int spkSelOff);
                 _standaloneTvSpeakers = standaloneOff;
                 _speakerSelection = spkSelOff;
-                if (_tvDspGuardEngaged)
+                if (!IsCancelled() && _tvDspGuardEngaged)
                 {
                     RestoreTvDspGuardLocked(force: false);
                 }
@@ -273,9 +305,10 @@ namespace VetroAudioBridge
                 return;
             }
 
-            bool standalone = IsStandaloneTvSpeakersLocked(out string spkSource, out int spkSel);
+            bool standalone = IsStandaloneTvSpeakersProbe(out string spkSource, out int spkSel);
             _standaloneTvSpeakers = standalone;
             _speakerSelection = spkSel;
+            if (IsCancelled()) return;
             if (!standalone)
             {
                 if (_tvDspGuardEngaged)
@@ -297,6 +330,7 @@ namespace VetroAudioBridge
                 return;
             }
 
+            bool dirtiedThisApply = false;
             try
             {
                 int liveAv = -1, liveMode = -1, dbMode = -1, dbAi = -1;
@@ -310,12 +344,17 @@ namespace VetroAudioBridge
                 bool aiOk = aiRc == 0 && TryParseAvocIntReply(aiOut, out dbAi, out _);
                 int dnseSceneBefore = ReadDnseSceneLiveLocked();
 
+                if (IsCancelled()) return;
+
                 // Step 1: RAM-only disable Auto Volume (save_type = 0)
                 int setAvRc = 0;
                 if (!av0Ok || liveAv != 0)
                 {
+                    if (IsCancelled()) return;
+                    _tvDspDirty = true;
+                    dirtiedThisApply = true;
                     string rAv = RunBusctlAvoc(out setAvRc, "SetAutoVolume", "uu", "0", "0");
-                    if (setAvRc != 0) RecordAlsaErrorLocked("tv_dsp_guard", "SetAutoVolume", setAvRc, rAv);
+                    if (setAvRc != 0) RecordAlsaError("tv_dsp_guard", "SetAutoVolume", setAvRc, rAv);
                 }
 
                 // Step 2: RAM-only Sound Mode -> Standard (1) when Full or KeepTone+Bit-Exact,
@@ -326,8 +365,15 @@ namespace VetroAudioBridge
                 {
                     if (!sm0Ok || liveMode != 1)
                     {
+                        if (IsCancelled())
+                        {
+                            if (dirtiedThisApply) RestoreTvDspGuardLocked(force: true);
+                            return;
+                        }
+                        _tvDspDirty = true;
+                        dirtiedThisApply = true;
                         string rSm = RunBusctlAvoc(out setSmRc, "SetSoundMode", "uu", "1", "0");
-                        if (setSmRc != 0) RecordAlsaErrorLocked("tv_dsp_guard", "SetSoundMode(1)", setSmRc, rSm);
+                        if (setSmRc != 0) RecordAlsaError("tv_dsp_guard", "SetSoundMode(1)", setSmRc, rSm);
                         touchedSoundMode = true;
                     }
                     _tvDspSoundModeForced = true;
@@ -336,8 +382,15 @@ namespace VetroAudioBridge
                 {
                     if (_tvDspSoundModeForced && sm1Ok && dbMode >= 0 && (!sm0Ok || liveMode != dbMode))
                     {
+                        if (IsCancelled())
+                        {
+                            if (dirtiedThisApply) RestoreTvDspGuardLocked(force: true);
+                            return;
+                        }
+                        _tvDspDirty = true;
+                        dirtiedThisApply = true;
                         string rSm = RunBusctlAvoc(out setSmRc, "SetSoundMode", "uu", dbMode.ToString(), "0");
-                        if (setSmRc != 0) RecordAlsaErrorLocked("tv_dsp_guard", "SetSoundMode(db)", setSmRc, rSm);
+                        if (setSmRc != 0) RecordAlsaError("tv_dsp_guard", "SetSoundMode(db)", setSmRc, rSm);
                         touchedSoundMode = true;
                     }
                     _tvDspSoundModeForced = false;
@@ -348,6 +401,11 @@ namespace VetroAudioBridge
                 if (touchedSoundMode)
                 {
                     Thread.Sleep(200);
+                    if (IsCancelled())
+                    {
+                        if (dirtiedThisApply) RestoreTvDspGuardLocked(force: true);
+                        return;
+                    }
                     curScene = ReadDnseSceneLiveLocked();
                 }
 
@@ -357,22 +415,39 @@ namespace VetroAudioBridge
                 bool needDisableAi = curScene > 0 || (curScene < 0 && (!aiOk || dbAi != 0));
                 if (needDisableAi)
                 {
+                    if (IsCancelled())
+                    {
+                        if (dirtiedThisApply) RestoreTvDspGuardLocked(force: true);
+                        return;
+                    }
+                    _tvDspDirty = true;
+                    dirtiedThisApply = true;
                     string rAi = RunBusctlAvoc(out setAiRc, "SetAiAudioSceneBased", "ii", "0", "0");
-                    if (setAiRc != 0) RecordAlsaErrorLocked("tv_dsp_guard", "SetAiAudioSceneBased(0,0)", setAiRc, rAi);
+                    if (setAiRc != 0) RecordAlsaError("tv_dsp_guard", "SetAiAudioSceneBased(0,0)", setAiRc, rAi);
+                }
+
+                if (IsCancelled())
+                {
+                    if (dirtiedThisApply) RestoreTvDspGuardLocked(force: true);
+                    return;
                 }
 
                 _tvDspGuardEngaged = true;
                 _engagedTvDspMode = mode;
                 _engagedTvDspBitExact = isBitExact;
 
-                // Readback live state for telemetry
-                string afterSm = RunBusctlAvoc(out _, "GetSoundMode", "u", "0");
-                string afterAv = RunBusctlAvoc(out _, "GetAutoVolume", "u", "0");
-                string afterAi = RunBusctlAvoc(out _, "GetAiAudioSceneBased");
-                TryParseAvocIntReply(afterSm, out int liveSmAfter, out _);
-                TryParseAvocIntReply(afterAv, out int liveAvAfter, out _);
-                TryParseAvocIntReply(afterAi, out int dbAiAfter, out _);
-                int dnseSceneAfter = ReadDnseSceneLiveLocked();
+                // Readback live state for telemetry only when full debug is enabled
+                int liveSmAfter = -1, liveAvAfter = -1, dbAiAfter = -1, dnseSceneAfter = -1;
+                if (DebugLog.IsDebugEnabled)
+                {
+                    string afterSm = RunBusctlAvoc(out _, "GetSoundMode", "u", "0");
+                    string afterAv = RunBusctlAvoc(out _, "GetAutoVolume", "u", "0");
+                    string afterAi = RunBusctlAvoc(out _, "GetAiAudioSceneBased");
+                    TryParseAvocIntReply(afterSm, out liveSmAfter, out _);
+                    TryParseAvocIntReply(afterAv, out liveAvAfter, out _);
+                    TryParseAvocIntReply(afterAi, out dbAiAfter, out _);
+                    dnseSceneAfter = ReadDnseSceneLiveLocked();
+                }
 
                 _lastTvDspGuardInfo = new
                 {
@@ -400,28 +475,30 @@ namespace VetroAudioBridge
             }
             catch (Exception ex)
             {
-                RecordAlsaErrorLocked("tv_dsp_guard", "exception", -1, ex.Message);
+                RecordAlsaError("tv_dsp_guard", "exception", -1, ex.Message);
             }
         }
 
         private static void RestoreTvDspGuardLocked(bool force)
         {
-            if (!force && !_tvDspGuardEngaged) return;
+            if (!force && !_tvDspGuardEngaged && !_tvDspDirty) return;
             if (!OperatingSystem.IsLinux())
             {
                 _tvDspGuardEngaged = false;
                 _engagedTvDspMode = TvDspGuardMode.Off;
                 _tvDspSoundModeForced = false;
+                _tvDspDirty = false;
                 return;
             }
 
             try
             {
-                bool standalone = IsStandaloneTvSpeakersLocked(out string spkSource, out int spkSel);
+                bool standalone = IsStandaloneTvSpeakersProbe(out string spkSource, out int spkSel);
                 _standaloneTvSpeakers = standalone;
                 _speakerSelection = spkSel;
                 if (force && !_tvDspGuardEngaged && !standalone)
                 {
+                    _tvDspDirty = false;
                     return;
                 }
 
@@ -445,13 +522,13 @@ namespace VetroAudioBridge
                 if (sm1Ok && dbMode >= 0 && (!sm0Ok || liveMode != dbMode))
                 {
                     string rSm = RunBusctlAvoc(out setSmRc, "SetSoundMode", "uu", dbMode.ToString(), "0");
-                    if (setSmRc != 0) RecordAlsaErrorLocked("tv_dsp_restore", "SetSoundMode", setSmRc, rSm);
+                    if (setSmRc != 0) RecordAlsaError("tv_dsp_restore", "SetSoundMode", setSmRc, rSm);
                     touchedSoundMode = true;
                 }
                 if (av1Ok && (dbAv == 0 || dbAv == 1) && (!av0Ok || liveAv != dbAv))
                 {
                     string rAv = RunBusctlAvoc(out setAvRc, "SetAutoVolume", "uu", dbAv.ToString(), "0");
-                    if (setAvRc != 0) RecordAlsaErrorLocked("tv_dsp_restore", "SetAutoVolume", setAvRc, rAv);
+                    if (setAvRc != 0) RecordAlsaError("tv_dsp_restore", "SetAutoVolume", setAvRc, rAv);
                 }
 
                 // Read untouched DB preference directly from GetAiAudioSceneBased (never guess from db/aitech/enable).
@@ -460,20 +537,25 @@ namespace VetroAudioBridge
                 {
                     Thread.Sleep(150);
                     string rAi = RunBusctlAvoc(out setAiRc, "SetAiAudioSceneBased", "ii", "1", "0");
-                    if (setAiRc != 0) RecordAlsaErrorLocked("tv_dsp_restore", "SetAiAudioSceneBased(1,0)", setAiRc, rAi);
+                    if (setAiRc != 0) RecordAlsaError("tv_dsp_restore", "SetAiAudioSceneBased(1,0)", setAiRc, rAi);
                 }
 
                 _tvDspGuardEngaged = false;
                 _engagedTvDspMode = TvDspGuardMode.Off;
                 _tvDspSoundModeForced = false;
+                _tvDspDirty = false;
 
-                string afterSm = RunBusctlAvoc(out _, "GetSoundMode", "u", "0");
-                string afterAv = RunBusctlAvoc(out _, "GetAutoVolume", "u", "0");
-                string afterAi = RunBusctlAvoc(out _, "GetAiAudioSceneBased");
-                TryParseAvocIntReply(afterSm, out int liveSmAfter, out _);
-                TryParseAvocIntReply(afterAv, out int liveAvAfter, out _);
-                TryParseAvocIntReply(afterAi, out int dbAiAfter, out _);
-                int dnseSceneAfter = ReadDnseSceneLiveLocked();
+                int liveSmAfter = -1, liveAvAfter = -1, dbAiAfter = -1, dnseSceneAfter = -1;
+                if (DebugLog.IsDebugEnabled)
+                {
+                    string afterSm = RunBusctlAvoc(out _, "GetSoundMode", "u", "0");
+                    string afterAv = RunBusctlAvoc(out _, "GetAutoVolume", "u", "0");
+                    string afterAi = RunBusctlAvoc(out _, "GetAiAudioSceneBased");
+                    TryParseAvocIntReply(afterSm, out liveSmAfter, out _);
+                    TryParseAvocIntReply(afterAv, out liveAvAfter, out _);
+                    TryParseAvocIntReply(afterAi, out dbAiAfter, out _);
+                    dnseSceneAfter = ReadDnseSceneLiveLocked();
+                }
 
                 _lastTvDspRestoreInfo = new
                 {
@@ -500,11 +582,12 @@ namespace VetroAudioBridge
                 _tvDspGuardEngaged = false;
                 _engagedTvDspMode = TvDspGuardMode.Off;
                 _tvDspSoundModeForced = false;
-                RecordAlsaErrorLocked("tv_dsp_restore", "exception", -1, ex.Message);
+                _tvDspDirty = false;
+                RecordAlsaError("tv_dsp_restore", "exception", -1, ex.Message);
             }
         }
 
-        private static void RecordAlsaErrorLocked(string op, string control, int rc, string detail)
+        private static void RecordAlsaError(string op, string control, int rc, string detail)
         {
             var errObj = new
             {
@@ -514,8 +597,11 @@ namespace VetroAudioBridge
                 rc,
                 detail = DebugLog.RedactString(detail)
             };
-            if (_recentAlsaErrors.Count >= 16) _recentAlsaErrors.RemoveAt(0);
-            _recentAlsaErrors.Add(errObj);
+            lock (_metaLock)
+            {
+                if (_recentAlsaErrors.Count >= 16) _recentAlsaErrors.RemoveAt(0);
+                _recentAlsaErrors.Add(errObj);
+            }
             DebugLog.RecordEvent("alsa", "error", errObj);
         }
 
@@ -590,12 +676,39 @@ namespace VetroAudioBridge
             return null;
         }
 
+        private static string SanitizeDigitsOrDefault(string? val, string fallback)
+        {
+            if (string.IsNullOrEmpty(val)) return fallback;
+            for (int i = 0; i < val.Length; i++)
+            {
+                if (val[i] < '0' || val[i] > '9') return fallback;
+            }
+            return val;
+        }
+
+        private static string ExtractSection(string text, string startMarker, string? endMarker)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            int s = text.IndexOf(startMarker, StringComparison.Ordinal);
+            if (s < 0) return "";
+            s += startMarker.Length;
+            if (string.IsNullOrEmpty(endMarker)) return text.Substring(s);
+            int e = text.IndexOf(endMarker, s, StringComparison.Ordinal);
+            return e >= 0 ? text.Substring(s, e - s) : text.Substring(s);
+        }
+
         private static void EnsureIndicesResolvedLocked()
         {
             if (_indicesResolved) return;
             try
             {
-                string srcOut = RunAmixerArgs(out int srcRc, "cget", CtrlSourceSelect);
+                string script =
+                    "echo '===SRC==='; amixer -c 0 cget 'name=main out source select' 2>&1; echo \"===SRC_RC=$?===\"; " +
+                    "echo '===FMT==='; amixer -c 0 cget 'name=spdif out format' 2>&1; echo \"===FMT_RC=$?===\"";
+                string batchOut = ExecuteProcess("/bin/sh", 5000, out _, "-c", script);
+
+                string srcOut = ExtractSection(batchOut, "===SRC===", "===SRC_RC=");
+                int srcRc = int.TryParse(ExtractSection(batchOut, "===SRC_RC=", "===").Trim(), out int parsedSrcRc) ? parsedSrcRc : -1;
                 if (srcRc == 0)
                 {
                     var srcItems = ParseEnumItems(srcOut);
@@ -607,10 +720,11 @@ namespace VetroAudioBridge
                 }
                 else
                 {
-                    RecordAlsaErrorLocked("resolve", CtrlSourceSelect, srcRc, srcOut);
+                    RecordAlsaError("resolve", CtrlSourceSelect, srcRc, srcOut);
                 }
 
-                string fmtOut = RunAmixerArgs(out int fmtRc, "cget", CtrlSpdifFormat);
+                string fmtOut = ExtractSection(batchOut, "===FMT===", "===FMT_RC=");
+                int fmtRc = int.TryParse(ExtractSection(batchOut, "===FMT_RC=", "===").Trim(), out int parsedFmtRc) ? parsedFmtRc : -1;
                 if (fmtRc == 0)
                 {
                     var fmtItems = ParseEnumItems(fmtOut);
@@ -626,7 +740,7 @@ namespace VetroAudioBridge
                 }
                 else
                 {
-                    RecordAlsaErrorLocked("resolve", CtrlSpdifFormat, fmtRc, fmtOut);
+                    RecordAlsaError("resolve", CtrlSpdifFormat, fmtRc, fmtOut);
                 }
 
                 _lastResolveInfo = new
@@ -644,7 +758,7 @@ namespace VetroAudioBridge
             }
             catch (Exception ex)
             {
-                RecordAlsaErrorLocked("resolve", "exception", -1, ex.Message);
+                RecordAlsaError("resolve", "exception", -1, ex.Message);
             }
         }
 
@@ -661,51 +775,59 @@ namespace VetroAudioBridge
             }
         }
 
-        private static void ApplyDigitalOutputForDec1Locked(bool multiChannel)
+        private static (string earc, string arc) ReadEarcArcBatch()
+        {
+            string script =
+                "echo '===EARC==='; amixer -c 0 cget 'name=earc out enable' 2>/dev/null || true; " +
+                "echo '===ARC==='; amixer -c 0 cget 'name=arc out enable' 2>/dev/null || true";
+            string outText = ExecuteProcess("/bin/sh", 4000, out _, "-c", script);
+            string earc = ExtractValue(ExtractSection(outText, "===EARC===", "===ARC==="));
+            string arc = ExtractValue(ExtractSection(outText, "===ARC===", null));
+            return (earc, arc);
+        }
+
+        private static void ApplyDigitalOutputForDec1Locked(bool multiChannel, string? preReadEarc = null, string? preReadArc = null)
         {
             try
             {
                 EnsureIndicesResolvedLocked();
-                string earc = GetControlValue(CtrlEarcEnable);
-                string arc = GetControlValue(CtrlArcEnable);
+                string earc;
+                string arc;
+                if (preReadEarc != null && preReadArc != null)
+                {
+                    earc = preReadEarc;
+                    arc = preReadArc;
+                }
+                else
+                {
+                    (earc, arc) = ReadEarcArcBatch();
+                }
                 bool earcOn = string.Equals(earc, "on", StringComparison.OrdinalIgnoreCase);
+                bool arcOn = string.Equals(arc, "on", StringComparison.OrdinalIgnoreCase);
                 _earcActive = earcOn;
-                _arcActive = string.Equals(arc, "on", StringComparison.OrdinalIgnoreCase);
+                _arcActive = arcOn;
                 _lastArcEnabled = arc;
                 int ptRc = 0;
                 int fmtRc = 0;
                 string? targetFmt = null;
-                string beforeFmt = GetControlValue(CtrlSpdifFormat);
-                string beforePt = GetControlValue(CtrlPassThrough);
+                string beforeFmt = "skipped";
+                string beforePt = "skipped";
 
-                if (earcOn)
+                if (!earcOn && !arcOn)
                 {
-                    if (!_savedDigitalState)
-                    {
-                        _prevSpdifFormat = beforeFmt;
-                        _prevPassThrough = beforePt;
-                        _savedDigitalState = true;
-                    }
-                    if (string.Equals(beforePt, "on", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string ptOut = RunAmixerArgs(out ptRc, "cset", CtrlPassThrough, "off");
-                        if (ptRc != 0) RecordAlsaErrorLocked("cset", CtrlPassThrough, ptRc, ptOut);
-                    }
-                    targetFmt = multiChannel ? _mchPcmFormatIdx : _pcmFormatIdx;
-                    if (!string.Equals(beforeFmt, targetFmt, StringComparison.Ordinal))
-                    {
-                        string fOut = RunAmixerArgs(out fmtRc, "cset", CtrlSpdifFormat, targetFmt);
-                        if (fmtRc != 0) RecordAlsaErrorLocked("cset", CtrlSpdifFormat, fmtRc, fOut);
-                    }
-                    _lastSpdifLabel = _spdifFormatLabels.TryGetValue(targetFmt, out string? ml) ? ml : (multiChannel ? "MCH PCM" : "PCM");
+                    _lastSpdifLabel = _spdifFormatLabels.TryGetValue(_pcmFormatIdx, out string? defLabel) ? defLabel : "PCM";
                     _lastPassThrough = "off";
                 }
-                else if (string.Equals(arc, "on", StringComparison.OrdinalIgnoreCase))
+                else
                 {
-                    bool ptOn = string.Equals(beforePt, "on", StringComparison.OrdinalIgnoreCase);
-                    bool notPcm = !string.Equals(beforeFmt, _pcmFormatIdx, StringComparison.Ordinal);
-                    targetFmt = _pcmFormatIdx;
-                    if (ptOn || notPcm)
+                    string readScript =
+                        "echo '===FMT==='; amixer -c 0 cget 'name=spdif out format' 2>/dev/null || true; " +
+                        "echo '===PT==='; amixer -c 0 cget 'name=pass through out' 2>/dev/null || true";
+                    string readOut = ExecuteProcess("/bin/sh", 4000, out _, "-c", readScript);
+                    beforeFmt = ExtractValue(ExtractSection(readOut, "===FMT===", "===PT==="));
+                    beforePt = ExtractValue(ExtractSection(readOut, "===PT===", null));
+
+                    if (earcOn)
                     {
                         if (!_savedDigitalState)
                         {
@@ -713,24 +835,74 @@ namespace VetroAudioBridge
                             _prevPassThrough = beforePt;
                             _savedDigitalState = true;
                         }
-                        if (ptOn)
+                        targetFmt = SanitizeDigitsOrDefault(multiChannel ? _mchPcmFormatIdx : _pcmFormatIdx, multiChannel ? "7" : "3");
+                        bool needPtOff = string.Equals(beforePt, "on", StringComparison.OrdinalIgnoreCase);
+                        bool needFmtSet = !string.Equals(beforeFmt, targetFmt, StringComparison.Ordinal);
+                        if (needPtOff && needFmtSet)
+                        {
+                            string setScript =
+                                "amixer -c 0 cset 'name=pass through out' off >/dev/null; PT_RC=$?; " +
+                                "amixer -c 0 cset 'name=spdif out format' " + targetFmt + " >/dev/null; FMT_RC=$?; " +
+                                "echo \"PT_RC=$PT_RC FMT_RC=$FMT_RC\"";
+                            string setOut = ExecuteProcess("/bin/sh", 4000, out int batchRc, "-c", setScript);
+                            ptRc = ParseTaggedInt(setOut, "PT_RC=", batchRc);
+                            fmtRc = ParseTaggedInt(setOut, "FMT_RC=", batchRc);
+                            if (ptRc != 0) RecordAlsaError("cset", CtrlPassThrough, ptRc, setOut);
+                            if (fmtRc != 0) RecordAlsaError("cset", CtrlSpdifFormat, fmtRc, setOut);
+                        }
+                        else if (needPtOff)
                         {
                             string ptOut = RunAmixerArgs(out ptRc, "cset", CtrlPassThrough, "off");
-                            if (ptRc != 0) RecordAlsaErrorLocked("cset", CtrlPassThrough, ptRc, ptOut);
+                            if (ptRc != 0) RecordAlsaError("cset", CtrlPassThrough, ptRc, ptOut);
                         }
-                        if (notPcm)
+                        else if (needFmtSet)
                         {
-                            string fOut = RunAmixerArgs(out fmtRc, "cset", CtrlSpdifFormat, _pcmFormatIdx);
-                            if (fmtRc != 0) RecordAlsaErrorLocked("cset", CtrlSpdifFormat, fmtRc, fOut);
+                            string fOut = RunAmixerArgs(out fmtRc, "cset", CtrlSpdifFormat, targetFmt);
+                            if (fmtRc != 0) RecordAlsaError("cset", CtrlSpdifFormat, fmtRc, fOut);
                         }
+                        _lastSpdifLabel = _spdifFormatLabels.TryGetValue(targetFmt, out string? ml) ? ml : (multiChannel ? "MCH PCM" : "PCM");
+                        _lastPassThrough = "off";
                     }
-                    _lastSpdifLabel = _spdifFormatLabels.TryGetValue(_pcmFormatIdx, out string? pl) ? pl : "PCM";
-                    _lastPassThrough = "off";
-                }
-                else
-                {
-                    _lastSpdifLabel = _spdifFormatLabels.TryGetValue(beforeFmt, out string? cl) ? cl : beforeFmt;
-                    _lastPassThrough = beforePt;
+                    else
+                    {
+                        bool ptOn = string.Equals(beforePt, "on", StringComparison.OrdinalIgnoreCase);
+                        string pcmIdx = SanitizeDigitsOrDefault(_pcmFormatIdx, "3");
+                        bool notPcm = !string.Equals(beforeFmt, pcmIdx, StringComparison.Ordinal);
+                        targetFmt = pcmIdx;
+                        if (ptOn || notPcm)
+                        {
+                            if (!_savedDigitalState)
+                            {
+                                _prevSpdifFormat = beforeFmt;
+                                _prevPassThrough = beforePt;
+                                _savedDigitalState = true;
+                            }
+                            if (ptOn && notPcm)
+                            {
+                                string setScript =
+                                    "amixer -c 0 cset 'name=pass through out' off >/dev/null; PT_RC=$?; " +
+                                    "amixer -c 0 cset 'name=spdif out format' " + pcmIdx + " >/dev/null; FMT_RC=$?; " +
+                                    "echo \"PT_RC=$PT_RC FMT_RC=$FMT_RC\"";
+                                string setOut = ExecuteProcess("/bin/sh", 4000, out int batchRc, "-c", setScript);
+                                ptRc = ParseTaggedInt(setOut, "PT_RC=", batchRc);
+                                fmtRc = ParseTaggedInt(setOut, "FMT_RC=", batchRc);
+                                if (ptRc != 0) RecordAlsaError("cset", CtrlPassThrough, ptRc, setOut);
+                                if (fmtRc != 0) RecordAlsaError("cset", CtrlSpdifFormat, fmtRc, setOut);
+                            }
+                            else if (ptOn)
+                            {
+                                string ptOut = RunAmixerArgs(out ptRc, "cset", CtrlPassThrough, "off");
+                                if (ptRc != 0) RecordAlsaError("cset", CtrlPassThrough, ptRc, ptOut);
+                            }
+                            else
+                            {
+                                string fOut = RunAmixerArgs(out fmtRc, "cset", CtrlSpdifFormat, pcmIdx);
+                                if (fmtRc != 0) RecordAlsaError("cset", CtrlSpdifFormat, fmtRc, fOut);
+                            }
+                        }
+                        _lastSpdifLabel = _spdifFormatLabels.TryGetValue(pcmIdx, out string? pl) ? pl : "PCM";
+                        _lastPassThrough = "off";
+                    }
                 }
                 DebugLog.RecordEvent("alsa", "digital_sync", new
                 {
@@ -748,13 +920,59 @@ namespace VetroAudioBridge
                     prevSpdifFormat = _prevSpdifFormat,
                     prevPassThrough = _prevPassThrough
                 });
-                UpdateCachedStatusLocked(_routeActive ? _dec1Idx : "unknown", _routeActive ? "off" : "on", "0");
+                UpdateCachedStatus(_routeActive ? _dec1Idx : "unknown", _routeActive ? "off" : "on", "0");
             }
             catch (Exception ex)
             {
-                RecordAlsaErrorLocked("digital_sync", "exception", -1, ex.Message);
-                UpdateCachedStatusLocked(_routeActive ? _dec1Idx : "unknown", _routeActive ? "off" : "on", "0");
+                RecordAlsaError("digital_sync", "exception", -1, ex.Message);
+                UpdateCachedStatus(_routeActive ? _dec1Idx : "unknown", _routeActive ? "off" : "on", "0");
             }
+        }
+
+        private static int ParseTaggedInt(string text, string tag, int fallback)
+        {
+            if (string.IsNullOrEmpty(text)) return fallback;
+            int idx = text.IndexOf(tag, StringComparison.Ordinal);
+            if (idx < 0) return fallback;
+            int start = idx + tag.Length;
+            int end = start;
+            if (end < text.Length && text[end] == '-') end++;
+            while (end < text.Length && char.IsDigit(text[end])) end++;
+            return int.TryParse(text.Substring(start, end - start), out int v) ? v : fallback;
+        }
+
+        public static Task WarmupForSessionAsync(TvDspGuardMode mode, bool isBitExact)
+        {
+            long gen = Volatile.Read(ref _tvDspGen);
+            if (!OperatingSystem.IsLinux())
+            {
+                return Task.CompletedTask;
+            }
+            return Task.Run(() =>
+            {
+                if (gen != Volatile.Read(ref _tvDspGen)) return;
+                lock (_alsaLock)
+                {
+                    if (gen != Volatile.Read(ref _tvDspGen)) return;
+                    EnsureIndicesResolvedLocked();
+                    bool standalone = IsStandaloneTvSpeakersProbe(out _, out int spkSel);
+                    _standaloneTvSpeakers = standalone;
+                    _speakerSelection = spkSel;
+                    var (earc, arc) = ReadEarcArcBatch();
+                    _earcActive = string.Equals(earc, "on", StringComparison.OrdinalIgnoreCase);
+                    _arcActive = string.Equals(arc, "on", StringComparison.OrdinalIgnoreCase);
+                    _lastArcEnabled = arc;
+                }
+                if (gen != Volatile.Read(ref _tvDspGen)) return;
+                lock (_tvDspLock)
+                {
+                    if (mode != TvDspGuardMode.Off && gen == Volatile.Read(ref _tvDspGen))
+                    {
+                        ApplyTvDspGuardLocked(mode, isBitExact, expectedGen: gen);
+                    }
+                }
+                UpdateCachedStatus(_routeActive ? _dec1Idx : "disconnected", _routeActive ? "off" : "on", "0");
+            });
         }
 
         public static void ActivateDec1(bool multiChannel = true, TvDspGuardMode tvDspGuard = TvDspGuardMode.Full, bool isBitExact = false)
@@ -762,36 +980,49 @@ namespace VetroAudioBridge
             lock (_alsaLock)
             {
                 EnsureIndicesResolvedLocked();
-                _lastBeforeActivate = new
+                if (DebugLog.IsDebugEnabled)
                 {
-                    tsUtc = DateTime.UtcNow.ToString("O"),
-                    uptimeSec = DebugLog.ReadProcUptimeSec(),
-                    sourceSelect = GetControlValue(CtrlSourceSelect),
-                    mainOutMute = GetControlValue(CtrlMainMute),
-                    disconnect = GetControlValue(CtrlSourceDisconnect),
-                    earcEnabled = GetControlValue(CtrlEarcEnable),
-                    arcEnabled = GetControlValue(CtrlArcEnable),
-                    spdifFormatRaw = GetControlValue(CtrlSpdifFormat),
-                    passThrough = GetControlValue(CtrlPassThrough)
-                };
-
-                string out1 = RunAmixerArgs(out int rc1, "cset", CtrlSourceSelect, _dec1Idx);
-                if (rc1 != 0)
-                {
-                    RecordAlsaErrorLocked("activate", CtrlSourceSelect, rc1, out1);
-                    throw new InvalidOperationException("Failed to set ALSA main out source select=" + _dec1Idx + " (rc=" + rc1 + ")");
+                    _lastBeforeActivate = new
+                    {
+                        tsUtc = DateTime.UtcNow.ToString("O"),
+                        uptimeSec = DebugLog.ReadProcUptimeSec(),
+                        sourceSelect = GetControlValue(CtrlSourceSelect),
+                        mainOutMute = GetControlValue(CtrlMainMute),
+                        disconnect = GetControlValue(CtrlSourceDisconnect),
+                        earcEnabled = GetControlValue(CtrlEarcEnable),
+                        arcEnabled = GetControlValue(CtrlArcEnable),
+                        spdifFormatRaw = GetControlValue(CtrlSpdifFormat),
+                        passThrough = GetControlValue(CtrlPassThrough)
+                    };
                 }
-                string out2 = RunAmixerArgs(out int rc2, "cset", CtrlMainMute, "off");
-                if (rc2 != 0)
+                else
                 {
-                    RecordAlsaErrorLocked("activate", CtrlMainMute, rc2, out2);
-                    RestoreBestEffortLocked(forceTvDsp: false);
-                    throw new InvalidOperationException("Failed to set ALSA main out mute=off (rc=" + rc2 + ")");
+                    _lastBeforeActivate = null;
+                }
+
+                string dec1Idx = SanitizeDigitsOrDefault(_dec1Idx, "11");
+                string batchScript =
+                    "amixer -c 0 cset 'name=main out source select' " + dec1Idx + " >/dev/null || exit 11; " +
+                    "amixer -c 0 cset 'name=main out mute' off >/dev/null || exit 12; " +
+                    "echo '===EARC==='; amixer -c 0 cget 'name=earc out enable' 2>/dev/null || true; " +
+                    "echo '===ARC==='; amixer -c 0 cget 'name=arc out enable' 2>/dev/null || true";
+                string batchOut = ExecuteProcess("/bin/sh", 5000, out int batchRc, "-c", batchScript);
+                if (batchRc == 12)
+                {
+                    RecordAlsaError("activate", CtrlMainMute, batchRc, batchOut);
+                    RestoreAlsaOnlyLocked();
+                    throw new InvalidOperationException("Failed to set ALSA main out mute=off (rc=" + batchRc + ")");
+                }
+                if (batchRc != 0)
+                {
+                    RecordAlsaError("activate", CtrlSourceSelect, batchRc, batchOut);
+                    throw new InvalidOperationException("Failed to set ALSA main out source select=" + dec1Idx + " (rc=" + batchRc + ")");
                 }
                 _routeActive = true;
-                ApplyDigitalOutputForDec1Locked(multiChannel);
-                ApplyTvDspGuardLocked(tvDspGuard, isBitExact);
-                UpdateCachedStatusLocked(_dec1Idx, "off", "0");
+                string preEarc = ExtractValue(ExtractSection(batchOut, "===EARC===", "===ARC==="));
+                string preArc = ExtractValue(ExtractSection(batchOut, "===ARC===", null));
+                ApplyDigitalOutputForDec1Locked(multiChannel, preEarc, preArc);
+                UpdateCachedStatus(dec1Idx, "off", "0");
                 _lastAfterActivate = new
                 {
                     tsUtc = DateTime.UtcNow.ToString("O"),
@@ -800,9 +1031,9 @@ namespace VetroAudioBridge
                     tvDspGuard = FormatTvDspGuardMode(tvDspGuard),
                     tvDspGuardEngaged = _tvDspGuardEngaged,
                     standaloneTvSpeakers = _standaloneTvSpeakers,
-                    rc1,
-                    rc2,
-                    sourceSelect = _dec1Idx,
+                    rc1 = 0,
+                    rc2 = 0,
+                    sourceSelect = dec1Idx,
                     mainOutMute = "off",
                     earcEnabled = _earcActive ? "on" : "off",
                     arcEnabled = _lastArcEnabled,
@@ -810,6 +1041,25 @@ namespace VetroAudioBridge
                     passThrough = _lastPassThrough
                 };
                 DebugLog.RecordEvent("alsa", "activate_dec1", new { before = _lastBeforeActivate, after = _lastAfterActivate });
+            }
+
+            long tvGen = Volatile.Read(ref _tvDspGen);
+            bool needTvDsp = tvDspGuard == TvDspGuardMode.Off
+                ? _tvDspGuardEngaged
+                : (!_tvDspGuardEngaged || _engagedTvDspMode != tvDspGuard || _engagedTvDspBitExact != isBitExact);
+            if (needTvDsp && OperatingSystem.IsLinux())
+            {
+                _ = Task.Run(() =>
+                {
+                    if (tvGen != Volatile.Read(ref _tvDspGen)) return;
+                    lock (_tvDspLock)
+                    {
+                        if (tvGen != Volatile.Read(ref _tvDspGen)) return;
+                        if (!_routeActive && tvDspGuard != TvDspGuardMode.Off) return;
+                        ApplyTvDspGuardLocked(tvDspGuard, isBitExact, expectedGen: tvGen);
+                    }
+                    UpdateCachedStatus(_routeActive ? _dec1Idx : "disconnected", _routeActive ? "off" : "on", "0");
+                });
             }
         }
 
@@ -826,41 +1076,93 @@ namespace VetroAudioBridge
 
         public static void UpdateTvDspGuard(TvDspGuardMode tvDspGuard, bool isBitExact)
         {
-            lock (_alsaLock)
+            long tvGen = Volatile.Read(ref _tvDspGen);
+            lock (_tvDspLock)
             {
-                if (_routeActive || _tvDspGuardEngaged)
+                if (_routeActive || _tvDspGuardEngaged || _tvDspDirty)
                 {
-                    ApplyTvDspGuardLocked(tvDspGuard, isBitExact);
-                    UpdateCachedStatusLocked(_routeActive ? _dec1Idx : "disconnected", _routeActive ? "off" : "on", "0");
+                    ApplyTvDspGuardLocked(tvDspGuard, isBitExact, expectedGen: tvGen);
                 }
             }
+            UpdateCachedStatus(_routeActive ? _dec1Idx : "disconnected", _routeActive ? "off" : "on", "0");
         }
 
         public static void Restore(bool forceTvDsp = false)
         {
+            Interlocked.Increment(ref _tvDspGen);
+            int muteRc, discRc, fmtRc, ptRc;
+            string? restoredFmt, restoredPt;
             lock (_alsaLock)
             {
-                RestoreBestEffortLocked(forceTvDsp);
+                (muteRc, discRc, fmtRc, ptRc, restoredFmt, restoredPt) = RestoreAlsaOnlyLocked();
             }
+            lock (_tvDspLock)
+            {
+                RestoreTvDspGuardLocked(force: forceTvDsp || _tvDspDirty);
+                _tvDspDirty = false;
+            }
+            object restoreInfo = DebugLog.IsDebugEnabled
+                ? new
+                {
+                    tsUtc = DateTime.UtcNow.ToString("O"),
+                    uptimeSec = DebugLog.ReadProcUptimeSec(),
+                    muteRc,
+                    discRc,
+                    fmtRc,
+                    ptRc,
+                    restoredFmt,
+                    restoredPt,
+                    tvDspRestored = _lastTvDspRestoreInfo,
+                    afterSourceSelect = GetControlValue(CtrlSourceSelect),
+                    afterMainOutMute = GetControlValue(CtrlMainMute),
+                    afterSpdifFormat = GetControlValue(CtrlSpdifFormat),
+                    afterPassThrough = GetControlValue(CtrlPassThrough)
+                }
+                : new
+                {
+                    tsUtc = DateTime.UtcNow.ToString("O"),
+                    uptimeSec = DebugLog.ReadProcUptimeSec(),
+                    muteRc,
+                    discRc,
+                    fmtRc,
+                    ptRc,
+                    restoredFmt,
+                    restoredPt,
+                    tvDspRestored = _lastTvDspRestoreInfo
+                };
+            lock (_alsaLock)
+            {
+                _lastRestoreInfo = restoreInfo;
+            }
+            DebugLog.RecordEvent("alsa", "restore", restoreInfo);
+            UpdateCachedStatus("disconnected", "on", "0");
         }
 
-        private static void RestoreBestEffortLocked(bool forceTvDsp = false)
+        private static (int muteRc, int discRc, int fmtRc, int ptRc, string? restoredFmt, string? restoredPt) RestoreAlsaOnlyLocked()
         {
             int muteRc = -1, discRc = -1, fmtRc = 0, ptRc = 0;
             string? restoredFmt = null;
             string? restoredPt = null;
+            if (!OperatingSystem.IsLinux())
+            {
+                _savedDigitalState = false;
+                _prevSpdifFormat = null;
+                _prevPassThrough = null;
+                _routeActive = false;
+                return (0, 0, 0, 0, null, null);
+            }
             try
             {
                 string mOut = RunAmixerArgs(out muteRc, "cset", CtrlMainMute, "on");
-                if (muteRc != 0) RecordAlsaErrorLocked("restore", CtrlMainMute, muteRc, mOut);
+                if (muteRc != 0) RecordAlsaError("restore", CtrlMainMute, muteRc, mOut);
             }
-            catch (Exception ex) { RecordAlsaErrorLocked("restore", CtrlMainMute, -1, ex.Message); }
+            catch (Exception ex) { RecordAlsaError("restore", CtrlMainMute, -1, ex.Message); }
             try
             {
                 string dOut = RunAmixerArgs(out discRc, "cset", CtrlSourceDisconnect, "0");
-                if (discRc != 0) RecordAlsaErrorLocked("restore", CtrlSourceDisconnect, discRc, dOut);
+                if (discRc != 0) RecordAlsaError("restore", CtrlSourceDisconnect, discRc, dOut);
             }
-            catch (Exception ex) { RecordAlsaErrorLocked("restore", CtrlSourceDisconnect, -1, ex.Message); }
+            catch (Exception ex) { RecordAlsaError("restore", CtrlSourceDisconnect, -1, ex.Message); }
             if (_savedDigitalState)
             {
                 string prevFmt = _prevSpdifFormat ?? "";
@@ -872,49 +1174,31 @@ namespace VetroAudioBridge
                     if (!string.IsNullOrEmpty(prevFmt) && !string.Equals(prevFmt, "unknown", StringComparison.OrdinalIgnoreCase))
                     {
                         string fOut = RunAmixerArgs(out fmtRc, "cset", CtrlSpdifFormat, prevFmt);
-                        if (fmtRc != 0) RecordAlsaErrorLocked("restore", CtrlSpdifFormat, fmtRc, fOut);
+                        if (fmtRc != 0) RecordAlsaError("restore", CtrlSpdifFormat, fmtRc, fOut);
                     }
                 }
-                catch (Exception ex) { RecordAlsaErrorLocked("restore", CtrlSpdifFormat, -1, ex.Message); }
+                catch (Exception ex) { RecordAlsaError("restore", CtrlSpdifFormat, -1, ex.Message); }
                 try
                 {
                     if (string.Equals(prevPt, "on", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(prevPt, "off", StringComparison.OrdinalIgnoreCase))
                     {
                         string pOut = RunAmixerArgs(out ptRc, "cset", CtrlPassThrough, prevPt);
-                        if (ptRc != 0) RecordAlsaErrorLocked("restore", CtrlPassThrough, ptRc, pOut);
+                        if (ptRc != 0) RecordAlsaError("restore", CtrlPassThrough, ptRc, pOut);
                     }
                 }
-                catch (Exception ex) { RecordAlsaErrorLocked("restore", CtrlPassThrough, -1, ex.Message); }
+                catch (Exception ex) { RecordAlsaError("restore", CtrlPassThrough, -1, ex.Message); }
                 _savedDigitalState = false;
                 _prevSpdifFormat = null;
                 _prevPassThrough = null;
             }
             _routeActive = false;
-            RestoreTvDspGuardLocked(forceTvDsp);
-            _lastRestoreInfo = new
-            {
-                tsUtc = DateTime.UtcNow.ToString("O"),
-                uptimeSec = DebugLog.ReadProcUptimeSec(),
-                muteRc,
-                discRc,
-                fmtRc,
-                ptRc,
-                restoredFmt,
-                restoredPt,
-                tvDspRestored = _lastTvDspRestoreInfo,
-                afterSourceSelect = GetControlValue(CtrlSourceSelect),
-                afterMainOutMute = GetControlValue(CtrlMainMute),
-                afterSpdifFormat = GetControlValue(CtrlSpdifFormat),
-                afterPassThrough = GetControlValue(CtrlPassThrough)
-            };
-            DebugLog.RecordEvent("alsa", "restore", _lastRestoreInfo);
-            UpdateCachedStatusLocked("disconnected", "on", "0");
+            return (muteRc, discRc, fmtRc, ptRc, restoredFmt, restoredPt);
         }
 
-        private static void UpdateCachedStatusLocked(string src, string mute, string disc)
+        private static void UpdateCachedStatus(string src, string mute, string disc)
         {
-            _cachedStatus = new
+            var status = new
             {
                 routeActive = _routeActive,
                 sourceSelect = src,
@@ -930,39 +1214,43 @@ namespace VetroAudioBridge
                 speakerSelection = _speakerSelection,
                 externalAudioActive = IsExternalAudioActive
             };
-            _cachedStatusTickMs = Environment.TickCount64;
+            lock (_metaLock)
+            {
+                _cachedStatus = status;
+                _cachedStatusTickMs = Environment.TickCount64;
+            }
         }
 
         public static object GetCachedStatus()
         {
-            lock (_alsaLock)
+            lock (_metaLock)
             {
                 if (_cachedStatus != null)
                 {
                     return _cachedStatus;
                 }
-                return new
-                {
-                    routeActive = _routeActive,
-                    sourceSelect = _routeActive ? _dec1Idx : "unknown",
-                    mainOutMute = _routeActive ? "off" : "unknown",
-                    disconnect = "0",
-                    earcEnabled = _earcActive ? "on" : "off",
-                    arcEnabled = _lastArcEnabled,
-                    spdifFormat = _lastSpdifLabel,
-                    passThrough = _lastPassThrough,
-                    tvDspGuardEngaged = _tvDspGuardEngaged,
-                    tvDspGuardMode = FormatTvDspGuardMode(_engagedTvDspMode),
-                    standaloneTvSpeakers = _standaloneTvSpeakers,
-                    speakerSelection = _speakerSelection,
-                    externalAudioActive = IsExternalAudioActive
-                };
             }
+            return new
+            {
+                routeActive = _routeActive,
+                sourceSelect = _routeActive ? _dec1Idx : "unknown",
+                mainOutMute = _routeActive ? "off" : "unknown",
+                disconnect = "0",
+                earcEnabled = _earcActive ? "on" : "off",
+                arcEnabled = _lastArcEnabled,
+                spdifFormat = _lastSpdifLabel,
+                passThrough = _lastPassThrough,
+                tvDspGuardEngaged = _tvDspGuardEngaged,
+                tvDspGuardMode = FormatTvDspGuardMode(_engagedTvDspMode),
+                standaloneTvSpeakers = _standaloneTvSpeakers,
+                speakerSelection = _speakerSelection,
+                externalAudioActive = IsExternalAudioActive
+            };
         }
 
         public static object ReadStatusCached(int maxAgeMs)
         {
-            lock (_alsaLock)
+            lock (_metaLock)
             {
                 if (_cachedStatus != null && (Environment.TickCount64 - _cachedStatusTickMs) < maxAgeMs)
                 {
@@ -978,7 +1266,7 @@ namespace VetroAudioBridge
             lock (_alsaLock)
             {
                 EnsureIndicesResolvedLocked();
-                labelsSnapshot = _spdifFormatLabels;
+                labelsSnapshot = new Dictionary<string, string>(_spdifFormatLabels);
             }
 
             string src = GetControlValue(CtrlSourceSelect);
@@ -988,7 +1276,7 @@ namespace VetroAudioBridge
             _earcActive = string.Equals(earc, "on", StringComparison.OrdinalIgnoreCase);
             string arc = GetControlValue(CtrlArcEnable);
             _arcActive = string.Equals(arc, "on", StringComparison.OrdinalIgnoreCase);
-            bool standalone = IsStandaloneTvSpeakersLocked(out _, out int spkSel);
+            bool standalone = IsStandaloneTvSpeakersProbe(out _, out int spkSel);
             _standaloneTvSpeakers = standalone;
             _speakerSelection = spkSel;
             string spdifRaw = GetControlValue(CtrlSpdifFormat);
@@ -1016,6 +1304,9 @@ namespace VetroAudioBridge
                 _lastArcEnabled = arc;
                 _lastSpdifLabel = spdifLabel;
                 _lastPassThrough = pt;
+            }
+            lock (_metaLock)
+            {
                 _cachedStatus = status;
                 _cachedStatusTickMs = Environment.TickCount64;
             }
@@ -1042,16 +1333,7 @@ namespace VetroAudioBridge
 
             try
             {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "/bin/sh",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                psi.ArgumentList.Add("-c");
-                psi.ArgumentList.Add(
+                string raw = ExecuteProcess("/bin/sh", 5000, out int rc, "-c",
                     "CARD=0; if ! amixer -c 0 controls >/dev/null 2>&1; then if amixer -c 1 controls >/dev/null 2>&1; then CARD=1; fi; fi; " +
                     "echo \"card=$CARD\"; " +
                     "for c in 'main out source select' 'main out mute' 'main out source disconnect' 'main out gain' 'speaker out gain' " +
@@ -1075,7 +1357,6 @@ namespace VetroAudioBridge
                     "amixer -c $CARD cget numid=$n 2>/dev/null || true; " +
                     "done");
 
-                string raw = ExecuteAmixer(psi, out int rc);
                 string clean = DebugLog.RedactString(raw);
                 if (clean.Length > 16384) clean = clean.Substring(0, 16384) + "\n...(truncated)";
                 return new
@@ -1107,34 +1388,59 @@ namespace VetroAudioBridge
 
         public static object GetDebugSummary()
         {
+            bool indicesResolved, savedDigitalState;
+            string dec1Idx, pcmFormatIdx, mchPcmFormatIdx;
+            Dictionary<string, string> spdifFormatLabels;
+            string? prevSpdifFormat, prevPassThrough;
+            object? lastResolve, lastBeforeActivate, lastAfterActivate, lastRestore;
             lock (_alsaLock)
             {
-                return new
-                {
-                    routeActive = _routeActive,
-                    earcActive = _earcActive,
-                    tvDspGuardEngaged = _tvDspGuardEngaged,
-                    tvDspGuardMode = FormatTvDspGuardMode(_engagedTvDspMode),
-                    standaloneTvSpeakers = _standaloneTvSpeakers,
-                    tvDspSoundModeForced = _tvDspSoundModeForced,
-                    lastTvDspGuard = _lastTvDspGuardInfo,
-                    lastTvDspRestore = _lastTvDspRestoreInfo,
-                    indicesResolved = _indicesResolved,
-                    dec1Idx = _dec1Idx,
-                    pcmFormatIdx = _pcmFormatIdx,
-                    mchPcmFormatIdx = _mchPcmFormatIdx,
-                    spdifFormatLabels = new Dictionary<string, string>(_spdifFormatLabels),
-                    savedDigitalState = _savedDigitalState,
-                    prevSpdifFormat = _prevSpdifFormat,
-                    prevPassThrough = _prevPassThrough,
-                    lastResolve = _lastResolveInfo,
-                    lastBeforeActivate = _lastBeforeActivate,
-                    lastAfterActivate = _lastAfterActivate,
-                    lastRestore = _lastRestoreInfo,
-                    recentErrors = _recentAlsaErrors.ToArray(),
-                    cachedStatus = _cachedStatus
-                };
+                indicesResolved = _indicesResolved;
+                dec1Idx = _dec1Idx;
+                pcmFormatIdx = _pcmFormatIdx;
+                mchPcmFormatIdx = _mchPcmFormatIdx;
+                spdifFormatLabels = new Dictionary<string, string>(_spdifFormatLabels);
+                savedDigitalState = _savedDigitalState;
+                prevSpdifFormat = _prevSpdifFormat;
+                prevPassThrough = _prevPassThrough;
+                lastResolve = _lastResolveInfo;
+                lastBeforeActivate = _lastBeforeActivate;
+                lastAfterActivate = _lastAfterActivate;
+                lastRestore = _lastRestoreInfo;
             }
+            object[] recentErrors;
+            object? cachedStatus;
+            lock (_metaLock)
+            {
+                recentErrors = _recentAlsaErrors.ToArray();
+                cachedStatus = _cachedStatus;
+            }
+            return new
+            {
+                routeActive = _routeActive,
+                earcActive = _earcActive,
+                tvDspGuardEngaged = _tvDspGuardEngaged,
+                tvDspGuardMode = FormatTvDspGuardMode(_engagedTvDspMode),
+                tvDspDirty = _tvDspDirty,
+                standaloneTvSpeakers = _standaloneTvSpeakers,
+                tvDspSoundModeForced = _tvDspSoundModeForced,
+                lastTvDspGuard = _lastTvDspGuardInfo,
+                lastTvDspRestore = _lastTvDspRestoreInfo,
+                indicesResolved,
+                dec1Idx,
+                pcmFormatIdx,
+                mchPcmFormatIdx,
+                spdifFormatLabels,
+                savedDigitalState,
+                prevSpdifFormat,
+                prevPassThrough,
+                lastResolve,
+                lastBeforeActivate,
+                lastAfterActivate,
+                lastRestore,
+                recentErrors,
+                cachedStatus
+            };
         }
 
         private static string ExtractValue(string text)

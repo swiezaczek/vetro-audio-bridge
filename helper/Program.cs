@@ -690,6 +690,79 @@ namespace VetroAudioBridge
                 }
             }
 
+            // 11. TrueHD major sync check, PcmHistoryRing 3 MB capacity & hit lookup, AlsaControl warmup/dirty/route invariants
+            {
+                byte[] syncBa = new byte[] { 0x00, 0x00, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA, 0x11 };
+                byte[] syncBb = new byte[] { 0x12, 0x34, 0x56, 0x78, 0xF8, 0x72, 0x6F, 0xBB };
+                byte[] minorSync = new byte[] { 0x00, 0x00, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBC, 0x00 };
+                byte[] tooShort = new byte[] { 0x00, 0x00, 0x00, 0x00, 0xF8, 0x72, 0x6F };
+                if (!AudioDecoder.HasTrueHdMajorSync(syncBa) ||
+                    !AudioDecoder.HasTrueHdMajorSync(syncBb) ||
+                    AudioDecoder.HasTrueHdMajorSync(minorSync) ||
+                    AudioDecoder.HasTrueHdMajorSync(tooShort) ||
+                    AudioDecoder.HasTrueHdMajorSync(ReadOnlySpan<byte>.Empty))
+                {
+                    Console.Error.WriteLine("Self-test failed: HasTrueHdMajorSync");
+                    return 1;
+                }
+
+                int ringDefaultCap = PcmHistoryRing.DefaultCapacityBytes;
+                if (ringDefaultCap != 3 * 1024 * 1024)
+                {
+                    Console.Error.WriteLine("Self-test failed: PcmHistoryRing.DefaultCapacityBytes != 3 MB");
+                    return 1;
+                }
+                var bigRing = new PcmHistoryRing();
+                byte[] bigChunk = new byte[18432]; // 1024 samples * 6ch * 3B
+                for (int i = 0; i < 150; i++)
+                {
+                    Array.Fill(bigChunk, (byte)(i & 0xFF));
+                    bigRing.Append(bigChunk, 0, bigChunk.Length, i * 21.33, (i + 1) * 21.33, 6, false);
+                }
+                // 150 * 18432 = 2,764,800 B (> 2 MB, fits inside 3 MB) -> all 150 chunks retained
+                if (bigRing.Count != 150 || bigRing.UsedBytes != 150 * 18432 ||
+                    !bigRing.Covers(10.0, 6, false) || !bigRing.Covers(3100.0, 6, false) ||
+                    !bigRing.TryStageReplay(1500.0, 6, false))
+                {
+                    Console.Error.WriteLine($"Self-test failed: 3MB PcmHistoryRing count={bigRing.Count} used={bigRing.UsedBytes}");
+                    return 1;
+                }
+                bigRing.Release();
+
+                if (!OperatingSystem.IsLinux())
+                {
+                    if (AlsaControl.HasOutputRouteChangedFast())
+                    {
+                        Console.Error.WriteLine("Self-test failed: HasOutputRouteChangedFast must return false on non-Linux");
+                        return 1;
+                    }
+                    AlsaControl.CancelTvDspWarmup();
+                    AlsaControl.WarmupForSessionAsync(TvDspGuardMode.Full, true).GetAwaiter().GetResult();
+                    AlsaControl.CancelTvDspWarmup();
+                    if (AlsaControl.IsTvDspDirty)
+                    {
+                        Console.Error.WriteLine("Self-test failed: IsTvDspDirty should remain false after cancelled warmup");
+                        return 1;
+                    }
+                    AlsaControl.Restore();
+                    if (AlsaControl.IsTvDspDirty)
+                    {
+                        Console.Error.WriteLine("Self-test failed: IsTvDspDirty should be false after Restore");
+                        return 1;
+                    }
+                }
+                else
+                {
+                    // On Linux TV hardware, --self-test runs during /health checkPlatform() and must never mutate ALSA/AVOC state.
+                    AlsaControl.CancelTvDspWarmup();
+                    if (AlsaControl.IsTvDspDirty)
+                    {
+                        Console.Error.WriteLine("Self-test failed: IsTvDspDirty should be false initially");
+                        return 1;
+                    }
+                }
+            }
+
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 ok = true,
@@ -834,13 +907,13 @@ namespace VetroAudioBridge
             {
                 DebugLog.RecordEvent("daemon", "process_exit");
                 DebugLog.Flush();
-                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged) AlsaControl.Restore();
+                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged || AlsaControl.IsTvDspDirty) AlsaControl.Restore();
             };
             AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             {
                 DebugLog.WriteCrashLog("UnhandledException", e.ExceptionObject as Exception, e.ExceptionObject?.ToString());
                 DebugLog.Flush();
-                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged) AlsaControl.Restore();
+                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged || AlsaControl.IsTvDspDirty) AlsaControl.Restore();
             };
             Console.CancelKeyPress += (_, e) =>
             {
@@ -848,7 +921,7 @@ namespace VetroAudioBridge
                 DebugLog.RecordEvent("daemon", "cancel_key");
                 DebugLog.Flush();
                 server.RequestShutdown();
-                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged) AlsaControl.Restore();
+                if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged || AlsaControl.IsTvDspDirty) AlsaControl.Restore();
             };
             try
             {
@@ -858,7 +931,7 @@ namespace VetroAudioBridge
                     DebugLog.RecordEvent("daemon", "sigterm");
                     DebugLog.Flush();
                     server.RequestShutdown();
-                    if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged) AlsaControl.Restore();
+                    if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged || AlsaControl.IsTvDspDirty) AlsaControl.Restore();
                 });
                 PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx =>
                 {
@@ -866,7 +939,7 @@ namespace VetroAudioBridge
                     DebugLog.RecordEvent("daemon", "sigint");
                     DebugLog.Flush();
                     server.RequestShutdown();
-                    if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged) AlsaControl.Restore();
+                    if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged || AlsaControl.IsTvDspDirty) AlsaControl.Restore();
                 });
             }
             catch

@@ -54,6 +54,10 @@ namespace VetroAudioBridge
         private bool _capturedFirstRawFrame;
         private object? _firstRawFrameInfo;
         private string? _lastFormatSignature;
+        private bool _awaitingTrueHdMajorSync;
+        private int _trueHdSyncSkippedCount;
+        private long _trueHdSyncSkippedPackets;
+        private bool _flushedSinceLastDecode = true;
 
         public IReadOnlyList<TrackInfo> Tracks => _tracks;
         public TrackInfo? ActiveTrack => _activeTrack;
@@ -67,8 +71,21 @@ namespace VetroAudioBridge
         public bool IsHttpStream => _httpAvio != null;
         public bool IsHttpRingEof => _httpAvio?.IsRingEof ?? true;
         public long HttpTotalLength => _httpAvio?.TotalLength ?? -1;
-        public void SetReadAheadPaused(bool paused, int prefillBytes = 0) => _httpAvio?.SetReadAheadPaused(paused, prefillBytes);
+        public void SetReadAheadPaused(bool paused, int prefillBytes = 0, bool gentlePacing = true) =>
+            _httpAvio?.SetReadAheadPaused(paused, prefillBytes, gentlePacing);
         public void PrewarmStreaming() => _httpAvio?.PrewarmStreaming();
+
+        internal static bool HasTrueHdMajorSync(ReadOnlySpan<byte> packet) =>
+            packet.Length >= 8 &&
+            packet[4] == 0xF8 &&
+            packet[5] == 0x72 &&
+            packet[6] == 0x6F &&
+            (packet[7] == 0xBA || packet[7] == 0xBB);
+
+        private static bool IsTrueHdOrMlp(TrackInfo? track) =>
+            track != null &&
+            (string.Equals(track.CodecName, "truehd", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(track.CodecName, "mlp", StringComparison.OrdinalIgnoreCase));
 
         public void Open(string urlOrPath, Dictionary<string, string>? headers = null, int timeoutMs = 15000)
         {
@@ -248,6 +265,9 @@ namespace VetroAudioBridge
             _hasCurrentPts = false;
             _decodedSinceSeek = false;
             _pendingInitialPadding = (uint)Math.Max(0, chosen.InitialPadding);
+            _awaitingTrueHdMajorSync = IsTrueHdOrMlp(chosen);
+            _trueHdSyncSkippedCount = 0;
+            _flushedSinceLastDecode = true;
 
             if (chosen.CodecFamily == "dts" || chosen.CodecFamily == "truehd" || chosen.CodecFamily == "mlp")
             {
@@ -301,6 +321,18 @@ namespace VetroAudioBridge
                 *(int*)(st + NativeInterop.OFF_AVSTREAM_DISCARD) = keep
                     ? NativeInterop.AVDISCARD_DEFAULT
                     : NativeInterop.AVDISCARD_ALL;
+            }
+        }
+
+        private void FlushActiveDecoder()
+        {
+            if (_useLib55 && _codecCtx55 != IntPtr.Zero)
+            {
+                NativeInterop.avcodec_flush_buffers_55!(_codecCtx55);
+            }
+            else if (!_useLib55 && _codecCtx60 != IntPtr.Zero)
+            {
+                NativeInterop.avcodec_flush_buffers_60!(_codecCtx60);
             }
         }
 
@@ -381,14 +413,7 @@ namespace VetroAudioBridge
                 throw new InvalidOperationException($"Seek failed rc={rc} targetMs={clampedMs}");
             }
 
-            if (_useLib55 && _codecCtx55 != IntPtr.Zero)
-            {
-                NativeInterop.avcodec_flush_buffers_55!(_codecCtx55);
-            }
-            else if (!_useLib55 && _codecCtx60 != IntPtr.Zero)
-            {
-                NativeInterop.avcodec_flush_buffers_60!(_codecCtx60);
-            }
+            FlushActiveDecoder();
 
             _eof = false;
             _hasCurrentPts = false;
@@ -396,6 +421,9 @@ namespace VetroAudioBridge
             _currentPtsMs = clampedMs;
             _decodedSamplesSinceOpen = 0;
             _pendingInitialPadding = clampedMs == 0 ? (uint)Math.Max(0, _activeTrack.InitialPadding) : 0;
+            _awaitingTrueHdMajorSync = IsTrueHdOrMlp(_activeTrack);
+            _trueHdSyncSkippedCount = 0;
+            _flushedSinceLastDecode = true;
             return true;
         }
 
@@ -452,9 +480,17 @@ namespace VetroAudioBridge
                     double effectiveDiscard = getLiveDiscardBeforeMs != null ? getLiveDiscardBeforeMs() : discardBeforeMs;
 
                     // Fast-skip packets well before the target seek/catch-up timestamp without decoding/resampling;
-                    // keep a 120 ms pre-roll window so DTS/TrueHD overlap-add state primes cleanly before the first emitted frame.
-                    if (effectiveDiscard > 0 && rawPts != NativeInterop.AV_NOPTS_VALUE && pktPtsMs < (effectiveDiscard - 120.0))
+                    // keep a 120 ms pre-roll window (350 ms for TrueHD/MLP so a Major Sync frame is captured cleanly).
+                    double preRollMs = IsTrueHdOrMlp(_activeTrack) ? 350.0 : 120.0;
+                    if (effectiveDiscard > 0 && rawPts != NativeInterop.AV_NOPTS_VALUE && pktPtsMs < (effectiveDiscard - preRollMs))
                     {
+                        if (!_flushedSinceLastDecode)
+                        {
+                            FlushActiveDecoder();
+                            _flushedSinceLastDecode = true;
+                        }
+                        _awaitingTrueHdMajorSync = IsTrueHdOrMlp(_activeTrack);
+                        _trueHdSyncSkippedCount = 0;
                         _skippedPreRollPackets++;
                         _currentPtsMs = pktPtsMs;
                         _hasCurrentPts = true;
@@ -489,6 +525,27 @@ namespace VetroAudioBridge
                         _hasCurrentPts = true;
                     }
                     _decodedSinceSeek = true;
+
+                    if (_awaitingTrueHdMajorSync)
+                    {
+                        IntPtr dataPtr = *(IntPtr*)(_pkt60 + NativeInterop.OFF_AVPKT_DATA);
+                        int dataSize = *(int*)(_pkt60 + NativeInterop.OFF_AVPKT_SIZE);
+                        bool hasSync = dataPtr != IntPtr.Zero && dataSize >= 8 &&
+                            HasTrueHdMajorSync(new ReadOnlySpan<byte>((void*)dataPtr, Math.Min(dataSize, 16)));
+                        if (!hasSync && _trueHdSyncSkippedCount < 1500)
+                        {
+                            _trueHdSyncSkippedCount++;
+                            _trueHdSyncSkippedPackets++;
+                            if (rawPts != NativeInterop.AV_NOPTS_VALUE)
+                            {
+                                _currentPtsMs = pktPtsMs;
+                                _hasCurrentPts = true;
+                            }
+                            continue;
+                        }
+                        _awaitingTrueHdMajorSync = false;
+                    }
+                    _flushedSinceLastDecode = false;
 
                     uint initialPadBefore = _pendingInitialPadding;
                     bool emitted = DecodePacket(resampler, stereoDownmix, forcedOutChannels, dsp, pktPtsMs,
@@ -848,6 +905,7 @@ namespace VetroAudioBridge
                 lastDecodeErrorRc = _lastDecodeErrorRc,
                 emptyFrameCount = _emptyFrameCount,
                 skippedPreRollPackets = _skippedPreRollPackets,
+                trueHdSyncSkippedPackets = _trueHdSyncSkippedPackets,
                 midStreamFormatChanges = _midStreamFormatChanges,
                 firstRawFrame = _firstRawFrameInfo,
                 http = _httpAvio?.GetDebugInfo()

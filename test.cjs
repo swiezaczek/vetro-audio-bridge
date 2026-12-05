@@ -1923,6 +1923,8 @@ function run() {
             }).then(function (pSeek) {
                 var touchCount = 0;
                 var resolveSeek = null;
+                var forwardedSeekStarts = [];
+                var seekStartMissingSession = false;
                 var slowServer = httpApiLib.createHttpServer({
                     host: '127.0.0.1',
                     port: pSeek,
@@ -1931,7 +1933,14 @@ function run() {
                     daemon: {
                         getState: function () { return { daemonRunning: true, platformReport: { supported: true }, activeSession: { sessionId: 's1' } }; },
                         touchWatchdog: function () { touchCount++; },
-                        requestIfRunning: function () {
+                        requestIfRunning: function (method, p, body) {
+                            if (p === '/internal/session/seek-start') {
+                                forwardedSeekStarts.push({ method: method, path: p, body: body });
+                                if (seekStartMissingSession) {
+                                    return Promise.resolve({ status: 404, body: { ok: false, error: 'No matching session' } });
+                                }
+                                return Promise.resolve({ status: 200, body: { ok: true, sessionId: body && body.sessionId } });
+                            }
                             return new Promise(function (resolve) {
                                 resolveSeek = function () { resolve({ status: 200, body: { ok: true, sessionId: 's1' } }); };
                             });
@@ -1947,6 +1956,22 @@ function run() {
                     }).then(function (r) {
                         assert.strictEqual(r.status, 200);
                         assert.strictEqual(touchCount, 2, '/session/seek touches watchdog again on completion');
+                        return httpJson(pSeek, 'POST', '/session/seek-start', { sessionId: 's1', targetMs: 120000 });
+                    }).then(function (rStart1) {
+                        assert.strictEqual(rStart1.status, 200);
+                        assert.strictEqual(rStart1.body.ok, true);
+                        assert.strictEqual(touchCount, 4, '/session/seek-start touches watchdog on arrival and completion');
+                        assert.strictEqual(forwardedSeekStarts[0].path, '/internal/session/seek-start');
+                        assert.strictEqual(forwardedSeekStarts[0].body.targetMs, 120000);
+                        return httpJson(pSeek, 'POST', '/session/seek-start', { sessionId: 's1' });
+                    }).then(function (rStart2) {
+                        assert.strictEqual(rStart2.status, 200);
+                        assert.strictEqual(forwardedSeekStarts[1].body.targetMs, undefined);
+                        seekStartMissingSession = true;
+                        return httpJson(pSeek, 'POST', '/session/seek-start', { sessionId: 'missing', targetMs: 5000 });
+                    }).then(function (rMissing) {
+                        assert.strictEqual(rMissing.status, 404);
+                        assert.strictEqual(rMissing.body.error, 'No matching session');
                         return slowServer.close();
                     });
                 });

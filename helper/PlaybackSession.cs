@@ -8,7 +8,7 @@ namespace VetroAudioBridge
 {
     internal sealed class PcmHistoryRing
     {
-        public const int DefaultCapacityBytes = 2 * 1024 * 1024; // 2 MB (~2.4 s 5.1 / ~1.8 s 7.1 S24LE; lazy-allocated, freed on Dispose)
+        public const int DefaultCapacityBytes = 3 * 1024 * 1024; // 3 MB (~3.6 s 5.1 / ~2.7 s 7.1 S24LE; lazy-allocated, freed on Dispose)
         private const int MaxChunks = 512;
 
         private struct ChunkMeta
@@ -292,6 +292,13 @@ namespace VetroAudioBridge
         private uint _lastUnderruns;
         private long _settleStartTickMs;
         private int _activeControlOps;
+        private volatile bool _preSeekActive;
+        private volatile bool _preSeekPendingDemuxSeek;
+        private bool _hasPreSeekTarget;
+        private long _preSeekTargetMs;
+        private long _preSeekGen;
+        private long _lastSeekTargetMs;
+        private bool _openedPausedPrewarm;
         private readonly Stopwatch _playWall = new Stopwatch();
         private const double MaxWriteAheadMs = 620.0;
         private const double DspPipelineFloorMs = 240.0;
@@ -358,6 +365,12 @@ namespace VetroAudioBridge
             return true;
         }
 
+        private void CancelPreSeek()
+        {
+            _preSeekActive = false;
+            Interlocked.Increment(ref _preSeekGen);
+        }
+
         public PlaybackSession(string sessionId)
         {
             _sessionId = sessionId;
@@ -400,6 +413,11 @@ namespace VetroAudioBridge
             _pacedBaseFrames = 0;
             _lastUnderruns = 0;
 
+            _lastSeekTargetMs = Math.Max(0, startPositionMs);
+            _hasPreSeekTarget = false;
+            _preSeekActive = false;
+            _openedPausedPrewarm = false;
+
             if (startPositionMs > 0)
             {
                 _decoder.Seek(startPositionMs);
@@ -407,14 +425,16 @@ namespace VetroAudioBridge
             }
             if (paused)
             {
-                // Pre-warm 12 MB in the background while AVPlay prepares (~1.0-1.5 s of 4K Remux)
-                // so first Play() hits RAM in ~0 ms even under cold-boot load, then pause read-ahead until Play().
-                _decoder.SetReadAheadPaused(true, 12 * 1024 * 1024);
+                // Pre-warm 4 MB gently in the background while AVPlay prepares, then pause read-ahead until Play().
+                _decoder.SetReadAheadPaused(true, 4 * 1024 * 1024, gentlePacing: true);
                 _decoder.PrewarmStreaming();
+                _openedPausedPrewarm = true;
+                _ = AlsaControl.WarmupForSessionAsync(_tvDspGuard, CurrentEffectiveDsp.IsBitExact);
             }
             else
             {
                 _decoder.SetReadAheadPaused(false);
+                _decoder.PrewarmStreaming();
             }
 
             int outCh = (!_stereoDownmix && track.Channels > 6) ? 8 : 6;
@@ -461,22 +481,28 @@ namespace VetroAudioBridge
             Interlocked.Increment(ref _activeControlOps);
             try
             {
+                CancelPreSeek();
                 lock (_ioLock)
                 {
                     lock (_stateLock)
                     {
                         if (_disposed) throw new ObjectDisposedException(nameof(PlaybackSession));
                         bool wasPlaying = _playing;
+                        bool wasOpenedPausedPrewarm = _openedPausedPrewarm;
+                        _openedPausedPrewarm = false;
+                        _preSeekPendingDemuxSeek = false;
+                        _hasPreSeekTarget = false;
                         Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
                     if (positionMs.HasValue)
                     {
                         long pos = Math.Max(0, positionMs.Value);
+                        _lastVideoTimeMs = pos;
                         UpdateVideoClockAnchorLocked(pos, resetAdvancing: true);
                         int outCh = DesiredOutChannels();
                         bool canReplayFromHistory = !_audioOut.IsOpen && _pcmHistory.Covers(pos, outCh, _stereoDownmix);
                         if (canReplayFromHistory)
                         {
-                            // Resume after Pause() or transient AVPlay buffering blip directly from RAM PCM history:
+                            // Resume after Pause(), PreSeek, or transient AVPlay buffering blip directly from RAM PCM history:
                             // zero HTTP seek, zero 20 MB ring teardown, zero 560 ms silence gap.
                             _pendingReplayFromLiveClock = true;
                             _discardBeforeMs = pos;
@@ -502,6 +528,7 @@ namespace VetroAudioBridge
                             // and has not decoded yet, AVPlay landing slightly before startPositionMs (within 8 s)
                             // is almost certainly on the SAME backward keyframe -> reuse the pre-warmed ring!
                             bool reusePrewarmedBackwardCue =
+                                wasOpenedPausedPrewarm &&
                                 !_hasWrittenPts &&
                                 !_decoder.HasDecodedSinceSeek &&
                                 delta < -300 &&
@@ -526,6 +553,7 @@ namespace VetroAudioBridge
                                 _hasPendingComp = false;
                                 _lastCompensation = 0;
                                 _decoder.Seek(pos);
+                                _lastSeekTargetMs = pos;
                                 _discardBeforeMs = pos;
                                 _catchUpToLiveVideo = true;
                                 _catchUpStartTickMs = Environment.TickCount64;
@@ -590,7 +618,7 @@ namespace VetroAudioBridge
                     // DecodeAndFeedLoop opens DEC1 lazily on the first decoded PCM frame right before FirstFeed.
                     if (_audioOut.IsOpen)
                     {
-                        if (_needAlsaReassert || !AlsaControl.IsRouteActive)
+                        if (_needAlsaReassert || !AlsaControl.IsRouteActive || AlsaControl.HasOutputRouteChangedFast())
                         {
                             AlsaControl.ActivateDec1(!_stereoDownmix, _tvDspGuard, CurrentEffectiveDsp.IsBitExact);
                             _needAlsaReassert = false;
@@ -609,8 +637,9 @@ namespace VetroAudioBridge
                     _needResamplerReset = false;
                     _videoAdvancing = true;
                     _decoder.SetReadAheadPaused(false);
+                    _decoder.PrewarmStreaming();
                     _playing = true;
-                    if (_playStartTickMs == 0) _playStartTickMs = Environment.TickCount64;
+                    if (!wasPlaying || _playStartTickMs == 0) _playStartTickMs = Environment.TickCount64;
                     Monitor.PulseAll(_stateLock);
                 }
             }
@@ -630,6 +659,7 @@ namespace VetroAudioBridge
             Interlocked.Increment(ref _activeControlOps);
             try
             {
+            CancelPreSeek();
             _playing = false;
             _holdingForVideo = false;
             _decoder.SetReadAheadPaused(true);
@@ -638,6 +668,8 @@ namespace VetroAudioBridge
                 lock (_stateLock)
                 {
                     Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                    _preSeekPendingDemuxSeek = false;
+                    _hasPreSeekTarget = false;
                     _needAlsaReassert = true;
                     _pendingReplayFromLiveClock = false;
                     _pcmHistory.CancelReplay();
@@ -654,6 +686,7 @@ namespace VetroAudioBridge
                     if (positionMs.HasValue)
                     {
                         long pos = Math.Max(0, positionMs.Value);
+                        _lastVideoTimeMs = pos;
                         UpdateVideoClockAnchorLocked(pos, resetAdvancing: true);
                         _baseWrittenPtsMs = pos;
                         _lastWrittenEndPtsMs = _baseWrittenPtsMs;
@@ -673,36 +706,172 @@ namespace VetroAudioBridge
             return BuildStatus();
         }
 
-        public object Seek(long positionMs, bool? paused)
+        public object SeekStart(long? targetMs)
         {
             Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
             Interlocked.Increment(ref _activeControlOps);
             try
             {
+                CancelPreSeek();
+                _playing = false;
+                _holdingForVideo = false;
+                lock (_ioLock)
+                {
+                    lock (_stateLock)
+                    {
+                        if (_disposed) throw new ObjectDisposedException(nameof(PlaybackSession));
+                        Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                        _openedPausedPrewarm = false;
+                        _pendingReplayFromLiveClock = false;
+                        _pcmHistory.CancelReplay();
+                        _pacedBaseFrames = 0;
+                        _lastUnderruns = 0;
+                        _playWall.Reset();
+                        _audioOut.CloseAndFlush();
+                        if (!AlsaControl.IsRouteActive)
+                        {
+                            _needAlsaReassert = true;
+                        }
+                        _needResamplerReset = false;
+                        _hasPendingComp = false;
+                        _lastCompensation = 0;
+                        _highDriftStreak = 0;
+                        _catchUpToLiveVideo = false;
+
+                        if (targetMs.HasValue)
+                        {
+                            long target = Math.Max(0, targetMs.Value);
+                            _lastVideoTimeMs = target;
+                            UpdateVideoClockAnchorLocked(target, resetAdvancing: true);
+                            _pcmHistory.Clear();
+                            _baseWrittenPtsMs = target;
+                            _lastWrittenEndPtsMs = target;
+                            _hasWrittenPts = false;
+                            _discardBeforeMs = Math.Max(0, target - 1000);
+                            _eof = false;
+                            _preSeekTargetMs = target;
+                            _hasPreSeekTarget = true;
+                            _preSeekPendingDemuxSeek = true;
+                            _preSeekActive = true;
+                        }
+                        else
+                        {
+                            _hasPreSeekTarget = false;
+                            _preSeekPendingDemuxSeek = false;
+                            _decoder.SetReadAheadPaused(true, 0, gentlePacing: true);
+                        }
+                        Monitor.PulseAll(_stateLock);
+                    }
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                Interlocked.Decrement(ref _activeControlOps);
+            }
+            CancelLiveProbe();
+            DebugLog.RecordEvent("session", "seek_start", new { targetMs }, _sessionId);
+            return BuildStatus();
+        }
+
+        public object Seek(long positionMs, bool? paused)
+        {
+            Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+            Interlocked.Increment(ref _activeControlOps);
+            string seekPath = "seek_miss";
+            try
+            {
+            CancelPreSeek();
             long target = Math.Max(0, positionMs);
-            bool wasPlaying = _playing;
             _playing = false;
             _holdingForVideo = false;
             lock (_ioLock)
             {
                 lock (_stateLock)
                 {
+                    if (_disposed) throw new ObjectDisposedException(nameof(PlaybackSession));
                     Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
-                    _pendingReplayFromLiveClock = false;
-                    _pcmHistory.Clear();
+                    _openedPausedPrewarm = false;
                     _pacedBaseFrames = 0;
                     _lastUnderruns = 0;
                     _playWall.Reset();
                     _audioOut.CloseAndFlush();
-                    _resampler.Reset();
+                    if (!AlsaControl.IsRouteActive)
+                    {
+                        _needAlsaReassert = true;
+                    }
                     _needResamplerReset = false;
                     _hasPendingComp = false;
                     _lastCompensation = 0;
                     _highDriftStreak = 0;
+                    _lastVideoTimeMs = target;
                     UpdateVideoClockAnchorLocked(target, resetAdvancing: true);
                     bool wantPlay = paused.HasValue ? !paused.Value : true;
-                    _decoder.Seek(target);
-                    _decoder.SetReadAheadPaused(!wantPlay);
+                    int outCh = DesiredOutChannels();
+
+                    bool preSeekDemuxPending = _preSeekPendingDemuxSeek;
+                    _preSeekPendingDemuxSeek = false;
+                    bool ramHit = _pcmHistory.Covers(target, outCh, _stereoDownmix);
+                    bool hotForwardHit = !ramHit && !preSeekDemuxPending && (
+                        (!_decoder.HasDecodedSinceSeek && _hasPreSeekTarget && _preSeekTargetMs <= target + 150 && (target - _preSeekTargetMs) <= 6000) ||
+                        (_decoder.HasCurrentPts && _decoder.CurrentPtsMs <= target + 100 && (target - _decoder.CurrentPtsMs) <= 6000)
+                    );
+                    _hasPreSeekTarget = false;
+
+                    if (ramHit)
+                    {
+                        // Case A: RAM Hit in _pcmHistory - keep _pcmHistory and _resampler intact for zero-gap replay
+                        seekPath = "ram_hit";
+                        _pcmHistory.CancelReplay();
+                        _pendingReplayFromLiveClock = wantPlay;
+                        if (wantPlay)
+                        {
+                            _decoder.SetReadAheadPaused(false);
+                            _decoder.PrewarmStreaming();
+                        }
+                        else
+                        {
+                            _decoder.SetReadAheadPaused(true, 4 * 1024 * 1024, gentlePacing: true);
+                        }
+                    }
+                    else if (hotForwardHit)
+                    {
+                        // Case B: Hot Forward Ring Hit - stream is cleanly positioned just behind target
+                        seekPath = "hot_forward";
+                        _pendingReplayFromLiveClock = false;
+                        _pcmHistory.Clear();
+                        _resampler.Reset();
+                        if (wantPlay)
+                        {
+                            _decoder.SetReadAheadPaused(false);
+                            _decoder.PrewarmStreaming();
+                        }
+                        else
+                        {
+                            _decoder.SetReadAheadPaused(true, 4 * 1024 * 1024, gentlePacing: true);
+                        }
+                    }
+                    else
+                    {
+                        // Case C: Miss / legacy client - perform demuxer seek
+                        seekPath = "seek_miss";
+                        _pendingReplayFromLiveClock = false;
+                        _pcmHistory.Clear();
+                        _resampler.Reset();
+                        _decoder.Seek(target, allowForwardCue: false);
+                        _lastSeekTargetMs = target;
+                        if (wantPlay)
+                        {
+                            _decoder.SetReadAheadPaused(false);
+                            _decoder.PrewarmStreaming();
+                        }
+                        else
+                        {
+                            _decoder.SetReadAheadPaused(true, 4 * 1024 * 1024, gentlePacing: true);
+                            _decoder.PrewarmStreaming();
+                        }
+                    }
+
                     _discardBeforeMs = target;
                     _catchUpToLiveVideo = wantPlay;
                     _catchUpStartTickMs = Environment.TickCount64;
@@ -727,12 +896,13 @@ namespace VetroAudioBridge
                 Interlocked.Decrement(ref _activeControlOps);
             }
             CancelLiveProbe();
-            DebugLog.RecordEvent("session", "seek", new { positionMs, paused }, _sessionId);
+            DebugLog.RecordEvent("session", "seek", new { positionMs, paused, path = seekPath }, _sessionId);
             return BuildStatus();
         }
 
         private void FastForwardCatchUp(double adjustedVideoMs)
         {
+            CancelPreSeek();
             _playing = false;
             _holdingForVideo = false;
             lock (_ioLock)
@@ -741,6 +911,8 @@ namespace VetroAudioBridge
                 {
                     if (_disposed) return;
                     _lastSyncTickMs = Environment.TickCount64;
+                    _preSeekPendingDemuxSeek = false;
+                    _hasPreSeekTarget = false;
                     _pendingReplayFromLiveClock = false;
                     _pcmHistory.Clear();
                     _pacedBaseFrames = 0;
@@ -762,6 +934,7 @@ namespace VetroAudioBridge
                     _hasWrittenPts = false;
                     _eof = false;
                     _decoder.SetReadAheadPaused(false);
+                    _decoder.PrewarmStreaming();
                     _playing = true;
                     Monitor.PulseAll(_stateLock);
                 }
@@ -776,6 +949,7 @@ namespace VetroAudioBridge
             Interlocked.Increment(ref _activeControlOps);
             try
             {
+            CancelPreSeek();
             long target = Math.Max(0, positionMs);
             _playing = false;
             _holdingForVideo = false;
@@ -784,7 +958,11 @@ namespace VetroAudioBridge
             {
                 lock (_stateLock)
                 {
+                    if (_disposed) throw new ObjectDisposedException(nameof(PlaybackSession));
                     Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                    _openedPausedPrewarm = false;
+                    _preSeekPendingDemuxSeek = false;
+                    _hasPreSeekTarget = false;
                     _pendingReplayFromLiveClock = false;
                     _pcmHistory.Clear();
                     _pacedBaseFrames = 0;
@@ -796,6 +974,7 @@ namespace VetroAudioBridge
                     _hasPendingComp = false;
                     _lastCompensation = 0;
                     _highDriftStreak = 0;
+                    _lastVideoTimeMs = target;
                     UpdateVideoClockAnchorLocked(target, resetAdvancing: true);
                     bool wantPlay = paused.HasValue ? !paused.Value : true;
                     newTrack = _decoder.SelectTrack(streamIndex, audioOrdinal);
@@ -803,7 +982,12 @@ namespace VetroAudioBridge
                     {
                         _decoder.Seek(target);
                     }
+                    _lastSeekTargetMs = target;
                     _decoder.SetReadAheadPaused(!wantPlay);
+                    if (wantPlay)
+                    {
+                        _decoder.PrewarmStreaming();
+                    }
                     _discardBeforeMs = target;
                     _catchUpToLiveVideo = wantPlay;
                     _catchUpStartTickMs = Environment.TickCount64;
@@ -816,6 +1000,7 @@ namespace VetroAudioBridge
                     if (wantPlay)
                     {
                         _playing = true;
+                        _playStartTickMs = Environment.TickCount64;
                     }
                     Monitor.PulseAll(_stateLock);
                 }
@@ -844,6 +1029,7 @@ namespace VetroAudioBridge
             Interlocked.Increment(ref _activeControlOps);
             try
             {
+                CancelPreSeek();
                 bool shouldUpdateTvDsp = false;
                 TvDspGuardMode nextTvDspGuard = _tvDspGuard;
                 bool nextIsBitExact = false;
@@ -853,6 +1039,8 @@ namespace VetroAudioBridge
                     {
                         if (_disposed) throw new ObjectDisposedException(nameof(PlaybackSession));
                         Volatile.Write(ref _lastSyncTickMs, Environment.TickCount64);
+                        _preSeekPendingDemuxSeek = false;
+                        _hasPreSeekTarget = false;
                         if (!string.IsNullOrEmpty(outputMode))
                         {
                             bool nextDownmix = string.Equals(outputMode, "stereo-downmix", StringComparison.OrdinalIgnoreCase);
@@ -919,7 +1107,7 @@ namespace VetroAudioBridge
                     }
                 }
                 // Run AVOC TV DSP Guard outside _ioLock and _stateLock so 200 ms settle never stalls vab-feeder
-                if (shouldUpdateTvDsp && !_disposed && (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged))
+                if (shouldUpdateTvDsp && !_disposed && (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged || AlsaControl.IsTvDspDirty))
                 {
                     AlsaControl.UpdateTvDspGuard(nextTvDspGuard, nextIsBitExact);
                 }
@@ -1190,6 +1378,7 @@ namespace VetroAudioBridge
 
         private bool WaitForHttpPrebuffer()
         {
+            _decoder.PrewarmStreaming();
             // Right after a multi-second GOP catch-up skip, the HTTP ring can be nearly empty (~0 KB),
             // causing immediate UnderFlw!!! + AV_SYNC(UNLOCK) on FirstFeed. Build a >= 6 MB cushion
             // (capped at 500 ms) BEFORE decoding the first batch or opening DEC1.
@@ -1213,7 +1402,7 @@ namespace VetroAudioBridge
 
         private bool EnsureAlsaRouteReady()
         {
-            if (_needAlsaReassert || !AlsaControl.IsRouteActive)
+            if (_needAlsaReassert || !AlsaControl.IsRouteActive || AlsaControl.HasOutputRouteChangedFast())
             {
                 AlsaControl.ActivateDec1(!_stereoDownmix, _tvDspGuard, CurrentEffectiveDsp.IsBitExact);
                 _needAlsaReassert = false;
@@ -1259,6 +1448,7 @@ namespace VetroAudioBridge
             while (!_stopRequested && !_disposed)
             {
                 bool shouldCloseIdleAudio = false;
+                bool shouldPreSeek = false;
                 lock (_stateLock)
                 {
                     if (_stopRequested || _disposed) break;
@@ -1267,6 +1457,10 @@ namespace VetroAudioBridge
                         if (_audioOut.IsOpen)
                         {
                             shouldCloseIdleAudio = true;
+                        }
+                        else if (_preSeekActive && !_playing && !_holdingForVideo && !_eof)
+                        {
+                            shouldPreSeek = true;
                         }
                         else
                         {
@@ -1283,6 +1477,119 @@ namespace VetroAudioBridge
                         {
                             _audioOut.CloseAndFlush();
                         }
+                    }
+                    continue;
+                }
+                if (shouldPreSeek)
+                {
+                    long preSeekGen = Volatile.Read(ref _preSeekGen);
+                    if (_preSeekPendingDemuxSeek)
+                    {
+                        try
+                        {
+                            lock (_ioLock)
+                            {
+                                if (_preSeekActive && _preSeekPendingDemuxSeek && preSeekGen == Volatile.Read(ref _preSeekGen) &&
+                                    !_playing && !_holdingForVideo && !_eof && !_stopRequested && !_disposed && !_audioOut.IsOpen)
+                                {
+                                    _preSeekPendingDemuxSeek = false;
+                                    long target = _preSeekTargetMs;
+                                    bool reusePos = !_decoder.HasDecodedSinceSeek && Math.Abs(_lastSeekTargetMs - target) <= 250;
+                                    if (!reusePos)
+                                    {
+                                        _decoder.Seek(target, allowForwardCue: false);
+                                        _lastSeekTargetMs = target;
+                                    }
+                                    _pcmHistory.Clear();
+                                    _resampler.Reset();
+                                    _decoder.SetReadAheadPaused(true, 8 * 1024 * 1024, gentlePacing: false);
+                                    _decoder.PrewarmStreaming();
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            _preSeekActive = false;
+                            _preSeekPendingDemuxSeek = false;
+                            DebugLog.RecordEvent("session", "preseek_demux_error", new { error = DebugLog.RedactString(ex.Message) }, _sessionId);
+                            continue;
+                        }
+                    }
+                    while (_preSeekActive && preSeekGen == Volatile.Read(ref _preSeekGen) &&
+                           !_playing && !_holdingForVideo && !_stopRequested && !_disposed &&
+                           _decoder.IsHttpStream && !_decoder.IsHttpRingEof && _decoder.HttpBufferedKB < 512)
+                    {
+                        Thread.Sleep(15);
+                    }
+                    if (!_preSeekActive || preSeekGen != Volatile.Read(ref _preSeekGen) ||
+                        _playing || _holdingForVideo || _stopRequested || _disposed)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        lock (_ioLock)
+                        {
+                            if (!_preSeekActive || preSeekGen != Volatile.Read(ref _preSeekGen) ||
+                                _playing || _holdingForVideo || _eof || _stopRequested || _disposed || _audioOut.IsOpen)
+                            {
+                                continue;
+                            }
+                            int outCh = DesiredOutChannels();
+                            double preSeekDiscardMs = Math.Max(0, _preSeekTargetMs - 1000);
+                            double preSeekStopEndMs = _preSeekTargetMs + 1000;
+                            int preSeekChunks = 0;
+                            const int maxPreSeekChunks = 250;
+                            while (_preSeekActive && preSeekGen == Volatile.Read(ref _preSeekGen) &&
+                                   !_playing && !_holdingForVideo && !_eof && !_stopRequested && !_disposed && !_audioOut.IsOpen &&
+                                   preSeekChunks < maxPreSeekChunks)
+                            {
+                                if (_pcmHistory.Count > 0 && _pcmHistory.NewestEndPtsMs >= preSeekStopEndMs)
+                                {
+                                    _preSeekActive = false;
+                                    break;
+                                }
+                                if (_decoder.IsHttpStream && !_decoder.IsHttpRingEof && _decoder.HttpBufferedKB < 256)
+                                {
+                                    break;
+                                }
+                                bool produced = _decoder.DecodeNext(
+                                    _resampler,
+                                    _stereoDownmix,
+                                    outCh,
+                                    CurrentEffectiveDsp,
+                                    preSeekDiscardMs,
+                                    (buf, bytes, outSamples, framePtsMs, frameEndPtsMs) =>
+                                    {
+                                        _pcmHistory.Append(buf, 0, bytes, framePtsMs, frameEndPtsMs, outCh, _stereoDownmix);
+                                    },
+                                    null,
+                                    () => !_preSeekActive || preSeekGen != Volatile.Read(ref _preSeekGen) ||
+                                          _playing || _holdingForVideo || _stopRequested || _disposed ||
+                                          (_decoder.IsHttpStream && !_decoder.IsHttpRingEof && _decoder.HttpBufferedKB < 256),
+                                    PpiAudioOut.ChunkFrames);
+                                preSeekChunks++;
+                                if (!produced)
+                                {
+                                    if (_decoder.IsEof)
+                                    {
+                                        _eof = true;
+                                        _preSeekActive = false;
+                                    }
+                                    break;
+                                }
+                            }
+                            if (preSeekChunks >= maxPreSeekChunks ||
+                                (_pcmHistory.Count > 0 && _pcmHistory.NewestEndPtsMs >= preSeekStopEndMs))
+                            {
+                                _preSeekActive = false;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _preSeekActive = false;
+                        DebugLog.RecordEvent("session", "preseek_error", new { error = DebugLog.RedactString(ex.Message) }, _sessionId);
                     }
                     continue;
                 }
@@ -1368,6 +1675,20 @@ namespace VetroAudioBridge
                                     _pacedBaseFrames = _audioOut.WrittenFrames;
                                     _settleStartTickMs = Environment.TickCount64;
                                     _playWall.Restart();
+                                    long resumeLatencyMs = _playStartTickMs > 0 ? Math.Max(0, Environment.TickCount64 - _playStartTickMs) : 0;
+                                    if (_firstFrameLatencyMs < 0 && _playStartTickMs > 0)
+                                    {
+                                        _firstFrameLatencyMs = resumeLatencyMs;
+                                    }
+                                    DebugLog.RecordEvent("session", "first_frame_replay", new
+                                    {
+                                        framePtsMs = Math.Round(replayPtsMs, 1),
+                                        outCh = _audioOut.Channels,
+                                        bytes = replayBytes,
+                                        resumeLatencyMs,
+                                        latencyMs = _firstFrameLatencyMs,
+                                        httpBufKB = _decoder.HttpBufferedKB
+                                    }, _sessionId);
                                 }
                                 SampleOutputPeaks(replayBuf, replayBytes, _audioOut.Channels);
                                 if (_audioOut.WriteBlocking(replayBuf, 0, replayBytes, () => _stopRequested || _disposed || !_playing || _holdingForVideo || IsSyncDeadmanExpired()))
@@ -1471,15 +1792,17 @@ namespace VetroAudioBridge
                                     _pacedBaseFrames = _audioOut.WrittenFrames;
                                     _settleStartTickMs = Environment.TickCount64;
                                     _playWall.Restart();
+                                    long resumeLatencyMs = _playStartTickMs > 0 ? Math.Max(0, Environment.TickCount64 - _playStartTickMs) : 0;
                                     if (_firstFrameLatencyMs < 0 && _playStartTickMs > 0)
                                     {
-                                        _firstFrameLatencyMs = Math.Max(0, Environment.TickCount64 - _playStartTickMs);
+                                        _firstFrameLatencyMs = resumeLatencyMs;
                                     }
                                     DebugLog.RecordEvent("session", "first_frame", new
                                     {
                                         framePtsMs = Math.Round(framePtsMs, 1),
                                         outCh,
                                         bytes,
+                                        resumeLatencyMs,
                                         latencyMs = _firstFrameLatencyMs,
                                         httpBufKB = _decoder.HttpBufferedKB
                                     }, _sessionId);
@@ -1919,6 +2242,8 @@ namespace VetroAudioBridge
             _disposed = true;
             _stopRequested = true;
             _playing = false;
+            CancelPreSeek();
+            AlsaControl.CancelTvDspWarmup();
             CancelLiveProbe();
             _decoder.CancelNetwork();
             lock (_stateLock)
@@ -1942,7 +2267,7 @@ namespace VetroAudioBridge
                 _resampler.Dispose();
                 _decoder.Dispose();
             }
-            if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged)
+            if (AlsaControl.IsRouteActive || AlsaControl.IsTvDspGuardEngaged || AlsaControl.IsTvDspDirty)
             {
                 AlsaControl.Restore();
             }

@@ -20,8 +20,8 @@ namespace VetroAudioBridge
         private const int RingBatchHighBytes = 65536; // Batch 64 KB per lock/pulse once ring is healthy
         private const int RingPacingThreshold = 12 * 1024 * 1024; // 12 MB full-speed pre-roll/recovery, then rate-capped refill
         private const int RingPacingTargetMs = 12; // ~21 MB/s (~170 Mbps) non-additive cap above 12 MB so wlan0 yields to AVPlay when fast without starving 4K peaks
-        private const int RingPrewarmFullSpeedBytes = 6 * 1024 * 1024; // First 6 MB of paused pre-warm at full speed
-        private const int RingPrewarmTargetMs = 14; // ~18 MB/s gentle cap for 6..12 MB paused pre-warm while AVPlay prepares
+        private const int RingPrewarmFullSpeedBytes = 1 * 1024 * 1024; // First 1 MB of paused pre-warm at full speed
+        private const int RingPrewarmTargetMs = 32; // ~64 Mbps gentle cap for 1..4 MB paused pre-warm while AVPlay prepares
         private const int StreamingReadStallMs = 4000; // Reconnect streaming Range socket if zero bytes arrive for 4 s
         private const int AverrorEio = -5;
 
@@ -46,6 +46,7 @@ namespace VetroAudioBridge
         private bool _supportsRanges;
         private volatile bool _streamingEnabled;
         private volatile bool _readAheadPaused;
+        private volatile bool _readAheadGentlePacing = true;
         private int _pausedPrefillBytes;
         private long _pos;
         private bool _disposed;
@@ -131,12 +132,13 @@ namespace VetroAudioBridge
             }
         }
 
-        public void SetReadAheadPaused(bool paused, int prefillBytes = 0)
+        public void SetReadAheadPaused(bool paused, int prefillBytes = 0, bool gentlePacing = true)
         {
             lock (_ringLock)
             {
                 _readAheadPaused = paused;
                 _pausedPrefillBytes = paused ? Math.Clamp(prefillBytes, 0, RingCapacity - RingChunkSize) : 0;
+                _readAheadGentlePacing = paused ? gentlePacing : true;
                 Monitor.PulseAll(_ringLock);
             }
         }
@@ -712,7 +714,7 @@ namespace VetroAudioBridge
                                     {
                                         targetMs = RingPacingTargetMs;
                                     }
-                                    else if (_readAheadPaused && _ringCount >= RingPrewarmFullSpeedBytes && _ringCount < _pausedPrefillBytes)
+                                    else if (_readAheadPaused && _readAheadGentlePacing && _ringCount >= RingPrewarmFullSpeedBytes && _ringCount < _pausedPrefillBytes)
                                     {
                                         targetMs = RingPrewarmTargetMs;
                                     }
