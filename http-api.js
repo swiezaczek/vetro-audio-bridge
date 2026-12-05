@@ -77,7 +77,7 @@ function createHttpServer(opts) {
     opts = opts || {};
     var host = opts.host || '127.0.0.1';
     var port = typeof opts.port === 'number' ? opts.port : DEFAULT_PORT;
-    var version = opts.version || '0.2.0-beta.1';
+    var version = opts.version || '0.2.0-beta.2';
     var mode = opts.mode || 'loopback';
     var displayHost = opts.displayHost || function () { return host; };
     var getConfig = opts.getConfig || function () { return {}; };

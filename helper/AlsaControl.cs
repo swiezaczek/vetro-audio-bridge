@@ -1340,6 +1340,7 @@ namespace VetroAudioBridge
                     "'earc out enable' 'arc out enable' 'arc out dev select' 'spdif out format' 'pass through out' 'all out mute' " +
                     "'hdmi in decoder' 'audio dec1 control' 'audio dec1 avsync' 'audio info dec1 buf total size' 'audio info dec1 buf free size' " +
                     "'audio dec1 playback rate' 'main out current pts' " +
+                    "'mch pcm output channel' 'main out source connect' 'dec1 out all lock state' 'connction main' 'dsp1 working state' 'mm out skip cnt' 'mm out repeat cnt' " +
                     "'dnse ai sound' 'dnse scene info' 'dnse auto vol' 'dnse auto volume level mode' 'ai ava enable' 'speaker out mute' 'symphony sound enable' 'wifi speaker connected' 'bt kernel out buffer enable'; do " +
                     "amixer -c $CARD cget \"name=$c\" 2>/dev/null || true; " +
                     "done; " +

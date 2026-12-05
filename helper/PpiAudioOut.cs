@@ -30,7 +30,10 @@ namespace VetroAudioBridge
         private int _lastStartRc;
         private int _openCount;
         private int _closeCount;
-        private uint _lastUnderrunCount;
+        private int _lastBufferedRc;
+        private uint _lastBufferedBytes;
+        private int _lastUnderrunRc;
+        private ulong _lastUnderrunCount;
 
         public int Channels => _channels;
         public int FrameBytes => _frameBytes;
@@ -64,6 +67,9 @@ namespace VetroAudioBridge
                     closeCount = _closeCount,
                     lastOpenRc = _lastOpenRc,
                     lastStartRc = _lastStartRc,
+                    lastBufferedRc = _lastBufferedRc,
+                    lastBufferedBytes = _lastBufferedBytes,
+                    lastUnderrunRc = _lastUnderrunRc,
                     lastUnderrunCount = _lastUnderrunCount
                 };
             }
@@ -107,6 +113,10 @@ namespace VetroAudioBridge
             _preStartFrames = Math.Min(MaxPreStartFrames, (long)Math.Max(3, (int)fragments - 2) * ChunkFrames);
             _writtenFrames = 0;
             _enobufsCount = 0;
+            _lastBufferedRc = 0;
+            _lastBufferedBytes = 0;
+            _lastUnderrunRc = 0;
+            _lastUnderrunCount = 0;
 
             int rc = NativeInterop.ppi_mm_audioout_format_create!(out _fmt);
             if (rc != 0) throw new InvalidOperationException("ppi_mm_audioout_format_create rc=" + rc);
@@ -243,7 +253,7 @@ namespace VetroAudioBridge
             }
         }
 
-        public (double bufferedMs, uint bufferedFrames, uint bufferedBytes, uint underruns, uint pcmLevel) QueryTelemetry()
+        public (double bufferedMs, uint bufferedFrames, uint bufferedBytes, ulong underruns, ulong pcmLevel) QueryTelemetry()
         {
             lock (_lock)
             {
@@ -251,12 +261,17 @@ namespace VetroAudioBridge
                 {
                     return (0, 0, 0, 0, 0);
                 }
-                NativeInterop.ppi_mm_audioout_get_buffered_frame_count!(_handle, out uint bfBytes);
-                NativeInterop.ppi_mm_audioout_get_underrun_count!(_handle, out uint ur);
-                _lastUnderrunCount = ur;
-                double ms = bfBytes * 1000.0 / ((double)SampleRate * _frameBytes);
-                uint frames = bfBytes / (uint)_frameBytes;
-                return (ms, frames, bfBytes, ur, 0);
+                int bfRc = NativeInterop.ppi_mm_audioout_get_buffered_frame_count!(_handle, out uint bfBytes);
+                int urRc = NativeInterop.ppi_mm_audioout_get_underrun_count!(_handle, out ulong ur);
+                _lastBufferedRc = bfRc;
+                uint effectiveBfBytes = bfRc == 0 ? bfBytes : 0u;
+                _lastBufferedBytes = effectiveBfBytes;
+                _lastUnderrunRc = urRc;
+                if (urRc == 0) _lastUnderrunCount = ur;
+                ulong effectiveUr = urRc == 0 ? ur : _lastUnderrunCount;
+                double ms = effectiveBfBytes * 1000.0 / ((double)SampleRate * _frameBytes);
+                uint frames = effectiveBfBytes / (uint)_frameBytes;
+                return (ms, frames, effectiveBfBytes, effectiveUr, 0UL);
             }
         }
 

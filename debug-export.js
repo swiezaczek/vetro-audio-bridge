@@ -51,6 +51,7 @@ function redactText(text) {
     if (text == null) return '';
     var s = String(text);
     if (!s) return '';
+    s = s.replace(/\x00/g, '');
     s = s.replace(/https?:\/\/[^\s\x22\x27<>]+/g, '[REDACTED_URL]');
     s = s.replace(/((?:authorization|cookie|set-cookie)\s*[:=]\s*)[^\r\n]+/gi, '$1[REDACTED]');
     s = s.replace(/([?&](?:token|key|apikey|api_key|auth|sig|signature|pass|password|secret)=)[^&\s\x22\x27]+/gi, '$1[REDACTED]');
@@ -102,7 +103,7 @@ function buildSystemSnapshotCommand() {
         'echo "===SEC:OS==="',
         'uname -a 2>/dev/null || true',
         'cat /etc/tizen-release 2>/dev/null || true',
-        'cat /proc/device-tree/model 2>/dev/null || true',
+        'tr -d "\\000" < /proc/device-tree/model 2>/dev/null || cat /proc/device-tree/model 2>/dev/null || true',
         'echo ""',
         'grep -iE "model|version|firmware|tizen|platform|board" /etc/info.ini /etc/version 2>/dev/null | grep -ivE "serial|duid|mac|key|pass" | head -n 40 || true',
         'echo "===SEC:DOTNET_LIBS==="',
@@ -131,6 +132,7 @@ function buildSystemSnapshotCommand() {
         'for n in $(amixer -c $CARD controls 2>/dev/null | grep -iE "earc|arc|spdif|hdmi|pass|dec1|main out|avsync|delay|latency|lip|pcm|mat|edid|caps|sound|speaker|optical|bt|wifi|remote|qsymphony|audio info|spdiftx|all out" | cut -d, -f1 | cut -d= -f2 | head -n 48); do',
         '  amixer -c $CARD cget numid=$n 2>/dev/null || true',
         'done',
+        'for c in "mch pcm output channel" "main out source connect" "dec1 out all lock state" "connction main" "dsp1 working state" "mm out skip cnt" "mm out repeat cnt" "main out current pts"; do amixer -c $CARD cget "name=$c" 2>/dev/null || true; done',
         'echo "===SEC:TV_DSP==="',
         'echo "spk=$(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null)"',
         'echo "auto_vol_vconf=$(vconftool get db/menu/user_set/auto_volume 2>/dev/null)"',

@@ -254,7 +254,7 @@ function run() {
     var packRes = pack.buildBundle(__dirname);
     var bundle = JSON.parse(fs.readFileSync(packRes.outFile, 'utf8'));
     pluginHost.checkBundle(bundle);
-    assert.strictEqual(bundle.manifest.version, '0.2.0-beta.1', 'bundle manifest version must be 0.2.0-beta.1');
+    assert.strictEqual(bundle.manifest.version, '0.2.0-beta.2', 'bundle manifest version must be 0.2.0-beta.2');
     assert.strictEqual(bundle.manifest.controlCenter && bundle.manifest.controlCenter.label, 'Sound mode', 'controlCenter label must be Sound mode');
     assert.ok(typeof bundle.files['tv-sound.js'] === 'string' && bundle.files['tv-sound.js'].length > 100, 'bundle must include tv-sound.js');
     assert.ok(packRes.fileCount <= 20, 'file count within limit');
@@ -656,7 +656,7 @@ function run() {
                 }
             });
             return plugin.start().then(function () {
-                assert.strictEqual(plugin.status().version, '0.2.0-beta.1');
+                assert.strictEqual(plugin.status().version, '0.2.0-beta.2');
                 assert.strictEqual(plugin.status().supportsCardVisibility, true);
                 assert.strictEqual(visEvents[visEvents.length - 1], false, 'smartCardMode=false hides card when idle on start');
                 assert.strictEqual(plugin.status().config.gainTrimDb, 0, 'default gainTrimDb is 0 dB (Standard)');
@@ -2164,6 +2164,15 @@ function run() {
                 assert.ok(redSample.indexOf('127.0.0.1') >= 0, 'loopback 127.0.0.1 must stay visible');
                 assert.ok(redSample.indexOf('aa:bb:cc:dd:ee:ff') < 0 && redSample.indexOf('XX:XX:XX:XX:XX:XX') >= 0);
                 assert.ok(redSample.indexOf('0123456789abcdef') < 0 && redSample.indexOf('/s/[REDACTED_TOKEN]/') >= 0);
+
+                assert.strictEqual(debugExport.redactText('Samsung DTV based on RoseM SoC\x00'), 'Samsung DTV based on RoseM SoC', 'redactText must strip NUL bytes');
+                var snapCmd = debugExport.buildSystemSnapshotCommand();
+                var rosemCtrls = ['mch pcm output channel', 'main out source connect', 'dec1 out all lock state', 'connction main', 'dsp1 working state', 'mm out skip cnt', 'mm out repeat cnt'];
+                for (var rcIdx = 0; rcIdx < rosemCtrls.length; rcIdx++) {
+                    assert.ok(snapCmd.indexOf(rosemCtrls[rcIdx]) >= 0, 'buildSystemSnapshotCommand must query ' + rosemCtrls[rcIdx]);
+                }
+                var nulReport = debugExport.formatAiReport({ system: { parsed: { OS: 'RoseM SoC\x00\nTizen 9' } } });
+                assert.strictEqual(nulReport.reportText.indexOf('\x00'), -1, 'formatAiReport must strip all NUL bytes');
 
                 var sampleDmesg = '[1234.500000] [DRM-DP]dp_plane_set_clonezoom_on\n[1234.500000] FirstFeed ok\n[1234.505880] MCH PCM Renderer Start\n[1235.100000] UnderFlw!!!\n[1235.200000] AV_SYNC(UNLOCK)';
                 var deltaMs = debugExport.extractFirstFeedToRendererMs(sampleDmesg);

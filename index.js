@@ -10,7 +10,7 @@ var ui = require('./ui.js');
 var debugExport = require('./debug-export.js');
 var tvSound = require('./tv-sound.js');
 
-var VERSION = '0.2.0-beta.1';
+var VERSION = '0.2.0-beta.2';
 var MAX_BODY = 16384;
 var DEBUG_TTL_MS = 4 * 3600 * 1000;
 

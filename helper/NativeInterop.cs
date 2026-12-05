@@ -394,8 +394,8 @@ namespace VetroAudioBridge
         public static AudioOutFlushDel? ppi_mm_audioout_flush;
         public static AudioOutCloseDel? ppi_mm_audioout_close;
         public static AudioOutGetUintDel? ppi_mm_audioout_get_buffered_frame_count;
-        public static AudioOutGetUintDel? ppi_mm_audioout_get_current_pcm_level;
-        public static AudioOutGetUintDel? ppi_mm_audioout_get_underrun_count;
+        public static AudioOutGetUlongDel? ppi_mm_audioout_get_current_pcm_level;
+        public static AudioOutGetUlongDel? ppi_mm_audioout_get_underrun_count;
         public static AudioOutGetUlongDel? ppi_mm_audioout_get_max_buffer_size;
 
         private static T? TryFn<T>(IntPtr lib, string name, List<string> missing) where T : Delegate
@@ -510,8 +510,8 @@ namespace VetroAudioBridge
                     ppi_mm_audioout_flush = TryFn<AudioOutFlushDel>(HAudioOut, "ppi_mm_audioout_flush", missing);
                     ppi_mm_audioout_close = TryFn<AudioOutCloseDel>(HAudioOut, "ppi_mm_audioout_close", missing);
                     ppi_mm_audioout_get_buffered_frame_count = TryFn<AudioOutGetUintDel>(HAudioOut, "ppi_mm_audioout_get_buffered_frame_count", missing);
-                    ppi_mm_audioout_get_current_pcm_level = TryFn<AudioOutGetUintDel>(HAudioOut, "ppi_mm_audioout_get_current_pcm_level", missing);
-                    ppi_mm_audioout_get_underrun_count = TryFn<AudioOutGetUintDel>(HAudioOut, "ppi_mm_audioout_get_underrun_count", missing);
+                    ppi_mm_audioout_get_current_pcm_level = TryFn<AudioOutGetUlongDel>(HAudioOut, "ppi_mm_audioout_get_current_pcm_level", missing);
+                    ppi_mm_audioout_get_underrun_count = TryFn<AudioOutGetUlongDel>(HAudioOut, "ppi_mm_audioout_get_underrun_count", missing);
                     ppi_mm_audioout_get_max_buffer_size = TryFn<AudioOutGetUlongDel>(HAudioOut, "ppi_mm_audioout_get_max_buffer_size", missing);
 
                     if (avcodec_register_all_55 != null)

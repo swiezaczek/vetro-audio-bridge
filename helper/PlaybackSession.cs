@@ -289,7 +289,7 @@ namespace VetroAudioBridge
         private int _pendingCompDist;
         private bool _needAlsaReassert = true;
         private long _pacedBaseFrames;
-        private uint _lastUnderruns;
+        private ulong _lastUnderruns;
         private long _settleStartTickMs;
         private int _activeControlOps;
         private volatile bool _preSeekActive;
@@ -318,7 +318,7 @@ namespace VetroAudioBridge
         private double _driftSumMs;
         private double _maxAbsDriftMs;
         private long _underrunIncreaseEvents;
-        private uint _lastObservedUnderruns;
+        private ulong _lastObservedUnderruns;
         private readonly int[] _chPeakAbs = new int[8];
         private long _peakSampledChunks;
         private long _nonZeroChunks;
