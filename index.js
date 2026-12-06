@@ -2,89 +2,96 @@
 
 var fs = require('fs');
 var os = require('os');
-var address = require('./address.js');
-var daemonLib = require('./daemon.js');
-var httpApi = require('./http-api.js');
+var path = require('path');
+var configLib = require('./config.js');
+var helperLib = require('./helper-manager.js');
+var ppWhitelist = require('./pp-whitelist.js');
+var wrtProfile = require('./wrt-profile.js');
 var ui = require('./ui.js');
 
-var VERSION = '0.1.0';
-var MAX_BODY = 4096;
+var VERSION = '1.0.0';
+var MAX_BODY = 16384;
+
+function readJsonBody(req, maxBytes) {
+    return new Promise(function (resolve, reject) {
+        var chunks = [];
+        var total = 0;
+        var done = false;
+        req.on('data', function (chunk) {
+            if (done) return;
+            total += chunk.length;
+            if (total > maxBytes) {
+                done = true;
+                reject(new Error('body too large'));
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', function () {
+            if (done) return;
+            done = true;
+            var raw = Buffer.concat(chunks).toString('utf8').replace(/^\s+|\s+$/g, '');
+            if (!raw) { resolve({}); return; }
+            try { resolve(JSON.parse(raw)); } catch (e) { reject(new Error('invalid JSON')); }
+        });
+        req.on('error', function (err) {
+            if (done) return;
+            done = true;
+            reject(err);
+        });
+    });
+}
+
+function delayMs(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+function expectedHelperFingerprint(cfg) {
+    return [
+        cfg.enabled ? 'true' : 'false',
+        Number(cfg.tvParityGainDb).toFixed(2),
+        Number(cfg.dialogBoostDb).toFixed(2),
+        cfg.extraDialog ? 'true' : 'false',
+        cfg.limiterEnabled ? 'true' : 'false',
+        cfg.nightMode ? 'true' : 'false',
+        cfg.earcDspMode,
+        cfg.outputMode,
+        cfg.tvDspGuardMode,
+        String(cfg.fastRenderingMs),
+        cfg.vodBufferTuning ? 'true' : 'false',
+        String(cfg.httpMaxRingBufferBytes),
+        Number(cfg.httpBufferingTimeSec).toFixed(2)
+    ].join('|');
+}
+
+function sendJson(res, code, obj) {
+    if (res.writableEnded || res.finished) return;
+    var body = JSON.stringify(obj);
+    res.writeHead(code, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store'
+    });
+    res.end(body);
+}
+
+function sendHtml(res, code, html) {
+    if (res.writableEnded || res.finished) return;
+    res.writeHead(code, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store'
+    });
+    res.end(html);
+}
 
 module.exports = function (ctx) {
     ctx = ctx || {};
-
-    function readConfig() {
-        var raw = null;
-        try {
-            if (ctx.config && typeof ctx.config.get === 'function') raw = ctx.config.get();
-        } catch (e) { raw = null; }
-        return raw && typeof raw === 'object' ? raw : {};
-    }
-
-    function writeConfig(patch) {
-        var cur = readConfig();
-        var next = {};
-        var keys = Object.keys(cur);
-        for (var i = 0; i < keys.length; i++) next[keys[i]] = cur[keys[i]];
-        var pKeys = Object.keys(patch || {});
-        for (var j = 0; j < pKeys.length; j++) next[pKeys[j]] = patch[pKeys[j]];
-        if (ctx.config && typeof ctx.config.set === 'function') {
-            try { ctx.config.set(next); } catch (e) { log('config save failed: ' + (e && e.message || e)); }
-        }
-        return next;
-    }
-
-    function readText(file) {
-        try { return fs.readFileSync(file, 'utf8'); } catch (e) { return ''; }
-    }
-
-    var cfg = readConfig();
-    var port = typeof cfg.port === 'number' && cfg.port % 1 === 0 && cfg.port >= 1024 && cfg.port < 65536
-        ? cfg.port : httpApi.DEFAULT_PORT;
-    var enabled = cfg.enabled !== false;
-    var mode = address.chooseMode(cfg.proxy, address.tizenMajor(readText('/etc/tizen-release')));
-    var bindHost = mode === 'lan' ? '0.0.0.0' : '127.0.0.1';
     var logs = [];
     var running = false;
     var lastError = null;
+    var lastHelperStatus = { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: null };
+    var lastHttpStatus = { mounted: false, isStock: true, ppAllowAllHttpApps: null };
+    var lastWrtStatus = { mounted: false, currentSha256: '', isStock: true };
     var queue = Promise.resolve();
-    var retryDelays = Array.isArray(ctx.platformRetryDelays)
-        ? ctx.platformRetryDelays
-        : [3000, 5000, 10000, 15000, 30000, 60000];
-    var platformRetryTimer = null;
-    var platformRetryAttempt = 0;
-
-    function clearPlatformRetry() {
-        if (platformRetryTimer) {
-            clearTimeout(platformRetryTimer);
-            platformRetryTimer = null;
-        }
-        platformRetryAttempt = 0;
-    }
-
-    function schedulePlatformRetry() {
-        if (!running || typeof daemon.needsPlatformRetry !== 'function' || !daemon.needsPlatformRetry()) return;
-        if (platformRetryTimer) return;
-        if (platformRetryAttempt >= retryDelays.length + 4) return;
-        var delayMs = retryDelays[Math.min(platformRetryAttempt, retryDelays.length - 1)];
-        platformRetryAttempt++;
-        platformRetryTimer = setTimeout(function () {
-            platformRetryTimer = null;
-            if (!running) return;
-            daemon.platformCheck().catch(function () {}).then(function () {
-                if (running && daemon.needsPlatformRetry()) {
-                    schedulePlatformRetry();
-                } else {
-                    clearPlatformRetry();
-                }
-            });
-        }, delayMs);
-        if (platformRetryTimer && platformRetryTimer.unref) platformRetryTimer.unref();
-    }
-
-    function displayHost() {
-        return mode === 'lan' ? (address.lanAddress(os.networkInterfaces()) || '127.0.0.1') : '127.0.0.1';
-    }
 
     function noop() {}
     function serial(fn) {
@@ -94,310 +101,566 @@ module.exports = function (ctx) {
     }
 
     function log(msg) {
-        logs.push(new Date().toISOString().slice(11, 19) + ' ' + msg);
+        var line = new Date().toISOString().slice(11, 19) + ' ' + String(msg);
+        logs.push(line);
         if (logs.length > 80) logs.shift();
     }
 
-    function normalizedConfig() {
-        var c = readConfig();
-        var outMode = c.outputMode === 'stereo-downmix' ? 'stereo-downmix' : 'auto-mch';
-        var avOffset = typeof c.avOffsetMs === 'number' && isFinite(c.avOffsetMs)
-            ? Math.max(-1000, Math.min(1000, Math.round(c.avOffsetMs))) : 0;
-        var gainTrim = typeof c.gainTrimDb === 'number' && isFinite(c.gainTrimDb)
-            ? Math.max(-10, Math.min(10, Math.round(c.gainTrimDb))) : 0;
-        var idleSec = typeof c.idleTimeoutSec === 'number' && isFinite(c.idleTimeoutSec)
-            ? Math.max(10, Math.min(3600, Math.round(c.idleTimeoutSec))) : 60;
-        return {
-            enabled: c.enabled !== false,
-            outputMode: outMode,
-            avOffsetMs: avOffset,
-            gainTrimDb: gainTrim,
-            idleTimeoutSec: idleSec,
-            port: port
-        };
+    function readRawConfig() {
+        try {
+            if (ctx.config && typeof ctx.config.get === 'function') {
+                return ctx.config.get();
+            }
+        } catch (e) {}
+        return {};
     }
 
-    var daemon = daemonLib.createDaemonManager({
-        ctx: ctx,
-        log: log,
-        getConfig: normalizedConfig
-    });
+    function getConfig() {
+        return configLib.normalize(readRawConfig());
+    }
 
-    var server = httpApi.createHttpServer({
-        version: VERSION,
-        host: bindHost,
-        displayHost: displayHost,
-        mode: mode,
-        port: port,
-        getConfig: normalizedConfig,
-        daemon: daemon,
+    function saveConfig(patch) {
+        var cur = getConfig();
+        var merged = {};
+        var ck = Object.keys(cur);
+        for (var i = 0; i < ck.length; i++) merged[ck[i]] = cur[ck[i]];
+        var pk = Object.keys(patch || {});
+        for (var j = 0; j < pk.length; j++) merged[pk[j]] = patch[pk[j]];
+        var next = configLib.normalize(merged);
+        if (ctx.config && typeof ctx.config.set === 'function') {
+            try { ctx.config.set(next); } catch (e) { log('config save error: ' + (e && e.message || e)); }
+        }
+        return next;
+    }
+
+    var helper = helperLib.createHelperManager({
+        pluginDir: ctx.dir || __dirname,
+        execute: ctx.execute,
         log: log
     });
 
-    function json(res, code, body) {
-        if (res.headersSent) return;
-        res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-        res.end(JSON.stringify(body));
-    }
-
-    function readJson(req, cb) {
-        var chunks = [];
-        var size = 0;
-        var done = false;
-        function finish(err, val) {
-            if (done) return;
-            done = true;
-            cb(err, val);
+    function execChecked(cmd, timeoutMs, label) {
+        if (typeof ctx.execute !== 'function') {
+            return Promise.reject(new Error('exec permission unavailable'));
         }
-        req.on('data', function (c) {
-            size += c.length;
-            if (size > MAX_BODY) {
-                try { req.destroy(); } catch (e) {}
-                finish(new Error('Request too large'));
-                return;
+        return ctx.execute(cmd, timeoutMs).then(function (r) {
+            if (r && r.timed_out) {
+                throw new Error((label || 'exec') + ' timed out');
             }
-            chunks.push(c);
+            if (r && typeof r.exit_code === 'number' && r.exit_code !== 0) {
+                var detail = String(r.stderr || r.stdout || '').replace(/\s+/g, ' ').trim();
+                throw new Error((label || 'exec') + ' failed (rc=' + r.exit_code + ')' + (detail ? ': ' + detail.slice(0, 160) : ''));
+            }
+            return r;
         });
-        req.on('end', function () {
-            var raw = chunks.length ? Buffer.concat(chunks).toString('utf8') : '{}';
-            try {
-                var parsed = JSON.parse(raw || '{}');
-                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                    finish(new Error('Invalid JSON object'));
-                    return;
+    }
+
+    function writeStageTemp(prefix, ext, source) {
+        var name = prefix + process.pid + '-' + Date.now() + ext;
+        var tmpPath = path.join(os.tmpdir(), name);
+        try {
+            fs.writeFileSync(tmpPath, source, 'utf8');
+            return tmpPath;
+        } catch (e) {
+            var fallback = path.join(ctx.dir || __dirname, name);
+            fs.writeFileSync(fallback, source, 'utf8');
+            return fallback;
+        }
+    }
+
+    function syncHttpRouting(enableRoute) {
+        if (typeof ctx.execute !== 'function') {
+            return Promise.resolve(lastHttpStatus);
+        }
+        if (!enableRoute) {
+            return execChecked(ppWhitelist.buildUninstallCommand(), 8000, 'ppWhitelistUninstall').then(function (r) {
+                lastHttpStatus = ppWhitelist.parseStatusOutput(r && r.stdout);
+                log('http routing off: mounted=' + lastHttpStatus.mounted + ' allowHttp=' + lastHttpStatus.ppAllowAllHttpApps);
+                return lastHttpStatus;
+            });
+        }
+        var readStockPromise;
+        if (ctx.ppStockWhitelistPath) {
+            readStockPromise = execChecked(ppWhitelist.buildStatusCommand(), 4000, 'ppWhitelistStatus').then(function (r) {
+                var st = ppWhitelist.parseStatusOutput(r && r.stdout);
+                if (st.mounted) {
+                    return execChecked(ppWhitelist.buildUninstallCommand(), 8000, 'ppWhitelistPreUnmount');
                 }
-                finish(null, parsed);
-            } catch (e) {
-                finish(new Error('Invalid JSON'));
-            }
-        });
-        req.on('error', function (err) { finish(err || new Error('Read error')); });
-    }
+                return r;
+            }).then(function () {
+                return fs.readFileSync(ctx.ppStockWhitelistPath, 'utf8');
+            });
+        } else {
+            readStockPromise = execChecked(ppWhitelist.buildReadStockCommand(), 8000, 'ppWhitelistReadStock').then(function (r) {
+                return ppWhitelist.extractMarkedJson(r && r.stdout);
+            });
+        }
 
-    function snapshot() {
-        var s = server.stats();
-        var d = daemon.getState();
-        s.running = running;
-        s.enabled = enabled;
-        s.mode = mode;
-        s.version = VERSION;
-        s.config = normalizedConfig();
-        s.daemonRunning = d.daemonRunning;
-        s.platformReport = d.platformReport;
-        s.activeSession = d.activeSession;
-        s.lastAlsa = d.lastAlsa;
-        s.lastError = lastError || d.lastError;
-        s.logs = logs.slice(-25);
-        return s;
-    }
+        function rollbackHttp(err) {
+            return ctx.execute(ppWhitelist.buildUninstallCommand(), 6000).then(function (ur) {
+                if (ur && ur.stdout) lastHttpStatus = ppWhitelist.parseStatusOutput(ur.stdout);
+                throw err;
+            }, function () {
+                throw err;
+            });
+        }
 
-    function setEnabledLive(nextEnabled) {
-        return serial(function () {
-            enabled = !!nextEnabled;
-            writeConfig({ enabled: enabled });
-            if (!running) {
-                lastError = null;
-                return Promise.resolve({ ok: true, status: snapshot() });
-            }
-            if (enabled) {
-                lastError = null;
-                return server.listen().then(function () {
-                    return { ok: true, status: snapshot() };
-                }, function (err) {
-                    lastError = err && err.message ? err.message : String(err);
-                    return { ok: false, error: lastError, status: snapshot() };
+        return readStockPromise.then(function (stockText) {
+            var transformed = ppWhitelist.transformWhitelistJson(stockText);
+            if (!transformed.originalAllowHttp) {
+                return execChecked(ppWhitelist.buildStatusCommand(), 4000, 'ppWhitelistStockStatus').then(function (r) {
+                    lastHttpStatus = ppWhitelist.parseStatusOutput(r && r.stdout);
+                    log('http routing already false in stock: mounted=' + lastHttpStatus.mounted);
+                    return lastHttpStatus;
                 });
             }
-            lastError = null;
-            return server.close().then(function () {
-                return daemon.stop();
+            var stageInput = writeStageTemp('.vab-pp-in-', '.ini', transformed.source);
+            return execChecked(ppWhitelist.buildInstallFromFileCommand(stageInput), 10000, 'ppWhitelistInstall').then(function (res) {
+                try { if (fs.existsSync(stageInput)) fs.unlinkSync(stageInput); } catch (e) {}
+                return res;
+            }, function (err) {
+                try { if (fs.existsSync(stageInput)) fs.unlinkSync(stageInput); } catch (e) {}
+                throw err;
             }).then(function () {
-                return { ok: true, status: snapshot() };
+                return execChecked(ppWhitelist.buildStatusCommand(), 4000, 'ppWhitelistPostStatus');
+            }).then(function (r) {
+                var st = ppWhitelist.parseStatusOutput(r && r.stdout);
+                if (!st.mounted || st.ppAllowAllHttpApps !== false) {
+                    throw new Error('ppWhitelist mount verification failed (mounted=' + st.mounted + ' allowHttp=' + st.ppAllowAllHttpApps + ')');
+                }
+                lastHttpStatus = st;
+                log('http routing on: mounted=' + lastHttpStatus.mounted + ' allowHttp=' + lastHttpStatus.ppAllowAllHttpApps);
+                return lastHttpStatus;
+            });
+        }).catch(rollbackHttp);
+    }
+
+    function syncWrtProfile(enableWrt) {
+        if (typeof ctx.execute !== 'function') {
+            return Promise.resolve(lastWrtStatus);
+        }
+        if (!enableWrt) {
+            return execChecked(wrtProfile.buildUninstallCommand(), 8000, 'wrtUninstall').then(function (r) {
+                lastWrtStatus = wrtProfile.parseStatusOutput(r && r.stdout);
+                log('wrt profile off: mounted=' + lastWrtStatus.mounted + ' stock=' + lastWrtStatus.isStock);
+                return lastWrtStatus;
+            });
+        }
+        // Read stock runtime.js (unmounting any previous bind mount first if needed), verify SHA-256 fail-closed, patch in Node, mount in PID 1
+        return execChecked(wrtProfile.buildStatusCommand(), 4000, 'wrtStatus').then(function (r) {
+            var st = wrtProfile.parseStatusOutput(r && r.stdout);
+            if (st.mounted) {
+                return execChecked(wrtProfile.buildUninstallCommand(), 8000, 'wrtPreUnmount');
+            }
+            return r;
+        }).then(function () {
+            var stockPath = ctx.wrtStockRuntimePath || wrtProfile.STOCK_RUNTIME_PATH;
+            var stockText = fs.readFileSync(stockPath, 'utf8');
+            var patched = wrtProfile.patchRuntimeSource(stockText);
+            var stageInput = writeStageTemp('.vab-wrt-in-', '.js', patched.source);
+            return execChecked(wrtProfile.buildInstallFromFileCommand(stageInput), 10000, 'wrtInstall').then(function (res) {
+                try { if (fs.existsSync(stageInput)) fs.unlinkSync(stageInput); } catch (e) {}
+                return res;
+            }, function (err) {
+                try { if (fs.existsSync(stageInput)) fs.unlinkSync(stageInput); } catch (e) {}
+                throw err;
+            });
+        }).then(function () {
+            return execChecked(wrtProfile.buildStatusCommand(), 4000, 'wrtPostStatus');
+        }).then(function (r) {
+            lastWrtStatus = wrtProfile.parseStatusOutput(r && r.stdout);
+            log('wrt profile on: mounted=' + lastWrtStatus.mounted);
+            return lastWrtStatus;
+        });
+    }
+
+    function refreshLiveStatus() {
+        if (typeof ctx.execute !== 'function') {
+            return Promise.resolve({
+                version: VERSION,
+                running: running,
+                config: getConfig(),
+                unitState: lastHelperStatus.unitState,
+                nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
+                nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
+                helper: lastHelperStatus.helper,
+                httpRouting: lastHttpStatus,
+                wrt: lastWrtStatus,
+                lastError: lastError,
+                logs: logs.slice()
+            });
+        }
+        return helper.readStatus().catch(function () {
+            return lastHelperStatus;
+        }).then(function (hs) {
+            lastHelperStatus = hs;
+            return ctx.execute(ppWhitelist.buildStatusCommand(), 4000).catch(function () {
+                return null;
+            });
+        }).then(function (pr) {
+            if (pr && pr.stdout) lastHttpStatus = ppWhitelist.parseStatusOutput(pr.stdout);
+            return ctx.execute(wrtProfile.buildStatusCommand(), 4000).catch(function () {
+                return null;
+            });
+        }).then(function (wr) {
+            if (wr && wr.stdout) lastWrtStatus = wrtProfile.parseStatusOutput(wr.stdout);
+            return {
+                version: VERSION,
+                running: running,
+                config: getConfig(),
+                unitState: lastHelperStatus.unitState,
+                nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
+                nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
+                helper: lastHelperStatus.helper,
+                httpRouting: lastHttpStatus,
+                wrt: lastWrtStatus,
+                lastError: lastError,
+                logs: logs.slice()
+            };
+        });
+    }
+
+    function applyConfigChange(patch) {
+        return serial(function () {
+            var prev = getConfig();
+            var next = saveConfig(patch);
+            lastError = null;
+            var watcherRestarted = false;
+            var p;
+            if (!next.enabled) {
+                // Keep 0 MB idle RAM when disabled and guarantee stock restoration without race
+                p = helper.stopUnitOnly().catch(function () {}).then(function () {
+                    return syncHttpRouting(false).catch(function (hErr) {
+                        log('http routing unmount error: ' + (hErr && hErr.message || hErr));
+                    });
+                }).then(function () {
+                    return helper.restoreNow();
+                });
+            } else {
+                p = helper.readStatus().catch(function () {
+                    return { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: null };
+                }).then(function (st) {
+                    lastHelperStatus = st;
+                    if (running && st.unitState !== 'active') {
+                        watcherRestarted = true;
+                        return helper.startWatcher(next);
+                    }
+                    return helper.writeHelperConfig(next);
+                }).then(function () {
+                    var prevWantHttp = Boolean(prev.enabled && prev.routeHttpToMuse);
+                    var nextWantHttp = Boolean(next.enabled && next.routeHttpToMuse);
+                    var needsHttpMount = nextWantHttp && !lastHttpStatus.mounted && lastHttpStatus.ppAllowAllHttpApps !== false;
+                    if (prevWantHttp !== nextWantHttp || watcherRestarted || needsHttpMount || (!nextWantHttp && lastHttpStatus.mounted)) {
+                        return syncHttpRouting(nextWantHttp).catch(function (hErr) {
+                            if (nextWantHttp) {
+                                saveConfig({ routeHttpToMuse: false });
+                            }
+                            throw hErr;
+                        });
+                    }
+                    return null;
+                });
+            }
+            if (prev.wrtDeviceProfile !== next.wrtDeviceProfile) {
+                p = p.then(function () {
+                    return syncWrtProfile(next.wrtDeviceProfile).catch(function (wErr) {
+                        if (next.wrtDeviceProfile) {
+                            saveConfig({ wrtDeviceProfile: false });
+                        }
+                        throw wErr;
+                    });
+                });
+            }
+            return p.then(function () {
+                log('config updated: enabled=' + next.enabled + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
+                var expectedFp = expectedHelperFingerprint(next);
+                function waitHelperSync(live, left) {
+                    if (!next.enabled || !running || typeof ctx.execute !== 'function' || left <= 0) {
+                        return live;
+                    }
+                    if (live.unitState !== 'active' || !live.helper || typeof live.helper.configFingerprint !== 'string' || live.helper.configFingerprint === expectedFp) {
+                        return live;
+                    }
+                    return delayMs(40).then(function () {
+                        return helper.readStatus().catch(function () { return lastHelperStatus; });
+                    }).then(function (hs) {
+                        lastHelperStatus = hs;
+                        live.unitState = hs.unitState;
+                        live.nativeAudioState = hs.nativeAudioState || 'inactive';
+                        live.nativeAudioConflict = Boolean(hs.nativeAudioConflict);
+                        live.helper = hs.helper;
+                        return waitHelperSync(live, left - 1);
+                    });
+                }
+                return refreshLiveStatus().then(function (live) {
+                    return waitHelperSync(live, 6);
+                });
+            }, function (err) {
+                lastError = String(err && err.message || err);
+                log('config apply error: ' + lastError);
+                throw err;
             });
         });
+    }
+
+    function bootRuntime() {
+        var cfg = getConfig();
+        var p;
+        if (cfg.enabled) {
+            p = helper.startWatcher(cfg).then(function () {
+                return syncHttpRouting(Boolean(cfg.routeHttpToMuse));
+            });
+        } else {
+            p = helper.stopUnitOnly().catch(function () {}).then(function () {
+                return syncHttpRouting(false).catch(function () {});
+            }).then(function () {
+                return helper.restoreNow().catch(function () {});
+            });
+        }
+        return p.then(function () {
+            if (cfg.wrtDeviceProfile) {
+                return syncWrtProfile(true);
+            }
+            return null;
+        }).then(function () {
+            lastError = null;
+            return refreshLiveStatus();
+        }, function (err) {
+            return refreshLiveStatus().catch(function () {}).then(function () {
+                throw err;
+            });
+        });
+    }
+
+    function start() {
+        return serial(function () {
+            running = true;
+            lastError = null;
+            log('starting Lossless Audio Bridge v' + VERSION);
+            return bootRuntime().catch(function (err) {
+                // Never leave an unhandled rejection when Vetro starts plugins before root agent connects;
+                // onAgent(true) will bring the watcher up as soon as the agent connects.
+                lastError = String(err && err.message || err);
+                log('start deferred/error: ' + lastError);
+                return { ok: false, error: lastError };
+            });
+        });
+    }
+
+    function onAgent(connected) {
+        if (!connected || !running) return;
+        serial(function () {
+            if (!running) return null;
+            return refreshLiveStatus().then(function (live) {
+                var cfg = getConfig();
+                var unitActive = live.unitState === 'active';
+                var needsWatcher = cfg.enabled ? !unitActive : unitActive;
+                var wantHttp = Boolean(cfg.enabled && cfg.routeHttpToMuse);
+                var httpSt = live.httpRouting || lastHttpStatus;
+                var needsHttp = wantHttp ? (!httpSt.mounted && httpSt.ppAllowAllHttpApps !== false) : Boolean(httpSt.mounted);
+                var wrtSt = live.wrt || lastWrtStatus;
+                var needsWrt = cfg.wrtDeviceProfile ? !wrtSt.mounted : Boolean(wrtSt.mounted);
+                if (!needsWatcher && !needsHttp && !needsWrt) {
+                    if (lastError) lastError = null;
+                    return null;
+                }
+                log('root agent connected — syncing runtime (watcher=' + needsWatcher + ' http=' + needsHttp + ' wrt=' + needsWrt + ')');
+                var step = Promise.resolve();
+                if (needsWatcher) {
+                    if (cfg.enabled) {
+                        step = step.then(function () { return helper.startWatcher(cfg); });
+                    } else {
+                        step = step.then(function () { return helper.stopUnitOnly().catch(function () {}); })
+                            .then(function () { return helper.restoreNow().catch(function () {}); });
+                    }
+                }
+                if (needsHttp || (needsWatcher && cfg.enabled)) {
+                    step = step.then(function () { return syncHttpRouting(wantHttp); });
+                }
+                if (needsWrt) {
+                    step = step.then(function () { return syncWrtProfile(Boolean(cfg.wrtDeviceProfile)); });
+                }
+                return step.then(function () {
+                    lastError = null;
+                    return refreshLiveStatus();
+                });
+            }).catch(function (err) {
+                lastError = String(err && err.message || err);
+                log('onAgent sync error: ' + lastError);
+            });
+        });
+    }
+
+    function stop() {
+        return serial(function () {
+            running = false;
+            log('stopping Lossless Audio Bridge — restoring stock...');
+            return syncWrtProfile(false).catch(function (e) {
+                log('wrt unmount error: ' + (e && e.message || e));
+            }).then(function () {
+                return syncHttpRouting(false).catch(function (e) {
+                    log('http routing unmount error: ' + (e && e.message || e));
+                });
+            }).then(function () {
+                return helper.stopAndCleanup();
+            }).then(function (rr) {
+                lastHelperStatus = { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: { state: 'restored-stock' } };
+                log('stopped cleanly: ' + JSON.stringify(rr || {}));
+            }, function (err) {
+                lastError = String(err && err.message || err);
+                log('stop error: ' + lastError);
+            });
+        });
+    }
+
+    function status() {
+        var cfg = getConfig();
+        var h = lastHelperStatus.helper || {};
+        return {
+            version: VERSION,
+            running: running,
+            state: h.state || lastHelperStatus.unitState || (running ? 'starting' : 'stopped'),
+            musePid: h.musePid || 0,
+            output: h.output || 'unknown',
+            effectiveDsp: Boolean(h.effectiveDsp),
+            outputMode: h.effectiveOutputMode || cfg.outputMode,
+            nightMode: cfg.nightMode,
+            extraDialog: cfg.extraDialog,
+            tvDspGuardState: h.tvDspGuardState || (cfg.enabled && cfg.tvDspGuardMode !== 'off' ? 'standby' : 'off'),
+            spdifFormat: h.spdifFormat || 'unknown',
+            passThrough: h.passThrough || 'unknown',
+            httpRouting: lastHttpStatus,
+            wrtMounted: Boolean(lastWrtStatus.mounted),
+            nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
+            liveDspSupported: true,
+            enabled: cfg.enabled,
+            lastError: lastError
+        };
+    }
+
+    function card() {
+        var cfg = getConfig();
+        var h = lastHelperStatus.helper || {};
+        var outputName = h.output || '';
+        var active = configLib.activePresetId(cfg, outputName);
+        var outModeLbl = (h.effectiveOutputMode || cfg.outputMode) === 'stereo-downmix' ? '2.0' : 'MCH';
+        var dspLbl = !cfg.enabled ? 'Stock' : (h.effectiveDsp ? ('F32LE ' + outModeLbl) : ('Bit-Exact ' + outModeLbl));
+        var note = outputName ? ('Output: ' + outputName + ' · ' + dspLbl) : 'Layer 0A · Live DSP';
+        return {
+            note: note,
+            choosable: true,
+            rows: [
+                { id: 'preset.cinema',      label: 'Cinema',             value: '+6 dB + Limiter',     ticked: active === 'preset.cinema' },
+                { id: 'preset.dialog',      label: 'Clear Dialog',       value: '+6 dB / FC +6 dB',    ticked: active === 'preset.dialog' },
+                { id: 'preset.night',       label: 'Night',              value: 'DNSE Night +3/+3 dB', ticked: active === 'preset.night' },
+                { id: 'preset.bitexact',    label: 'Bit-Exact',          value: '0 dB S24LE',          ticked: active === 'preset.bitexact' },
+                { id: 'preset.off',         label: 'Stock (Off)',        value: 'Restored',            ticked: active === 'preset.off' },
+                { id: 'toggle.extraDialog', label: 'Extra Dialog +3 dB', value: cfg.extraDialog ? 'On (+3 dB)' : 'Off', ticked: Boolean(cfg.extraDialog) }
+            ]
+        };
+    }
+
+    function cardSelect(rowId) {
+        var cfg = getConfig();
+        var h = lastHelperStatus.helper || {};
+        var outputName = h.output || '';
+        var ext = configLib.isExternalOutput(outputName);
+        var patch = null;
+        if (rowId === 'toggle.extraDialog') {
+            var nextExtra = !cfg.extraDialog;
+            patch = { extraDialog: nextExtra };
+            if (nextExtra) {
+                if (!cfg.enabled) patch.enabled = true;
+                if (!cfg.limiterEnabled && cfg.tvParityGainDb === 0 && cfg.dialogBoostDb === 0) {
+                    patch.limiterEnabled = true;
+                }
+                if (ext && cfg.earcDspMode === 'bit-exact') {
+                    patch.earcDspMode = 'keep-dsp';
+                }
+            }
+        } else {
+            patch = configLib.presetForId(rowId, { output: outputName });
+        }
+        if (!patch) return Promise.resolve({ ok: false, note: 'Unknown preset' });
+        return applyConfigChange(patch).then(function () {
+            return { ok: true, rows: card().rows };
+        }, function (err) {
+            return { ok: false, note: String(err && err.message || err).slice(0, 80) };
+        });
+    }
+
+    function route(req, res, sub) {
+        var cleanSub = String(sub || '').replace(/^\/+/, '').split('?')[0];
+        var method = String(req && req.method || 'GET').toUpperCase();
+
+        if (method === 'GET' && cleanSub === 'ui') {
+            sendHtml(res, 200, ui.renderPage(VERSION));
+            return true;
+        }
+        if (method === 'GET' && cleanSub === 'status') {
+            refreshLiveStatus().then(function (st) {
+                sendJson(res, 200, st);
+            }, function (err) {
+                sendJson(res, 500, { error: String(err && err.message || err) });
+            });
+            return true;
+        }
+        if (method === 'POST' && cleanSub === 'config') {
+            readJsonBody(req, MAX_BODY).then(function (body) {
+                return applyConfigChange(body);
+            }).then(function (st) {
+                sendJson(res, 200, st);
+            }, function (err) {
+                sendJson(res, 400, { error: String(err && err.message || err) });
+            });
+            return true;
+        }
+        if (method === 'POST' && cleanSub === 'verify') {
+            serial(function () {
+                return helper.verifyStock();
+            }).then(function (r) {
+                sendJson(res, 200, r);
+            }, function (err) {
+                sendJson(res, 500, { error: String(err && err.message || err) });
+            });
+            return true;
+        }
+        if (method === 'POST' && cleanSub === 'restore') {
+            serial(function () {
+                saveConfig({ enabled: false, wrtDeviceProfile: false });
+                // Stop watcher FIRST so --restore-only never races with the running watcher on /proc/<pid>/mem!
+                return helper.stopUnitOnly().catch(function () {}).then(function () {
+                    return syncWrtProfile(false).catch(function () {});
+                }).then(function () {
+                    return syncHttpRouting(false).catch(function () {});
+                }).then(function () {
+                    return helper.restoreNow();
+                }).then(function (rr) {
+                    lastHelperStatus = {
+                        unitState: 'inactive',
+                        nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
+                        nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
+                        helper: { state: 'restored-stock' }
+                    };
+                    return rr;
+                });
+            }).then(function (r) {
+                sendJson(res, 200, r);
+            }, function (err) {
+                sendJson(res, 500, { error: String(err && err.message || err) });
+            });
+            return true;
+        }
+        return false;
     }
 
     return {
-        start: function () {
-            running = true;
-            lastError = null;
-            cfg = readConfig();
-            enabled = cfg.enabled !== false;
-            return serial(function () {
-                if (!running) return Promise.resolve();
-                var listenP = enabled
-                    ? server.listen().catch(function (err) {
-                        lastError = err && err.message ? err.message : String(err);
-                        log('listen failed: ' + lastError);
-                    })
-                    : Promise.resolve();
-                return listenP.then(function () {
-                    if (!running) return Promise.resolve();
-                    // One-shot platform check on start (process exits immediately -> 0 MB RAM idle)
-                    return daemon.platformCheck().catch(function () {}).then(function () {
-                        if (running && typeof daemon.needsPlatformRetry === 'function' && daemon.needsPlatformRetry()) {
-                            schedulePlatformRetry();
-                        } else {
-                            clearPlatformRetry();
-                        }
-                    });
-                });
-            });
-        },
-
-        stop: function () {
-            running = false;
-            clearPlatformRetry();
-            return serial(function () {
-                return server.close().then(function () {
-                    return daemon.stop();
-                });
-            });
-        },
-
-        status: function () {
-            return snapshot();
-        },
-
-        card: function () {
-            var st = daemon.getState();
-            var cfgNow = normalizedConfig();
-            var ses = st.activeSession;
-            var statusVal = !enabled ? 'Disabled' : (ses && ses.track ? ('Active: ' + ses.track.codecName) : 'Ready (idle)');
-            var outVal = cfgNow.outputMode === 'stereo-downmix' ? 'Stereo Downmix' : 'Auto MCH 5.1/7.1';
-            var trim = cfgNow.gainTrimDb || 0;
-            var gainVal = trim === 0
-                ? '0 dB (Standard)'
-                : (trim === -10 ? '-10 dB (Bit-Exact)' : ((trim > 0 ? '+' : '') + trim + ' dB'));
-            var pr = st.platformReport;
-            return {
-                rows: [
-                    { id: 'toggle', label: 'Lossless Audio Bridge', value: statusVal, ticked: enabled },
-                    { id: 'output-mode', label: 'Output Mode', value: outVal, ticked: false },
-                    { id: 'pcm-gain', label: 'PCM Gain', value: gainVal, ticked: trim !== 0 },
-                    { id: 'restore-alsa', label: 'Restore TV Audio', value: 'Reset ALSA', ticked: false }
-                ],
-                note: pr && !pr.supported ? 'TV platform unsupported' : ('Port ' + port + ' | ' + mode),
-                choosable: true
-            };
-        },
-
-        cardSelect: function (rowId) {
-            if (rowId === 'toggle') {
-                return setEnabledLive(!enabled).then(function () { return {}; });
-            }
-            if (rowId === 'output-mode') {
-                var cur = normalizedConfig();
-                var nextMode = cur.outputMode === 'stereo-downmix' ? 'auto-mch' : 'stereo-downmix';
-                writeConfig({ outputMode: nextMode });
-                var d = daemon.getState();
-                if (d.daemonRunning && d.activeSession) {
-                    return daemon.request('POST', '/internal/session/config', {
-                        sessionId: d.activeSession.sessionId,
-                        outputMode: nextMode
-                    }, 3000).catch(function () {}).then(function () { return {}; });
-                }
-                return Promise.resolve({});
-            }
-            if (rowId === 'pcm-gain') {
-                var curCfg = normalizedConfig();
-                var presets = [0, 3, 6, -10, -6, -3];
-                var curTrim = curCfg.gainTrimDb || 0;
-                var idx = presets.indexOf(curTrim);
-                var nextTrim = idx >= 0 ? presets[(idx + 1) % presets.length] : 0;
-                writeConfig({ gainTrimDb: nextTrim });
-                var gd = daemon.getState();
-                if (gd.daemonRunning && gd.activeSession) {
-                    return daemon.request('POST', '/internal/session/config', {
-                        sessionId: gd.activeSession.sessionId,
-                        gainTrimDb: nextTrim
-                    }, 3000).catch(function () {}).then(function () { return {}; });
-                }
-                return Promise.resolve({});
-            }
-            if (rowId === 'restore-alsa') {
-                return daemon.restoreAlsa().then(function () { return {}; });
-            }
-            return Promise.resolve({});
-        },
-
-        route: function (req, res, sub) {
-            if ((sub === 'ui' || sub === '' || sub === '/') && req.method === 'GET') {
-                res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-                res.end(ui.PAGE);
-                return true;
-            }
-            if (sub === 'status' && req.method === 'GET') {
-                if (running && typeof daemon.needsPlatformRetry === 'function' && daemon.needsPlatformRetry() &&
-                    typeof daemon.maybeRetryPlatformCheck === 'function') {
-                    daemon.maybeRetryPlatformCheck(10000).catch(function () {});
-                }
-                Promise.all([
-                    daemon.refreshLiveTelemetry(),
-                    daemon.readAlsaStatus()
-                ]).then(function () {
-                    json(res, 200, snapshot());
-                }, function () {
-                    json(res, 200, snapshot());
-                });
-                return true;
-            }
-            if (sub === 'toggle' && req.method === 'POST') {
-                readJson(req, function (err, body) {
-                    if (err || typeof body.enabled !== 'boolean') {
-                        json(res, 400, { ok: false, error: err ? err.message : 'Send {"enabled": true|false}' });
-                        return;
-                    }
-                    setEnabledLive(body.enabled).then(function (r) {
-                        json(res, r.ok ? 200 : 500, r);
-                    });
-                });
-                return true;
-            }
-            if (sub === 'config' && req.method === 'POST') {
-                readJson(req, function (err, body) {
-                    if (err) {
-                        json(res, 400, { ok: false, error: err.message });
-                        return;
-                    }
-                    var patch = {};
-                    if (body.outputMode === 'auto-mch' || body.outputMode === 'stereo-downmix') patch.outputMode = body.outputMode;
-                    if (typeof body.avOffsetMs === 'number' && isFinite(body.avOffsetMs)) patch.avOffsetMs = Math.max(-1000, Math.min(1000, Math.round(body.avOffsetMs)));
-                    if (typeof body.gainTrimDb === 'number' && isFinite(body.gainTrimDb)) patch.gainTrimDb = Math.max(-10, Math.min(10, Math.round(body.gainTrimDb)));
-                    if (typeof body.idleTimeoutSec === 'number' && isFinite(body.idleTimeoutSec)) patch.idleTimeoutSec = Math.max(10, Math.min(3600, Math.round(body.idleTimeoutSec)));
-                    writeConfig(patch);
-                    var st = daemon.getState();
-                    var fwd = (st.daemonRunning && st.activeSession)
-                        ? daemon.request('POST', '/internal/session/config', {
-                            sessionId: st.activeSession.sessionId,
-                            outputMode: patch.outputMode,
-                            avOffsetMs: patch.avOffsetMs,
-                            gainTrimDb: patch.gainTrimDb
-                        }, 3000).catch(function () {})
-                        : Promise.resolve();
-                    fwd.then(function () {
-                        json(res, 200, { ok: true, status: snapshot() });
-                    });
-                });
-                return true;
-            }
-            if (sub === 'platform-check' && req.method === 'POST') {
-                daemon.platformCheck().then(function (rep) {
-                    json(res, 200, { ok: Boolean(rep && rep.supported), supported: Boolean(rep && rep.supported), report: rep, status: snapshot() });
-                }, function (e) {
-                    json(res, 500, { ok: false, error: e && e.message ? e.message : String(e) });
-                });
-                return true;
-            }
-            if (sub === 'restore-alsa' && req.method === 'POST') {
-                daemon.restoreAlsa().then(function (al) {
-                    json(res, 200, { ok: true, alsa: al, status: snapshot() });
-                }, function (e) {
-                    json(res, 500, { ok: false, error: e && e.message ? e.message : String(e) });
-                });
-                return true;
-            }
-            return false;
-        }
+        start: start,
+        stop: stop,
+        onAgent: onAgent,
+        status: status,
+        route: route,
+        card: card,
+        cardSelect: cardSelect
     };
 };

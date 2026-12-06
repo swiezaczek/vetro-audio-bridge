@@ -3,17 +3,10 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net6.0</TargetFramework>
     <AssemblyName>audio-bridge</AssemblyName>
-    <UseAppHost>false</UseAppHost>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <ImplicitUsings>false</ImplicitUsings>
-    <EnableNETAnalyzers>false</EnableNETAnalyzers>
-    <CheckEolTargetFramework>false</CheckEolTargetFramework>
-    <NuGetAudit>false</NuGetAudit>
-    <Deterministic>true</Deterministic>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
-    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
-    <Optimize>true</Optimize>
   </PropertyGroup>
 </Project>

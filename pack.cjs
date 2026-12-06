@@ -15,7 +15,15 @@ try {
     pluginHost = null;
 }
 
-var PLUGIN_FILES = ['index.js', 'address.js', 'alsa.js', 'daemon.js', 'http-api.js', 'ui.js', 'audio-bridge.dll.gz.b64'];
+var PLUGIN_FILES = [
+    'index.js',
+    'config.js',
+    'helper-manager.js',
+    'pp-whitelist.js',
+    'wrt-profile.js',
+    'ui.js',
+    'audio-bridge.dll.gz.b64'
+];
 
 function resolveDotnetExe() {
     if (process.env.DOTNET_EXE) return process.env.DOTNET_EXE;
@@ -38,7 +46,12 @@ function buildHelper(rootDir) {
     var gzBuf = zlib.gzipSync(dllBuf, { level: 9 });
     var b64 = gzBuf.toString('base64') + '\n';
     fs.writeFileSync(path.join(rootDir, 'audio-bridge.dll.gz.b64'), b64, 'utf8');
-    return { dllBytes: dllBuf.length, gzBytes: gzBuf.length, b64Bytes: Buffer.byteLength(b64, 'utf8') };
+    return {
+        dllPath: dllPath,
+        dllBytes: dllBuf.length,
+        gzBytes: gzBuf.length,
+        b64Bytes: Buffer.byteLength(b64, 'utf8')
+    };
 }
 
 function buildBundle(rootDir, opts) {
@@ -103,5 +116,6 @@ if (require.main === module) {
 module.exports = {
     buildBundle: buildBundle,
     buildHelper: buildHelper,
+    resolveDotnetExe: resolveDotnetExe,
     PLUGIN_FILES: PLUGIN_FILES
 };

@@ -1,0 +1,826 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+
+namespace AudioBridge;
+
+public sealed record RxpVerifyEntry(string Library, int Bytes, string DiskSha256, string MemSha256, bool Match);
+
+public sealed record PatchApplyResult(
+    bool Ok,
+    bool OtaBlocked,
+    int MusePid,
+    int AppliedCount,
+    bool AlreadyPatched,
+    bool MmpcmPatched,
+    string Message);
+
+public sealed record PatchMmpcmResult(
+    bool Ok,
+    bool OtaBlocked,
+    bool Mapped,
+    int AppliedCount,
+    string Message);
+
+public sealed record PatchRestoreResult(
+    bool Ok,
+    int MusePid,
+    int RestoredCount,
+    int TotalCount,
+    string Message);
+
+public static unsafe class MusePatcher
+{
+    public static readonly object PatchLock = new();
+
+    private const int O_RDWR = 2;
+    private const int O_RDONLY = 0;
+    private const int EINTR = 4;
+    private const uint IN_OPEN = 0x00000020;
+    private const short POLLIN = 0x0001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PollFd
+    {
+        public int fd;
+        public short events;
+        public short revents;
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int open(string path, int flags);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int close(int fd);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern IntPtr pread64(int fd, byte* buf, IntPtr count, long offset);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern IntPtr pwrite64(int fd, byte* buf, IntPtr count, long offset);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern IntPtr read(int fd, byte* buf, IntPtr count);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int inotify_init1(int flags);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int inotify_add_watch(int fd, string pathname, uint mask);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int poll(ref PollFd fds, uint nfds, int timeoutMs);
+
+    public sealed class FileOpenMonitor : IDisposable
+    {
+        private int _fd = -1;
+        public bool IsActive => _fd >= 0;
+
+        public FileOpenMonitor(string path)
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            try
+            {
+                int fd = inotify_init1(0);
+                if (fd >= 0)
+                {
+                    int wd = inotify_add_watch(fd, path, IN_OPEN);
+                    if (wd >= 0)
+                    {
+                        _fd = fd;
+                        return;
+                    }
+                    close(fd);
+                }
+            }
+            catch { }
+        }
+
+        public bool WaitForOpen(int timeoutMs)
+        {
+            if (_fd < 0)
+            {
+                Thread.Sleep(Math.Min(timeoutMs, 10));
+                return false;
+            }
+            var pfd = new PollFd { fd = _fd, events = POLLIN, revents = 0 };
+            int r = poll(ref pfd, 1, timeoutMs);
+            if (r > 0 && (pfd.revents & POLLIN) != 0)
+            {
+                byte* buf = stackalloc byte[256];
+                read(_fd, buf, (IntPtr)256);
+                return true;
+            }
+            return false;
+        }
+
+        public void Dispose()
+        {
+            if (_fd >= 0)
+            {
+                try { close(_fd); } catch { }
+                _fd = -1;
+            }
+        }
+    }
+
+    public sealed record RxpMapping(uint Start, uint End, uint FileOffset, string Path);
+
+    public static int FindMuseServerPid()
+    {
+        try
+        {
+            foreach (var dir in Directory.EnumerateDirectories("/proc"))
+            {
+                string name = Path.GetFileName(dir);
+                if (!int.TryParse(name, out int pid) || pid <= 1) continue;
+                try
+                {
+                    string comm = File.ReadAllText(Path.Combine(dir, "comm")).Trim();
+                    if (comm == "muse-server") return pid;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return 0;
+    }
+
+    public static long ReadProcessStartTime(int pid)
+    {
+        if (pid <= 1) return -1;
+        try
+        {
+            string stat = File.ReadAllText($"/proc/{pid}/stat");
+            int rparen = stat.LastIndexOf(')');
+            if (rparen < 0 || rparen + 2 >= stat.Length) return -1;
+            string[] fields = stat.Substring(rparen + 2).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            // After ')', field 0 is state (field 3), so field 22 (starttime) is index 19
+            if (fields.Length > 19 && long.TryParse(fields[19], out long ticks))
+                return ticks;
+        }
+        catch { }
+        return -1;
+    }
+
+    public static RxpMapping? FindRxpMapping(int pid, string libSubstr)
+    {
+        try
+        {
+            foreach (var line in File.ReadAllLines($"/proc/{pid}/maps"))
+            {
+                if (!line.Contains("r-xp") || !line.Contains(libSubstr)) continue;
+                string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 6) continue;
+                int dash = parts[0].IndexOf('-');
+                if (dash <= 0) continue;
+                uint start = Convert.ToUInt32(parts[0].Substring(0, dash), 16);
+                uint end = Convert.ToUInt32(parts[0].Substring(dash + 1), 16);
+                uint fileOff = Convert.ToUInt32(parts[2], 16);
+                return new RxpMapping(start, end, fileOff, parts[^1]);
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    public static string Sha256File(string path)
+    {
+        using var fs = File.OpenRead(path);
+        using var sha = SHA256.Create();
+        return Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
+    }
+
+    public static (bool Ok, string Detail) VerifyFirmwareDiskBaselines()
+    {
+        var checks = new (string Path, string Expected)[]
+        {
+            (Trampoline.LIB_MMF,   Trampoline.EXPECTED_MMF_FILE_SHA256),
+            (Trampoline.LIB_FF,    Trampoline.EXPECTED_FF_FILE_SHA256),
+            (Trampoline.LIB_OMX,   Trampoline.EXPECTED_OMX_FILE_SHA256),
+            (Trampoline.LIB_MMPCM, Trampoline.EXPECTED_MMPCM_FILE_SHA256),
+        };
+        foreach (var (path, expected) in checks)
+        {
+            if (!File.Exists(path))
+                return (false, $"missing:{path}");
+            string actual = Sha256File(path);
+            if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+                return (false, $"ota-mismatch:{Path.GetFileName(path)} got={actual.Substring(0, 12)} exp={expected.Substring(0, 12)}");
+        }
+        return (true, "verified");
+    }
+
+    public static (bool Ok, string Detail) VerifyMmpcmDiskBaseline()
+    {
+        if (!File.Exists(Trampoline.LIB_MMPCM))
+            return (false, $"missing:{Trampoline.LIB_MMPCM}");
+        string actual = Sha256File(Trampoline.LIB_MMPCM);
+        if (!string.Equals(actual, Trampoline.EXPECTED_MMPCM_FILE_SHA256, StringComparison.OrdinalIgnoreCase))
+            return (false, $"ota-mismatch:libgstmmpcmsink.so got={actual.Substring(0, 12)} exp={Trampoline.EXPECTED_MMPCM_FILE_SHA256.Substring(0, 12)}");
+        return (true, "verified");
+    }
+
+    private static bool ReadMem(int fd, uint addr, byte[] buf)
+    {
+        int total = 0;
+        fixed (byte* p = buf)
+        {
+            while (total < buf.Length)
+            {
+                long n = pread64(fd, p + total, (IntPtr)(buf.Length - total), (long)addr + total).ToInt64();
+                if (n < 0)
+                {
+                    if (Marshal.GetLastWin32Error() == EINTR) continue;
+                    return false;
+                }
+                if (n == 0) return false;
+                total += (int)n;
+            }
+        }
+        return true;
+    }
+
+    private static bool WriteMem(int fd, uint addr, byte[] buf)
+    {
+        int total = 0;
+        fixed (byte* p = buf)
+        {
+            while (total < buf.Length)
+            {
+                long n = pwrite64(fd, p + total, (IntPtr)(buf.Length - total), (long)addr + total).ToInt64();
+                if (n < 0)
+                {
+                    if (Marshal.GetLastWin32Error() == EINTR) continue;
+                    return false;
+                }
+                if (n == 0) return false;
+                total += (int)n;
+            }
+        }
+        return true;
+    }
+
+    public static bool ResolveMuseSymbols(int musePid, out MuseSymbols? syms, out string err)
+    {
+        syms = null;
+        err = "";
+        try
+        {
+            const string gstSub = "libgstreamer-1.0.so";
+            const string gstPath = "/usr/lib/libgstreamer-1.0.so.0";
+            const string glibSub = "libglib-2.0.so";
+            const string glibPath = "/usr/lib/libglib-2.0.so.0";
+
+            var resolved = new MuseSymbols(
+                FnSetArg:        ResolveOne(musePid, gstSub,  gstPath,  "gst_util_set_object_arg"),
+                FnStrdup:        ResolveOne(musePid, glibSub, glibPath, "g_strdup"),
+                FnFree:          ResolveOne(musePid, glibSub, glibPath, "g_free"),
+                FnUsleep:        ResolveOne(musePid, glibSub, glibPath, "g_usleep"),
+                FnGetStaticPad:  ResolveOne(musePid, gstSub,  gstPath,  "gst_element_get_static_pad"),
+                FnAddProbe:      ResolveOne(musePid, gstSub,  gstPath,  "gst_pad_add_probe"),
+                FnObjUnref:      ResolveOne(musePid, gstSub,  gstPath,  "gst_object_unref"),
+                FnGetCurrCaps:   ResolveOne(musePid, gstSub,  gstPath,  "gst_pad_get_current_caps"),
+                FnCapsGetStruct: ResolveOne(musePid, gstSub,  gstPath,  "gst_caps_get_structure"),
+                FnStructGetInt:  ResolveOne(musePid, gstSub,  gstPath,  "gst_structure_get_int"),
+                FnMiniObjUnref:  ResolveOne(musePid, gstSub,  gstPath,  "gst_mini_object_unref"),
+                FnMalloc0:       ResolveOne(musePid, glibSub, glibPath, "g_malloc0")
+            );
+            if (resolved.FnSetArg == 0 || resolved.FnStrdup == 0 || resolved.FnFree == 0 || resolved.FnUsleep == 0 ||
+                resolved.FnGetStaticPad == 0 || resolved.FnAddProbe == 0 || resolved.FnObjUnref == 0 ||
+                resolved.FnGetCurrCaps == 0 || resolved.FnCapsGetStruct == 0 || resolved.FnStructGetInt == 0 ||
+                resolved.FnMiniObjUnref == 0 || resolved.FnMalloc0 == 0)
+            {
+                err = "symbol-resolve-zero";
+                return false;
+            }
+            syms = resolved;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            err = $"symbol-resolve-error:{ex.Message}";
+            return false;
+        }
+    }
+
+    private static uint ResolveOne(int musePid, string libSubstr, string libPath, string symName)
+    {
+        IntPtr h = NativeLibrary.Load(libPath);
+        IntPtr sym = NativeLibrary.GetExport(h, symName);
+        var selfMap = FindRxpMapping(Environment.ProcessId, libSubstr)
+            ?? throw new InvalidOperationException($"self map missing for {libSubstr}");
+        var museMap = FindRxpMapping(musePid, libSubstr)
+            ?? throw new InvalidOperationException($"muse map missing for {libSubstr}");
+        uint symAddr = unchecked((uint)sym.ToInt64());
+        uint offset = unchecked(symAddr - selfMap.Start);
+        return unchecked(museMap.Start + offset);
+    }
+
+    public static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms)
+    {
+        lock (PatchLock)
+        {
+            return ApplyAllUnlocked(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms);
+        }
+    }
+
+    private static PatchApplyResult ApplyAllUnlocked(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms)
+    {
+        mmfBase = hdrMuseAddr = 0;
+        syms = null;
+
+        // 1. Fail-closed OTA check before touching /proc/<pid>/mem
+        var fw = VerifyFirmwareDiskBaselines();
+        if (!fw.Ok)
+            return new PatchApplyResult(false, true, musePid, 0, false, false, fw.Detail);
+
+        var mmfMap   = FindRxpMapping(musePid, "libmmfplayer.so.0.0.0");
+        var ffMap    = FindRxpMapping(musePid, "libgstffmpeg.so");
+        var mmpcmMap = FindRxpMapping(musePid, "libgstmmpcmsink.so");
+        if (mmfMap == null || ffMap == null)
+            return new PatchApplyResult(false, false, musePid, 0, false, false, "muse-maps-missing");
+
+        if (!ResolveMuseSymbols(musePid, out syms, out string symErr) || syms == null)
+            return new PatchApplyResult(false, false, musePid, 0, false, false, symErr);
+
+        mmfBase        = mmfMap.Start - mmfMap.FileOffset;
+        uint ffBase    = ffMap.Start  - ffMap.FileOffset;
+        uint mmpcmBase = mmpcmMap != null ? (mmpcmMap.Start - mmpcmMap.FileOffset) : 0u;
+        hdrMuseAddr = mmfBase + Trampoline.OFF_HDR;
+
+        var patches = Trampoline.BuildCodePatches();
+        byte[] initHdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, hdrSeq: 2u);
+        byte[] initRegion = Trampoline.BuildInitRegion(initHdr);
+
+        int fd = open($"/proc/{musePid}/mem", O_RDWR);
+        if (fd < 0)
+            return new PatchApplyResult(false, false, musePid, 0, false, false, $"open-mem-failed:errno={Marshal.GetLastWin32Error()}");
+
+        try
+        {
+            // 2. Atomic pre-check of 0-xref region + mmpcm cave + ALL mapped code sites BEFORE writing a single byte
+            byte[] curRegion = new byte[Trampoline.REGION_LEN];
+            if (!ReadMem(fd, mmfBase + Trampoline.OFF_3B_CODE, curRegion))
+                return new PatchApplyResult(false, false, musePid, 0, false, false, "read-0xref-failed");
+
+            bool regionIsStock = curRegion.All(b => b == 0);
+            int code3aOff       = (int)(Trampoline.OFF_3A_CODE - Trampoline.OFF_3B_CODE);
+            int waitMmpcmOff    = (int)(Trampoline.OFF_WAIT_MMPCM_CODE - Trampoline.OFF_3B_CODE);
+            int iniOff          = (int)(Trampoline.OFF_INI_CODE - Trampoline.OFF_3B_CODE);
+            int trackCapOff     = (int)(Trampoline.OFF_TRACKCAP_CODE - Trampoline.OFF_3B_CODE);
+            int trackInfoCapOff = (int)(Trampoline.OFF_TRACKINFOCAP_CODE - Trampoline.OFF_3B_CODE);
+            int attachProbeOff  = (int)(Trampoline.OFF_ATTACH_PROBE_CODE - Trampoline.OFF_3B_CODE);
+            int setArgDupOff    = (int)(Trampoline.OFF_SETARGDUP_CODE - Trampoline.OFF_3B_CODE);
+            int probeOff        = (int)(Trampoline.OFF_PROBE_CODE - Trampoline.OFF_3B_CODE);
+
+            bool regionIsOurs =
+                curRegion.AsSpan(0, Trampoline.Code3B.Length).SequenceEqual(Trampoline.Code3B) &&
+                curRegion.AsSpan(code3aOff, Trampoline.Code3A.Length).SequenceEqual(Trampoline.Code3A) &&
+                curRegion.AsSpan(waitMmpcmOff, Trampoline.CodeWaitMmpcm.Length).SequenceEqual(Trampoline.CodeWaitMmpcm) &&
+                curRegion.AsSpan(iniOff, Trampoline.CodeIni.Length).SequenceEqual(Trampoline.CodeIni) &&
+                curRegion.AsSpan(trackCapOff, Trampoline.CodeTrackCap.Length).SequenceEqual(Trampoline.CodeTrackCap) &&
+                curRegion.AsSpan(trackInfoCapOff, Trampoline.CodeTrackInfoCap.Length).SequenceEqual(Trampoline.CodeTrackInfoCap) &&
+                curRegion.AsSpan(setArgDupOff, Trampoline.CodeSetArgDup.Length).SequenceEqual(Trampoline.CodeSetArgDup) &&
+                curRegion.AsSpan(attachProbeOff, Trampoline.AttachProbe.Length).SequenceEqual(Trampoline.AttachProbe) &&
+                curRegion.AsSpan(probeOff, Trampoline.CodeProbe.Length).SequenceEqual(Trampoline.CodeProbe);
+
+            if (!regionIsStock && !regionIsOurs)
+                return new PatchApplyResult(false, true, musePid, 0, false, false, "0xref-region-unexpected-bytes");
+
+            bool mmpcmCaveIsStock = false;
+            bool mmpcmCaveIsOurs = false;
+            if (mmpcmMap != null)
+            {
+                byte[] curMmpcmCave = new byte[Trampoline.MmpcmCave.Length];
+                if (!ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, curMmpcmCave))
+                    return new PatchApplyResult(false, false, musePid, 0, false, false, "read-mmpcm-cave-failed");
+                mmpcmCaveIsStock = IsZeroSlice(curMmpcmCave, 0, curMmpcmCave.Length);
+                mmpcmCaveIsOurs  = curMmpcmCave.SequenceEqual(Trampoline.MmpcmCave);
+                if (!mmpcmCaveIsStock && !mmpcmCaveIsOurs)
+                    return new PatchApplyResult(false, true, musePid, 0, false, false, "mmpcm-cave-unexpected-bytes");
+            }
+
+            int stockCount = 0, patchedCount = 0, activeCount = 0;
+            bool[] needsWrite = new bool[patches.Count];
+            bool[] skipPatch  = new bool[patches.Count];
+            bool hasPatchedMmpcmCallSite = false;
+            for (int i = 0; i < patches.Count; i++)
+            {
+                var p = patches[i];
+                if (p.TargetLib == Trampoline.LIB_MMPCM && mmpcmMap == null)
+                {
+                    skipPatch[i] = true;
+                    continue;
+                }
+                activeCount++;
+                uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
+                              : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : mmfBase);
+                byte[] cur = new byte[p.Expected.Length];
+                if (!ReadMem(fd, baseAddr + p.FileOffset, cur))
+                    return new PatchApplyResult(false, false, musePid, 0, false, false, $"read-fail:{p.Label}");
+                if (cur.SequenceEqual(p.Expected)) { stockCount++; needsWrite[i] = true; }
+                else if (cur.SequenceEqual(p.Replacement))
+                {
+                    patchedCount++;
+                    needsWrite[i] = false;
+                    if (p.TargetLib == Trampoline.LIB_MMPCM && p.Label != "mmpcm_alloc_ringbuf")
+                        hasPatchedMmpcmCallSite = true;
+                }
+                else
+                    return new PatchApplyResult(false, true, musePid, 0, false, false,
+                        $"sig-mismatch:{p.Label}:got={Convert.ToHexString(cur.Take(8).ToArray())}");
+            }
+
+            if (mmpcmMap != null && mmpcmCaveIsStock && hasPatchedMmpcmCallSite)
+                return new PatchApplyResult(false, true, musePid, 0, false, false, "mmpcm-hook-without-cave");
+
+            bool alreadyAllPatched = regionIsOurs && patchedCount == activeCount && stockCount == 0;
+
+            // 3. Safe apply order:
+            //    - If all trampoline stubs are already installed (watcher restart/reattach), ONLY refresh HDR via 3-step seqlock
+            //      so we never rewrite live executing instructions on SMP ARMv7.
+            //    - Otherwise write 0-xref code+HDR FIRST, then libgstmmpcmsink cave (if mapped), then core patches, then hooks LAST.
+            if (regionIsOurs)
+            {
+                if (!WriteHdrSeqlock(fd, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null))
+                    return new PatchApplyResult(false, false, musePid, 0, false, false, "write-hdr-seqlock-failed");
+            }
+            else
+            {
+                if (!WriteMem(fd, mmfBase + Trampoline.OFF_3B_CODE, initRegion))
+                    return new PatchApplyResult(false, false, musePid, 0, false, false, "write-0xref-failed");
+            }
+
+            if (mmpcmMap != null && mmpcmCaveIsStock)
+            {
+                if (!WriteMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, Trampoline.MmpcmCave))
+                {
+                    try { RestoreToStock(musePid); } catch { }
+                    return new PatchApplyResult(false, false, musePid, 0, false, false, "write-mmpcm-cave-failed");
+                }
+            }
+
+            int applied = 0;
+            for (int i = 0; i < patches.Count; i++)
+            {
+                if (skipPatch[i]) continue;
+                var p = patches[i];
+                if (!needsWrite[i])
+                {
+                    applied++;
+                    continue;
+                }
+                uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
+                              : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : mmfBase);
+                if (!WriteMem(fd, baseAddr + p.FileOffset, p.Replacement))
+                {
+                    // Best-effort rollback on partial failure so muse-server is never left half-patched
+                    try { RestoreToStock(musePid); } catch { }
+                    return new PatchApplyResult(false, false, musePid, applied, false, false, $"write-fail:{p.Label}");
+                }
+                applied++;
+            }
+
+            bool mmpcmPatched = mmpcmMap != null;
+            string statusMsg = alreadyAllPatched
+                ? (mmpcmPatched ? "reattached-and-refreshed" : "reattached-awaiting-mmpcm")
+                : (mmpcmPatched ? "applied-all" : "applied-core-awaiting-mmpcm");
+            return new PatchApplyResult(true, false, musePid, applied, alreadyAllPatched, mmpcmPatched, statusMsg);
+        }
+        finally
+        {
+            close(fd);
+        }
+    }
+
+    private static bool WriteHdrSeqlock(int fd, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady)
+    {
+        byte[] seqBytes = new byte[4];
+        if (!ReadMem(fd, hdrMuseAddr + 0x8cu, seqBytes)) return false;
+        uint curSeq = BitConverter.ToUInt32(seqBytes, 0);
+        if ((curSeq & 1u) != 0) curSeq++;
+        uint oddSeq = curSeq + 1u;
+        uint evenSeq = curSeq + 2u;
+
+        byte[] mmpcmBytes = new byte[4];
+        bool curMmpcm = ReadMem(fd, hdrMuseAddr + 0x54u, mmpcmBytes) && BitConverter.ToUInt32(mmpcmBytes, 0) != 0;
+
+        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq);
+
+        // 3-step seqlock:
+        //   1) odd seq+1 -> signals readers (CodeProbe / Code3B) that a write is in progress
+        //   2) full HDR payload + StringPool while keeping hdrSeq == odd seq+1
+        //   3) even seq+2 -> publishes consistent snapshot atomically
+        if (!WriteMem(fd, hdrMuseAddr + 0x8cu, BitConverter.GetBytes(oddSeq))) return false;
+        if (!WriteMem(fd, hdrMuseAddr, hdr)) return false;
+        if (!WriteMem(fd, hdrMuseAddr + 0x8cu, BitConverter.GetBytes(evenSeq))) return false;
+        return true;
+    }
+
+    public static PatchMmpcmResult ApplyMmpcmIfMapped(int musePid, uint hdrMuseAddr = 0)
+    {
+        lock (PatchLock)
+        {
+            if (musePid <= 1)
+                return new PatchMmpcmResult(false, false, false, 0, "muse-server-not-running");
+
+            var mmpcmMap = FindRxpMapping(musePid, "libgstmmpcmsink.so");
+            if (mmpcmMap == null)
+                return new PatchMmpcmResult(true, false, false, 0, "mmpcm-not-mapped");
+
+            var fw = VerifyMmpcmDiskBaseline();
+            if (!fw.Ok)
+                return new PatchMmpcmResult(false, true, true, 0, fw.Detail);
+
+            uint mmpcmBase = mmpcmMap.Start - mmpcmMap.FileOffset;
+            var mmpcmPatches = Trampoline.BuildCodePatches().Where(p => p.TargetLib == Trampoline.LIB_MMPCM).ToList();
+
+            int fd = open($"/proc/{musePid}/mem", O_RDWR);
+            if (fd < 0)
+                return new PatchMmpcmResult(false, false, true, 0, $"open-mem-failed:errno={Marshal.GetLastWin32Error()}");
+
+            try
+            {
+                byte[] curCave = new byte[Trampoline.MmpcmCave.Length];
+                if (!ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, curCave))
+                    return new PatchMmpcmResult(false, false, true, 0, "read-mmpcm-cave-failed");
+                bool caveIsStock = IsZeroSlice(curCave, 0, curCave.Length);
+                bool caveIsOurs  = curCave.SequenceEqual(Trampoline.MmpcmCave);
+                if (!caveIsStock && !caveIsOurs)
+                    return new PatchMmpcmResult(false, true, true, 0, "mmpcm-cave-unexpected-bytes");
+
+                bool[] needsWrite = new bool[mmpcmPatches.Count];
+                int patchedCount = 0;
+                bool hasPatchedCallSite = false;
+                for (int i = 0; i < mmpcmPatches.Count; i++)
+                {
+                    var p = mmpcmPatches[i];
+                    byte[] cur = new byte[p.Expected.Length];
+                    if (!ReadMem(fd, mmpcmBase + p.FileOffset, cur))
+                        return new PatchMmpcmResult(false, false, true, 0, $"read-fail:{p.Label}");
+                    if (cur.SequenceEqual(p.Expected)) { needsWrite[i] = true; }
+                    else if (cur.SequenceEqual(p.Replacement))
+                    {
+                        needsWrite[i] = false;
+                        patchedCount++;
+                        if (p.Label != "mmpcm_alloc_ringbuf") hasPatchedCallSite = true;
+                    }
+                    else
+                        return new PatchMmpcmResult(false, true, true, 0,
+                            $"sig-mismatch:{p.Label}:got={Convert.ToHexString(cur.Take(8).ToArray())}");
+                }
+
+                if (caveIsStock && hasPatchedCallSite)
+                    return new PatchMmpcmResult(false, true, true, 0, "mmpcm-hook-without-cave");
+
+                if (caveIsStock && !WriteMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, Trampoline.MmpcmCave))
+                    return new PatchMmpcmResult(false, false, true, 0, "write-mmpcm-cave-failed");
+
+                int applied = 0;
+                for (int i = 0; i < mmpcmPatches.Count; i++)
+                {
+                    var p = mmpcmPatches[i];
+                    if (!needsWrite[i])
+                    {
+                        applied++;
+                        continue;
+                    }
+                    if (!WriteMem(fd, mmpcmBase + p.FileOffset, p.Replacement))
+                    {
+                        try { RestoreMmpcmOnly(fd, mmpcmBase, mmpcmPatches); } catch { }
+                        return new PatchMmpcmResult(false, false, true, applied, $"write-fail:{p.Label}");
+                    }
+                    applied++;
+                }
+
+                if (hdrMuseAddr != 0)
+                    WriteMem(fd, hdrMuseAddr + 0x54u, BitConverter.GetBytes(1u));
+
+                return new PatchMmpcmResult(true, false, true, applied,
+                    patchedCount == mmpcmPatches.Count ? "mmpcm-already-patched" : "mmpcm-applied");
+            }
+            finally
+            {
+                close(fd);
+            }
+        }
+    }
+
+    private static int RestoreMmpcmOnly(int fd, uint mmpcmBase, List<PatchDef> mmpcmPatches)
+    {
+        int ok = 0;
+        for (int i = mmpcmPatches.Count - 1; i >= 0; i--)
+        {
+            var p = mmpcmPatches[i];
+            byte[] stock = ReadDiskBytes(p.TargetLib, p.FileOffset, p.Expected.Length) ?? p.Expected;
+            byte[] cur = new byte[stock.Length];
+            if (ReadMem(fd, mmpcmBase + p.FileOffset, cur) && cur.SequenceEqual(stock))
+            {
+                ok++;
+                continue;
+            }
+            if (WriteMem(fd, mmpcmBase + p.FileOffset, stock))
+            {
+                byte[] rb = new byte[stock.Length];
+                if (ReadMem(fd, mmpcmBase + p.FileOffset, rb) && rb.SequenceEqual(stock))
+                    ok++;
+            }
+        }
+        Thread.Sleep(50);
+        byte[] stockCave = ReadDiskBytes(Trampoline.LIB_MMPCM, Trampoline.OFF_MMPCM_CAVE, Trampoline.MmpcmCave.Length)
+            ?? new byte[Trampoline.MmpcmCave.Length];
+        byte[] curCave = new byte[stockCave.Length];
+        if (ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, curCave) && curCave.SequenceEqual(stockCave))
+        {
+            ok++;
+        }
+        else if (WriteMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, stockCave))
+        {
+            byte[] rb = new byte[stockCave.Length];
+            if (ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, rb) && rb.SequenceEqual(stockCave))
+                ok++;
+        }
+        return ok;
+    }
+
+    public static bool UpdateLiveHdr(int musePid, uint mmfBase, uint hdrMuseAddr, MuseSymbols? syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady = true)
+    {
+        if (musePid <= 1 || mmfBase == 0 || hdrMuseAddr == 0 || syms == null) return false;
+        lock (PatchLock)
+        {
+            int fd = open($"/proc/{musePid}/mem", O_RDWR);
+            if (fd < 0) return false;
+            try
+            {
+                return WriteHdrSeqlock(fd, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady);
+            }
+            finally
+            {
+                close(fd);
+            }
+        }
+    }
+
+    public static PatchRestoreResult RestoreToStock(int musePid)
+    {
+        lock (PatchLock)
+        {
+            return RestoreToStockUnlocked(musePid);
+        }
+    }
+
+    private static PatchRestoreResult RestoreToStockUnlocked(int musePid)
+    {
+        if (musePid <= 1)
+            return new PatchRestoreResult(true, 0, 0, 0, "muse-server-not-running");
+
+        var mmfMap   = FindRxpMapping(musePid, "libmmfplayer.so.0.0.0");
+        var ffMap    = FindRxpMapping(musePid, "libgstffmpeg.so");
+        var mmpcmMap = FindRxpMapping(musePid, "libgstmmpcmsink.so");
+        if (mmfMap == null || ffMap == null)
+            return new PatchRestoreResult(false, musePid, 0, 0, "muse-maps-missing");
+
+        uint mmfBase   = mmfMap.Start - mmfMap.FileOffset;
+        uint ffBase    = ffMap.Start  - ffMap.FileOffset;
+        uint mmpcmBase = mmpcmMap != null ? (mmpcmMap.Start - mmpcmMap.FileOffset) : 0u;
+
+        var patches = Trampoline.BuildCodePatches();
+        int activePatchCount = patches.Count(p => p.TargetLib != Trampoline.LIB_MMPCM || mmpcmMap != null);
+        int total = activePatchCount + 1 + (mmpcmMap != null ? 1 : 0);
+
+        int fd = open($"/proc/{musePid}/mem", O_RDWR);
+        if (fd < 0)
+            return new PatchRestoreResult(false, musePid, 0, total, $"open-mem-failed:errno={Marshal.GetLastWin32Error()}");
+
+        try
+        {
+            int ok = 0;
+            // Restore in REVERSE order: unhook mmpcm & trampoline branch hooks FIRST, then restore core patches.
+            // Skip WriteMem when memory already matches stock (avoids dirtying clean pages with COW).
+            for (int i = patches.Count - 1; i >= 0; i--)
+            {
+                var p = patches[i];
+                if (p.TargetLib == Trampoline.LIB_MMPCM && mmpcmMap == null)
+                    continue;
+                uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
+                              : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : mmfBase);
+                byte[] stock = ReadDiskBytes(p.TargetLib, p.FileOffset, p.Expected.Length) ?? p.Expected;
+                byte[] cur = new byte[stock.Length];
+                if (ReadMem(fd, baseAddr + p.FileOffset, cur) && cur.SequenceEqual(stock))
+                {
+                    ok++;
+                    continue;
+                }
+                if (WriteMem(fd, baseAddr + p.FileOffset, stock))
+                {
+                    byte[] rb = new byte[stock.Length];
+                    if (ReadMem(fd, baseAddr + p.FileOffset, rb) && rb.SequenceEqual(stock))
+                        ok++;
+                }
+            }
+
+            // Brief drain before zeroing trampoline & mmpcm cave regions
+            Thread.Sleep(50);
+
+            byte[] stockRegion = ReadDiskBytes(Trampoline.LIB_MMF, Trampoline.OFF_3B_CODE, Trampoline.REGION_LEN)
+                ?? new byte[Trampoline.REGION_LEN];
+            byte[] curReg = new byte[stockRegion.Length];
+            if (ReadMem(fd, mmfBase + Trampoline.OFF_3B_CODE, curReg) && curReg.SequenceEqual(stockRegion))
+            {
+                ok++;
+            }
+            else if (WriteMem(fd, mmfBase + Trampoline.OFF_3B_CODE, stockRegion))
+            {
+                byte[] rb = new byte[stockRegion.Length];
+                if (ReadMem(fd, mmfBase + Trampoline.OFF_3B_CODE, rb) && rb.SequenceEqual(stockRegion))
+                    ok++;
+            }
+
+            if (mmpcmMap != null)
+            {
+                byte[] stockCave = ReadDiskBytes(Trampoline.LIB_MMPCM, Trampoline.OFF_MMPCM_CAVE, Trampoline.MmpcmCave.Length)
+                    ?? new byte[Trampoline.MmpcmCave.Length];
+                byte[] curCave = new byte[stockCave.Length];
+                if (ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, curCave) && curCave.SequenceEqual(stockCave))
+                {
+                    ok++;
+                }
+                else if (WriteMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, stockCave))
+                {
+                    byte[] rb = new byte[stockCave.Length];
+                    if (ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, rb) && rb.SequenceEqual(stockCave))
+                        ok++;
+                }
+            }
+
+            return new PatchRestoreResult(ok == total, musePid, ok, total,
+                ok == total ? "restored-100%-verified" : $"partial-restore:{ok}/{total}");
+        }
+        finally
+        {
+            close(fd);
+        }
+    }
+
+    public static List<RxpVerifyEntry> VerifyStockRxp(int musePid)
+    {
+        var results = new List<RxpVerifyEntry>();
+        var libs = new (string Path, string Sub, int Len)[]
+        {
+            (Trampoline.LIB_MMF,   "libmmfplayer.so.0.0.0", Trampoline.MMF_RXP_BYTES),
+            (Trampoline.LIB_FF,    "libgstffmpeg.so",       Trampoline.FF_RXP_BYTES),
+            (Trampoline.LIB_OMX,   "libgstomx.so",          Trampoline.OMX_RXP_BYTES),
+            (Trampoline.LIB_MMPCM, "libgstmmpcmsink.so",    Trampoline.MMPCM_RXP_BYTES),
+        };
+        int fd = open($"/proc/{musePid}/mem", O_RDONLY);
+        if (fd < 0) return results;
+        try
+        {
+            foreach (var (path, sub, expectedLen) in libs)
+            {
+                var map = FindRxpMapping(musePid, sub);
+                if (map == null) continue;
+                int len = (int)Math.Min((long)(map.End - map.Start), expectedLen);
+                byte[] memBuf = new byte[len];
+                byte[] diskBuf = ReadDiskBytes(path, map.FileOffset, len) ?? Array.Empty<byte>();
+                if (!ReadMem(fd, map.Start, memBuf) || diskBuf.Length != len) continue;
+                string diskH = Convert.ToHexString(SHA256.HashData(diskBuf)).ToLowerInvariant();
+                string memH = Convert.ToHexString(SHA256.HashData(memBuf)).ToLowerInvariant();
+                results.Add(new RxpVerifyEntry(path, len, diskH, memH, diskH == memH));
+            }
+        }
+        finally
+        {
+            close(fd);
+        }
+        return results;
+    }
+
+    private static bool IsZeroSlice(byte[] buf, int offset, int length)
+    {
+        for (int i = 0; i < length; i++)
+        {
+            if (buf[offset + i] != 0) return false;
+        }
+        return true;
+    }
+
+    private static byte[]? ReadDiskBytes(string path, uint offset, int len)
+    {
+        try
+        {
+            using var fs = File.OpenRead(path);
+            fs.Seek(offset, SeekOrigin.Begin);
+            byte[] buf = new byte[len];
+            int total = 0;
+            while (total < len)
+            {
+                int n = fs.Read(buf, total, len - total);
+                if (n <= 0) return null;
+                total += n;
+            }
+            return buf;
+        }
+        catch { return null; }
+    }
+}
