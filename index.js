@@ -49,6 +49,8 @@ function delayMs(ms) {
 function expectedHelperFingerprint(cfg) {
     return [
         cfg.enabled ? 'true' : 'false',
+        cfg.soundMode,
+        cfg.cinemaStyle,
         Number(cfg.tvParityGainDb).toFixed(2),
         Number(cfg.dialogBoostDb).toFixed(2),
         cfg.extraDialog ? 'true' : 'false',
@@ -60,7 +62,9 @@ function expectedHelperFingerprint(cfg) {
         String(cfg.fastRenderingMs),
         cfg.vodBufferTuning ? 'true' : 'false',
         String(cfg.httpMaxRingBufferBytes),
-        Number(cfg.httpBufferingTimeSec).toFixed(2)
+        Number(cfg.httpBufferingTimeSec).toFixed(2),
+        cfg.ac3DialogBoost ? 'true' : 'false',
+        cfg.eac3DialogBoost ? 'true' : 'false'
     ].join('|');
 }
 
@@ -120,12 +124,23 @@ module.exports = function (ctx) {
     }
 
     function saveConfig(patch) {
+        patch = patch && typeof patch === 'object' ? patch : {};
         var cur = getConfig();
         var merged = {};
         var ck = Object.keys(cur);
         for (var i = 0; i < ck.length; i++) merged[ck[i]] = cur[ck[i]];
-        var pk = Object.keys(patch || {});
+        var pk = Object.keys(patch);
         for (var j = 0; j < pk.length; j++) merged[pk[j]] = patch[pk[j]];
+        // Keep soundMode and nightMode synchronized when caller patches only one of them
+        if (patch.soundMode === undefined && patch.nightMode !== undefined) {
+            if (patch.nightMode === true) {
+                merged.soundMode = 'night';
+            } else if (cur.soundMode === 'night') {
+                merged.soundMode = 'cinema';
+            }
+        } else if (patch.soundMode !== undefined && patch.nightMode === undefined) {
+            merged.nightMode = patch.soundMode === 'night';
+        }
         var next = configLib.normalize(merged);
         if (ctx.config && typeof ctx.config.set === 'function') {
             try { ctx.config.set(next); } catch (e) { log('config save error: ' + (e && e.message || e)); }
@@ -372,7 +387,7 @@ module.exports = function (ctx) {
                 });
             }
             return p.then(function () {
-                log('config updated: enabled=' + next.enabled + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
+                log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
                 var expectedFp = expectedHelperFingerprint(next);
                 function waitHelperSync(live, left) {
                     if (!next.enabled || !running || typeof ctx.execute !== 'function' || left <= 0) {
@@ -381,7 +396,7 @@ module.exports = function (ctx) {
                     if (live.unitState !== 'active' || !live.helper || typeof live.helper.configFingerprint !== 'string' || live.helper.configFingerprint === expectedFp) {
                         return live;
                     }
-                    return delayMs(40).then(function () {
+                    return delayMs(100).then(function () {
                         return helper.readStatus().catch(function () { return lastHelperStatus; });
                     }).then(function (hs) {
                         lastHelperStatus = hs;
@@ -393,7 +408,7 @@ module.exports = function (ctx) {
                     });
                 }
                 return refreshLiveStatus().then(function (live) {
-                    return waitHelperSync(live, 6);
+                    return waitHelperSync(live, 12);
                 });
             }, function (err) {
                 lastError = String(err && err.message || err);
@@ -513,20 +528,123 @@ module.exports = function (ctx) {
         });
     }
 
+    // Bug Fix #3: read fresh /tmp/vetro-audio-bridge/status.json (0644 + SMACK "_") directly instead of stale cached lastHelperStatus.helper
+    function readFreshHelper() {
+        var statusPath = ctx.statusPath || helperLib.STATUS_PATH;
+        try {
+            if (statusPath && fs.existsSync(statusPath)) {
+                var raw = fs.readFileSync(statusPath, 'utf8');
+                if (raw) {
+                    var parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object') return parsed;
+                }
+            }
+        } catch (e) {}
+        return lastHelperStatus.helper || {};
+    }
+
+    function formatOutputLabel(outputName) {
+        var s = String(outputName || '').toLowerCase();
+        if (s === 'tv-speakers') return 'TV Speakers';
+        if (s === 'earc') return 'eARC';
+        if (s === 'arc') return 'ARC';
+        if (s === 'hdmi') return 'HDMI';
+        if (s === 'optical') return 'Optical';
+        if (s === 'bluetooth') return 'Bluetooth';
+        if (s === 'symphony') return 'Q-Symphony';
+        if (s === 'wifi-speaker') return 'Wi-Fi';
+        if (s === 'sound-share') return 'SoundShare';
+        if (s === 'headphones') return 'Headphones';
+        if (s === 'line-out') return 'Line Out';
+        if (s === 'usb-headset') return 'USB Audio';
+        if (s === 'auracast') return 'Auracast';
+        return outputName ? String(outputName) : 'TV';
+    }
+
+    function formatShortOutput(outputName) {
+        var s = String(outputName || '').toLowerCase();
+        if (s === 'tv-speakers') return 'TV';
+        if (s === 'earc') return 'eARC';
+        if (s === 'arc') return 'ARC';
+        if (s === 'hdmi') return 'HDMI';
+        if (s === 'optical') return 'Optical';
+        if (s === 'bluetooth') return 'BT';
+        if (s === 'symphony') return 'Q-Sym';
+        if (s === 'wifi-speaker') return 'Wi-Fi';
+        if (s === 'sound-share') return 'Share';
+        if (s === 'headphones') return 'HP';
+        if (s === 'line-out') return 'Line';
+        if (s === 'usb-headset') return 'USB';
+        if (s === 'auracast') return 'Aura';
+        return 'TV';
+    }
+
+    function isDigitalPassThroughOutput(outputName) {
+        var s = String(outputName || '').toLowerCase();
+        return s === 'earc' || s === 'arc' || s === 'hdmi' || s === 'optical' || s === 'symphony';
+    }
+
+    function isAtmosCapableCodec(cUp) {
+        return cUp === 'EAC3' || cUp === 'MAT' || cUp === 'AC4' || cUp === 'TRUEHD';
+    }
+
+    function formatShortStream(activePath, codec, atmosPresent) {
+        if (!activePath || activePath === 'idle') return '';
+        var cRaw = String(codec || '').replace(/^\s+|\s+$/g, '');
+        var cUp = cRaw.toUpperCase();
+        if (atmosPresent && activePath !== 'sw-mmpcmsink' && isAtmosCapableCodec(cUp)) return 'Dolby Atmos';
+        if (cUp === 'EAC3') return 'DD+';
+        if (cUp === 'AC3') return 'Dolby';
+        if (cUp === 'TRUEHD') return 'TrueHD';
+        if (cUp === 'DTS' || cUp === 'DTS LBR') return 'DTS';
+        if (cUp === 'AAC' || cUp === 'HEAAC LTP') return 'AAC';
+        if (cUp === 'OPUS') return 'Opus';
+        if (cUp === 'MPEG') return 'MPEG';
+        if (cUp === 'MAT') return 'MAT';
+        if (cUp === 'AC4') return 'AC-4';
+        if (cUp === 'MCH PCM' || cUp === 'LPCM' || cUp === 'PCM') {
+            return activePath === 'sw-mmpcmsink' ? 'Lossless' : 'PCM';
+        }
+        if (!cUp || cUp === 'UNKNOWN' || cUp === 'NONE' || cUp === '0' || cUp === 'IAMF') {
+            if (activePath === 'sw-mmpcmsink') return 'Lossless';
+            if (activePath === 'plusplayer') return 'Streaming';
+            if (activePath === 'hw-mmaudiosink') return 'TV Audio';
+            return '';
+        }
+        return cRaw;
+    }
+
     function status() {
         var cfg = getConfig();
-        var h = lastHelperStatus.helper || {};
+        var h = readFreshHelper();
         return {
             version: VERSION,
             running: running,
             state: h.state || lastHelperStatus.unitState || (running ? 'starting' : 'stopped'),
             musePid: h.musePid || 0,
             output: h.output || 'unknown',
+            activePath: h.activePath || (h.mmpcmActive ? 'sw-mmpcmsink' : 'idle'),
+            dec0Locked: Boolean(h.dec0Locked),
+            dec0Codec: h.dec0Codec || 'unknown',
+            atmosPresent: Boolean(h.atmosPresent),
+            swChannels: h.swChannels != null ? h.swChannels : null,
+            soundMode: cfg.soundMode,
+            cinemaStyle: cfg.cinemaStyle,
             effectiveDsp: Boolean(h.effectiveDsp),
             outputMode: h.effectiveOutputMode || cfg.outputMode,
             nightMode: cfg.nightMode,
+            nightAutoVolActive: Boolean(h.nightAutoVolActive),
             extraDialog: cfg.extraDialog,
-            tvDspGuardState: h.tvDspGuardState || (cfg.enabled && cfg.tvDspGuardMode !== 'off' ? 'standby' : 'off'),
+            tvDspGuardMode: cfg.tvDspGuardMode,
+            tvDspGuardState: h.tvDspGuardState || (cfg.enabled && cfg.soundMode !== 'original' && cfg.tvDspGuardMode !== 'off' ? 'standby' : 'off'),
+            tvEqActive: Boolean(h.tvEqActive),
+            tvEqBands: h.tvEqBands || null,
+            tv3dActive: Boolean(h.tv3dActive),
+            tvAutoVolActive: Boolean(h.tvAutoVolActive),
+            tvAiBoostActive: Boolean(h.tvAiBoostActive),
+            alsaAutoVol: h.alsaAutoVol != null ? h.alsaAutoVol : null,
+            alsaSoundMode: h.alsaSoundMode != null ? h.alsaSoundMode : null,
+            tvDspGuardEvents: Array.isArray(h.tvDspGuardEvents) ? h.tvDspGuardEvents : [],
             spdifFormat: h.spdifFormat || 'unknown',
             passThrough: h.passThrough || 'unknown',
             httpRouting: lastHttpStatus,
@@ -534,56 +652,92 @@ module.exports = function (ctx) {
             nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
             liveDspSupported: true,
             enabled: cfg.enabled,
+            ac3DialogBoost: cfg.ac3DialogBoost,
+            effectiveForceSwAc3: Boolean(h.effectiveForceSwAc3),
+            eac3DialogBoost: cfg.eac3DialogBoost,
+            effectiveForceSwEac3: Boolean(h.effectiveForceSwEac3),
             lastError: lastError
         };
     }
 
     function card() {
         var cfg = getConfig();
-        var h = lastHelperStatus.helper || {};
+        var h = readFreshHelper();
         var outputName = h.output || '';
-        var active = configLib.activePresetId(cfg, outputName);
-        var outModeLbl = (h.effectiveOutputMode || cfg.outputMode) === 'stereo-downmix' ? '2.0' : 'MCH';
-        var dspLbl = !cfg.enabled ? 'Stock' : (h.effectiveDsp ? ('F32LE ' + outModeLbl) : ('Bit-Exact ' + outModeLbl));
-        var note = outputName ? ('Output: ' + outputName + ' · ' + dspLbl) : 'Layer 0A · Live DSP';
+        var ext = configLib.isExternalOutput(outputName);
+        var rawPt = String(h.passThrough || '').toLowerCase() === 'on' || String(h.passThrough || '') === '1';
+        var isPt = rawPt && isDigitalPassThroughOutput(outputName);
+        var activePath = h.activePath || (h.mmpcmActive ? 'sw-mmpcmsink' : 'idle');
+        var isHwOrPp = activePath === 'hw-mmaudiosink' || activePath === 'plusplayer';
+        var active = configLib.activePresetId(cfg);
+        var outShort = formatShortOutput(outputName);
+
+        if (!cfg.enabled) {
+            return {
+                note: 'Open Web UI',
+                choosable: false,
+                rows: [
+                    { id: 'status.off', label: 'Engine Off', value: '', ticked: false }
+                ]
+            };
+        }
+
+        if (ext && isPt) {
+            return {
+                note: (outShort + ' · Pass-Through').slice(0, 22),
+                choosable: false,
+                rows: [
+                    { id: 'status.pt', label: 'Pass-Through', value: 'Bitstream', ticked: true }
+                ]
+            };
+        }
+
+        var streamShort = formatShortStream(activePath, h.dec0Codec, h.atmosPresent);
+        var note;
+        if (ext && isHwOrPp) {
+            note = (outShort + ' · TV App').slice(0, 22);
+        } else if (streamShort) {
+            note = (outShort + ' · ' + streamShort).slice(0, 22);
+        } else {
+            note = formatOutputLabel(outputName).slice(0, 22);
+        }
+
+        var cinemaVal = cfg.cinemaStyle === 'spatial-smooth' ? 'Smooth'
+            : (cfg.cinemaStyle === 'amplify-3d' ? 'Loud'
+            : (cfg.cinemaStyle === '3d-surround' ? '3D'
+            : (cfg.cinemaStyle === 'living-room' ? 'Warm'
+            : (cfg.cinemaStyle === 'pure' ? 'Pure' : ''))));
+
+        var rows = [
+            { id: 'preset.cinema',    label: 'Cinema',           value: cinemaVal, ticked: active === 'preset.cinema' },
+            { id: 'preset.dialog',    label: 'Clear Dialog',     value: '',        ticked: active === 'preset.dialog' },
+            { id: 'preset.maxdialog', label: 'Max Dialog',       value: '',        ticked: active === 'preset.maxdialog' },
+            { id: 'preset.night',     label: 'Night',            value: '',        ticked: active === 'preset.night' },
+            { id: 'preset.original',  label: 'Original (Music)', value: '',        ticked: active === 'preset.original' }
+        ];
+
         return {
             note: note,
             choosable: true,
-            rows: [
-                { id: 'preset.cinema',      label: 'Cinema',             value: '+6 dB + Limiter',     ticked: active === 'preset.cinema' },
-                { id: 'preset.dialog',      label: 'Clear Dialog',       value: '+6 dB / FC +6 dB',    ticked: active === 'preset.dialog' },
-                { id: 'preset.night',       label: 'Night',              value: 'DNSE Night +3/+3 dB', ticked: active === 'preset.night' },
-                { id: 'preset.bitexact',    label: 'Bit-Exact',          value: '0 dB S24LE',          ticked: active === 'preset.bitexact' },
-                { id: 'preset.off',         label: 'Stock (Off)',        value: 'Restored',            ticked: active === 'preset.off' },
-                { id: 'toggle.extraDialog', label: 'Extra Dialog +3 dB', value: cfg.extraDialog ? 'On (+3 dB)' : 'Off', ticked: Boolean(cfg.extraDialog) }
-            ]
+            rows: rows
         };
     }
 
     function cardSelect(rowId) {
         var cfg = getConfig();
-        var h = lastHelperStatus.helper || {};
+        var h = readFreshHelper();
         var outputName = h.output || '';
-        var ext = configLib.isExternalOutput(outputName);
         var patch = null;
-        if (rowId === 'toggle.extraDialog') {
-            var nextExtra = !cfg.extraDialog;
-            patch = { extraDialog: nextExtra };
-            if (nextExtra) {
-                if (!cfg.enabled) patch.enabled = true;
-                if (!cfg.limiterEnabled && cfg.tvParityGainDb === 0 && cfg.dialogBoostDb === 0) {
-                    patch.limiterEnabled = true;
-                }
-                if (ext && cfg.earcDspMode === 'bit-exact') {
-                    patch.earcDspMode = 'keep-dsp';
-                }
-            }
+        if (rowId === 'toggle.amplify' || rowId === 'cycle.tvDspGuard') {
+            patch = { tvDspGuardMode: cfg.tvDspGuardMode === 'full' ? 'keep-tone' : 'full' };
         } else {
             patch = configLib.presetForId(rowId, { output: outputName });
         }
         if (!patch) return Promise.resolve({ ok: false, note: 'Unknown preset' });
         return applyConfigChange(patch).then(function () {
-            return { ok: true, rows: card().rows };
+            // Bug Fix #2: return note & choosable so plugin-host.js preserves the card header!
+            var nextCard = card();
+            return { ok: true, rows: nextCard.rows, note: nextCard.note, choosable: nextCard.choosable };
         }, function (err) {
             return { ok: false, note: String(err && err.message || err).slice(0, 80) };
         });

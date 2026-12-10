@@ -159,8 +159,8 @@ function runAll() {
             var parsed = helperLib.parseJsonLine(r.stdout);
             assert(parsed && parsed.ok === true && parsed.selfTest === 'PASS', 'unexpected self-test JSON: ' + r.stdout);
             assert.strictEqual(parsed.patches, 27);
-            assert.strictEqual(parsed.regionBytes, 2504);
-            assert.strictEqual(parsed.hdrBytes, 1612);
+            assert.strictEqual(parsed.regionBytes, 2474);
+            assert.strictEqual(parsed.hdrBytes, 1312);
             assert.strictEqual(parsed.singlePageHdr, true);
             assert.strictEqual(parsed.tier1LiveProbe, true);
             assert.strictEqual(parsed.option2a, true);
@@ -201,19 +201,36 @@ function runAll() {
                 '    hex_str = "".join(re.findall(r"\\"([0-9A-Fa-f]+)\\"", m.group(1)))',
                 '    return bytes.fromhex(hex_str)',
                 'md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)',
-                'for name, base, expected_len in [("Code3B", 0x1393e0, 252), ("Code3A", 0x1394e0, 56), ("CodeWaitMmpcm", 0x139518, 38), ("CodeIni", 0x139540, 60), ("CodeTrackCap", 0x13957c, 18), ("CodeTrackInfoCap", 0x139590, 12), ("CodeSetArgDup", 0x139bec, 34), ("AttachProbe", 0x139c10, 102), ("CodeProbe", 0x139c78, 304)]:',
+                'for name, base, expected_len in [("Code3B", 0x1393e0, 186), ("CodeAutoplugAc3", 0x13949c, 68), ("Code3A", 0x1394e0, 56), ("CodeWaitMmpcm", 0x139518, 38), ("CodeIni", 0x139540, 60), ("CodeTrackCap", 0x13957c, 18), ("CodeTrackInfoCap", 0x139590, 12), ("CodeSetArgDup", 0x139ac0, 34), ("Code3BHelper", 0x139ae4, 180), ("AttachProbe", 0x139b9c, 112), ("CodeProbe", 0x139c10, 378)]:',
                 '    b = parse_arr(name)',
                 '    assert len(b) == expected_len, f"{name} len {len(b)} != {expected_len}"',
-                '    insns = list(md.disasm(b, base))',
+                '    code_slice = b[:52] if name == "CodeAutoplugAc3" else b',
+                '    insns = list(md.disasm(code_slice, base))',
                 '    dec_bytes = sum(i.size for i in insns)',
-                '    assert dec_bytes == len(b), f"{name} undecoded bytes {dec_bytes} != {len(b)}"',
+                '    assert dec_bytes == len(code_slice), f"{name} undecoded bytes {dec_bytes} != {len(code_slice)}"',
                 '    txt = "\\n".join(f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in insns)',
+                '    if name == "CodeAutoplugAc3":',
+                '        assert txt.count("blx #0x228c8") == 2, "CodeAutoplugAc3 must call strstr@plt twice (x-ac3 & x-eac3)"',
+                '        assert txt.count("cmp r1, #0x5f") == 2, "CodeAutoplugAc3 must guard against both audio/x-ac3_tz and audio/x-eac3_tz"',
+                '        assert "b.w #0xb85b8" in txt and "b.w #0xb860c" in txt, "CodeAutoplugAc3 must branch back to block/skip"',
+                '        assert b[52:60] == b"x-ac3\\x00\\x00\\x00" and b[60:68] == b"x-eac3\\x00\\x00", "CodeAutoplugAc3 string table mismatch"',
                 '    if name == "CodeProbe":',
                 '        assert txt.count("dmb") >= 2, "CodeProbe must contain >= 2 dmb ish barriers for 3-step seqlock"',
                 '        assert "#0x10c" in txt, "CodeProbe must call klass->set_caps at +0x10c"',
                 '        assert "pop.w" in txt and "pc" in txt, "CodeProbe must return GST_PAD_PROBE_OK via pop.w {.., pc}"',
                 '    if name == "AttachProbe":',
                 '        assert "movs r1, #4" in txt, "AttachProbe must pass GST_PAD_PROBE_TYPE_BUFFER == 4"',
+                'm_ap = re.search(r"new\\(\\"mmf_autoplug_truehd_noini\\"[^;]*?H\\(\\"([0-9A-Fa-f]+)\\"\\)\\s*,\\s*H\\(\\"([0-9A-Fa-f]+)\\"\\)\\s*\\)", src, re.S)',
+                'assert m_ap, "mmf_autoplug_truehd_noini missing"',
+                'ap_rep = bytes.fromhex(m_ap.group(2))',
+                'assert len(ap_rep) == 84, f"autoplug replacement len {len(ap_rep)} != 84"',
+                'ap_ins = list(md.disasm(ap_rep[:48], 0x0b8564))',
+                'assert sum(i.size for i in ap_ins) == 48, "autoplug code undecoded bytes"',
+                'ap_txt = "\\n".join(f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in ap_ins)',
+                'assert ap_txt.count("blx #0x228c8") == 1, "autoplug inline must call strstr@plt once (true-hd)"',
+                'assert "b.w #0x13949c" in ap_txt, "autoplug inline must branch to CodeAutoplugAc3 @ 0x13949c"',
+                'assert ap_rep[48:52] == bytes.fromhex("1C110800"), "HDR+0x104 PC-rel offset mismatch"',
+                'assert ap_rep[52:60] == b"true-hd\\x00"',
                 'print("CAPSTONE_OK")'
             ].join('\n');
             var r = childProcess.spawnSync('python', ['-c', pyScript, path.join(__dirname, 'helper', 'Trampoline.cs')], {
@@ -237,8 +254,10 @@ function runAll() {
     });
 
     chain = chain.then(function () {
-        return test('config.js clamps bounds and handles edge values (NaN, FR>80ms, presets, external eARC, extraDialog, VOD buffer)', function () {
+        return test('config.js clamps bounds and handles soundMode, cinemaStyle, presets, external eARC, extraDialog, VOD buffer', function () {
             var c = configLib.normalize({
+                soundMode: 'bogus',
+                cinemaStyle: 'bogus',
                 tvParityGainDb: 50,
                 dialogBoostDb: -10,
                 extraDialog: 'yes',
@@ -251,6 +270,11 @@ function runAll() {
                 httpBufferingTimeSec: NaN,
                 wrtDeviceProfile: 'true'
             });
+            assert.strictEqual(c.soundMode, 'cinema');
+            assert.strictEqual(c.cinemaStyle, 'spatial-ai');
+            assert.strictEqual(configLib.DEFAULTS.cinemaStyle, 'spatial-ai');
+            assert.strictEqual(configLib.DEFAULTS.ac3DialogBoost, true);
+            assert.strictEqual(configLib.DEFAULTS.eac3DialogBoost, false);
             assert.strictEqual(c.tvParityGainDb, 9);
             assert.strictEqual(c.dialogBoostDb, 0);
             assert.strictEqual(c.extraDialog, false);
@@ -263,29 +287,198 @@ function runAll() {
             assert.strictEqual(c.httpBufferingTimeSec, 3);
             assert.strictEqual(c.routeHttpToMuse, true, 'routeHttpToMuse must default to true');
             assert.strictEqual(configLib.normalize({ routeHttpToMuse: false }).routeHttpToMuse, false);
-            assert.strictEqual(configLib.normalize({ outputMode: 'stereo-downmix', tvDspGuardMode: 'keep-tone' }).outputMode, 'stereo-downmix');
+            assert.strictEqual(configLib.normalize({ outputMode: 'stereo-downmix', tvDspGuardMode: 'keep-tone', cinemaStyle: 'pure' }).cinemaStyle, 'pure');
+            assert.strictEqual(configLib.normalize({ cinemaStyle: 'spatial-ai' }).cinemaStyle, 'spatial-ai');
+            assert.strictEqual(configLib.normalize({ cinemaStyle: 'spatial-smooth' }).cinemaStyle, 'spatial-smooth');
+            assert.strictEqual(configLib.normalize({ cinemaStyle: '3d-surround' }).cinemaStyle, '3d-surround');
+            assert.strictEqual(configLib.normalize({ cinemaStyle: 'amplify-3d' }).cinemaStyle, 'amplify-3d');
+            assert.deepStrictEqual(configLib.VALID_CINEMA_STYLES, ['spatial-ai', 'spatial-smooth', 'amplify-3d', 'living-room', '3d-surround', 'pure']);
             assert.strictEqual(configLib.normalize({ tvDspGuardMode: 'keep-tone' }).tvDspGuardMode, 'keep-tone');
             assert.strictEqual(c.wrtDeviceProfile, false, 'non-boolean must stay false');
+            assert.strictEqual(c.ac3DialogBoost, true, 'ac3DialogBoost must default to true');
+            assert.strictEqual(configLib.normalize({ ac3DialogBoost: false }).ac3DialogBoost, false);
+            assert.strictEqual(c.eac3DialogBoost, false, 'eac3DialogBoost must default to false');
+            assert.strictEqual(configLib.normalize({ eac3DialogBoost: true }).eac3DialogBoost, true);
 
-            assert.strictEqual(configLib.activePresetId(configLib.normalize(configLib.presetForId('preset.cinema')), 'tv-speakers'), 'preset.cinema');
-            assert.strictEqual(configLib.activePresetId(configLib.normalize({ enabled: true, tvParityGainDb: 6, dialogBoostDb: 0, extraDialog: true, limiterEnabled: true }), 'tv-speakers'), 'preset.cinema');
-            assert.strictEqual(configLib.activePresetId(configLib.normalize(configLib.presetForId('preset.dialog')), 'tv-speakers'), 'preset.dialog');
-            assert.strictEqual(configLib.activePresetId(configLib.normalize(configLib.presetForId('preset.night')), 'tv-speakers'), 'preset.night');
-            assert.strictEqual(configLib.activePresetId(configLib.normalize(configLib.presetForId('preset.bitexact')), 'tv-speakers'), 'preset.bitexact');
-            assert.strictEqual(configLib.activePresetId(configLib.normalize(configLib.presetForId('preset.off')), 'tv-speakers'), 'preset.off');
+            // Legacy v1.0.0 migration inference when soundMode is omitted
+            assert.strictEqual(configLib.normalize({ nightMode: true }).soundMode, 'night');
+            assert.strictEqual(configLib.normalize({ tvParityGainDb: 0, dialogBoostDb: 0, limiterEnabled: false }).soundMode, 'original');
+            assert.strictEqual(configLib.normalize({ dialogBoostDb: 6 }).soundMode, 'dialog');
 
-            var earcDefault = configLib.normalize({});
-            assert.strictEqual(configLib.activePresetId(earcDefault, 'earc'), 'preset.bitexact');
-            assert.strictEqual(configLib.activePresetId(earcDefault, 'arc'), 'preset.bitexact');
+            // SoundMode presets MUST NOT touch enabled (independent axis) & MUST be 100% deterministic
+            var pCin = configLib.presetForId('preset.cinema');
+            var pDlg = configLib.presetForId('preset.dialog');
+            var pMax = configLib.presetForId('preset.maxdialog');
+            var pNgt = configLib.presetForId('preset.night');
+            var pOrg = configLib.presetForId('preset.original');
+            assert.strictEqual(pCin.enabled, undefined);
+            assert.strictEqual(pDlg.enabled, undefined);
+            assert.strictEqual(pMax.enabled, undefined);
+            assert.strictEqual(pNgt.enabled, undefined);
+            assert.strictEqual(pOrg.enabled, undefined);
+            assert.strictEqual(pCin.extraDialog, false);
+            assert.strictEqual(pCin.tvDspGuardMode, 'full');
+            assert.strictEqual(pDlg.tvDspGuardMode, 'full');
+            assert.strictEqual(pMax.tvDspGuardMode, 'full');
+            assert.strictEqual(pNgt.tvDspGuardMode, 'full');
+            assert.strictEqual(pNgt.tvParityGainDb, 6, 'Night preset must use tvParityGainDb=6 for SW/HW loudness parity');
+            assert.strictEqual(pNgt.dialogBoostDb, 3);
+            assert.strictEqual(pMax.dialogBoostDb, 9);
+            assert.strictEqual(pOrg.soundMode, 'original');
+            assert.strictEqual(pOrg.tvParityGainDb, 6);
+            assert.strictEqual(configLib.presetForId('preset.bitexact').soundMode, 'original');
+
+            assert.strictEqual(configLib.activePresetId(configLib.normalize(pCin)), 'preset.cinema');
+            assert.strictEqual(configLib.activePresetId(configLib.normalize({ enabled: true, soundMode: 'cinema', extraDialog: true })), 'preset.cinema');
+            assert.strictEqual(configLib.activePresetId(configLib.normalize(pDlg)), 'preset.dialog');
+            assert.strictEqual(configLib.activePresetId(configLib.normalize(pMax)), 'preset.maxdialog');
+            assert.strictEqual(configLib.activePresetId(configLib.normalize({ enabled: true, soundMode: 'dialog', dialogBoostDb: 6, extraDialog: true })), 'preset.maxdialog');
+            assert.strictEqual(configLib.activePresetId(configLib.normalize(pNgt)), 'preset.night');
+            assert.strictEqual(configLib.activePresetId(configLib.normalize(pOrg)), 'preset.original');
+            assert.strictEqual(configLib.activePresetId(configLib.normalize(configLib.presetForId('preset.off'))), 'preset.off');
+
+            // External preset determinism: clicking night -> cinema or dialog -> cinema yields identical config
+            var earcCin = configLib.normalize(configLib.presetForId('preset.cinema', { output: 'earc' }));
+            assert.strictEqual(earcCin.earcDspMode, 'bit-exact');
             var earcDialog = configLib.normalize(configLib.presetForId('preset.dialog', { output: 'earc' }));
             assert.strictEqual(earcDialog.earcDspMode, 'keep-dsp');
-            assert.strictEqual(configLib.activePresetId(earcDialog, 'earc'), 'preset.dialog');
+            assert.strictEqual(configLib.activePresetId(earcDialog), 'preset.dialog');
+            var earcMax = configLib.normalize(configLib.presetForId('preset.maxdialog', { output: 'earc' }));
+            assert.strictEqual(earcMax.earcDspMode, 'keep-dsp');
+            assert.strictEqual(earcMax.dialogBoostDb, 9);
+            assert.strictEqual(configLib.activePresetId(earcMax), 'preset.maxdialog');
             var earcNight = configLib.normalize(configLib.presetForId('preset.night', { output: 'earc' }));
             assert.strictEqual(earcNight.earcDspMode, 'keep-dsp');
-            assert.strictEqual(configLib.activePresetId(earcNight, 'earc'), 'preset.night');
-            var earcBitExact = configLib.normalize(configLib.presetForId('preset.bitexact', { output: 'earc' }));
-            assert.strictEqual(earcBitExact.earcDspMode, 'bit-exact');
-            assert.strictEqual(configLib.activePresetId(earcBitExact, 'earc'), 'preset.bitexact');
+            assert.strictEqual(configLib.activePresetId(earcNight), 'preset.night');
+            var earcOrig = configLib.normalize(configLib.presetForId('preset.original', { output: 'earc' }));
+            assert.strictEqual(earcOrig.earcDspMode, 'bit-exact');
+            assert.strictEqual(configLib.activePresetId(earcOrig), 'preset.original');
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Bug Fix #4 & AVOC Safety: ExecStopPost 7-band EQ snippet uses $* (quote/backslash-free) and ZERO forbidden AVOC calls in codebase', function () {
+            var snip = helperLib.buildRestoreTvDspSnippet();
+            assert.strictEqual(snip.indexOf('"'), -1, 'ExecStopPost snippet must be double-quote-free');
+            assert.strictEqual(snip.indexOf("'"), -1, 'ExecStopPost snippet must be single-quote-free');
+            assert.strictEqual(snip.indexOf('\\'), -1, 'ExecStopPost snippet must be backslash-free');
+            assert(snip.indexOf('AvOutputControl $*;') >= 0, 'f() must use $* for 4/5-arg Get7bandEqualizer/Set7bandEqualizer');
+            assert(snip.indexOf('$(f $*)') >= 0, 'g() must use $* for 4-arg Get7bandEqualizer');
+            assert(snip.indexOf('Get7bandEqualizer uu $b 1') >= 0, 'snippet must read stock DB EQ band via uu $b 1');
+            assert(snip.indexOf('Get7bandEqualizer uu $b 0') >= 0, 'snippet must read live RAM EQ band via uu $b 0');
+            assert(snip.indexOf('Set7bandEqualizer iii $b $de 0') >= 0, 'snippet must restore RAM-only EQ band via iii $b $de 0');
+            assert(snip.indexOf('dnse.3d.sound.enable.$') >= 0, 'snippet must anchor dnse 3d sound enable');
+            assert(snip.indexOf('dnse.ai.sound.$') >= 0, 'snippet must anchor dnse ai sound (numid=172)');
+            assert(snip.indexOf('0,0,0,0,0,0,0,0') >= 0, 'snippet must reset dnse ai sound to 0,0,0,0,0,0,0,0');
+            assert(snip.indexOf('dnse.3d.sound.enable.$') < snip.indexOf('SetAiAudioSceneBased'), 'Hard Interlock: 3D=off must run BEFORE SetAiAudioSceneBased');
+            var tvGuardSrc = fs.readFileSync(path.join(__dirname, 'helper', 'TvDspGuard.cs'), 'utf8');
+            assert(tvGuardSrc.indexOf('(!target3d || willTouchSm || targetAi != 0)') >= 0, 'Hard Interlock: ApplyGuardLocked must force 3D=off before any SoundMode/AI=1 transition');
+            assert(tvGuardSrc.indexOf('sb.Append("sleep 0.35; ");') >= 0, 'ApplyGuardLocked must use 0.35s settle delay after SetSoundMode');
+            assert(tvGuardSrc.indexOf('IsOutputFreshSinceApply(') >= 0, 'TvDspGuard must gate output drift checks on post-apply probe freshness');
+            assert(tvGuardSrc.indexOf('HasLiveAvocDrift(') >= 0, 'TvDspGuard must perform live drift detection for SM, AV, EQ, SCN, 3D');
+            assert(tvGuardSrc.indexOf('SetSoundMode uu {targetSm}') < tvGuardSrc.indexOf('SetAutoVolume uu {targetAv}'), 'ApplyGuardLocked must apply SetAutoVolume AFTER SetSoundMode settle');
+            assert(tvGuardSrc.indexOf('DescribeLiveAvocDrift(') >= 0, 'TvDspGuard must implement DescribeLiveAvocDrift for ALSA vs AVOC desync detection');
+            assert(tvGuardSrc.indexOf('StreamSettleDelayMs = 600') >= 0, 'TvDspGuard must schedule 600ms stream-open settle recheck');
+            assert(tvGuardSrc.indexOf('DetectStreamTransition(') >= 0, 'TvDspGuard must detect stream open / path / codec transitions');
+            assert(tvGuardSrc.indexOf('BuildApplyPlan(') >= 0, 'TvDspGuard must expose pure BuildApplyPlan for bounce-healing verification');
+            assert(tvGuardSrc.indexOf('MaxEvents = 20') >= 0, 'TvDspGuard must maintain 20-entry RAM-only event ring buffer');
+            assert(tvGuardSrc.indexOf('exit $err') >= 0, 'TvDspGuard apply/restore shell scripts must propagate busctl/amixer write failures');
+            var odSrcCheck = fs.readFileSync(path.join(__dirname, 'helper', 'OutputDetector.cs'), 'utf8');
+            assert(odSrcCheck.indexOf("name=dnse auto vol") >= 0 && odSrcCheck.indexOf('AVALSA|') >= 0, 'OutputDetector must probe hardware ALSA dnse auto vol');
+            assert(odSrcCheck.indexOf("name=sound mode") >= 0 && odSrcCheck.indexOf('SMALSA|') >= 0, 'OutputDetector must probe hardware ALSA sound mode');
+            assert(odSrcCheck.indexOf('RunShellResult(') >= 0 && odSrcCheck.indexOf('record ShellResult(') >= 0, 'OutputDetector must report structured ShellResult timeouts/failures');
+
+            // Execute snippet in real POSIX sh with mock vconftool/amixer/busctl (TV Speakers + External Speaker)
+            var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
+            if (fs.existsSync(shBin)) {
+                var rSyn = childProcess.spawnSync(shBin, ['-n', '-c', snip], { encoding: 'utf8' });
+                assert.strictEqual(rSyn.status, 0, 'ExecStopPost snippet failed POSIX sh -n syntax check: ' + rSyn.stderr);
+
+                var logFile = path.join(os.tmpdir(), 'vab_execstop_' + process.pid + '_' + Date.now() + '.log').replace(/\\/g, '/');
+                function runSnipMock(spkVal, aiDbVal, scLiveVal, smLiveVal) {
+                    var aiVal = aiDbVal === undefined ? 1 : aiDbVal;
+                    var scVal = scLiveVal || 'values=0,0,0,0';
+                    var smLive = smLiveVal === undefined ? 1 : smLiveVal;
+                    var shScript = [
+                        'vconftool(){ echo "file/private/sound/feature/SpeakerSelection, value = ' + spkVal + ' (int)"; }',
+                        'amixer(){ if [ "$3" = controls ]; then echo "numid=188,iface=MIXER,name=\'dnse 3d sound enable\'"; echo "numid=173,iface=MIXER,name=\'dnse scene info\'"; echo "numid=172,iface=MIXER,name=\'dnse ai sound\'"; elif [ "$3" = cset ]; then echo "AMIXER_CSET:$4:$5" >> "' + logFile + '"; else echo "  : ' + scVal + '"; fi; }',
+                        'busctl(){ shift 5; echo "CALL:$*" >> "' + logFile + '"; case "$1|$2|$3|$4" in',
+                        '  "GetSoundMode|u|1|") echo "ui 5 0";;',
+                        '  "GetSoundMode|u|0|") echo "ui ' + smLive + ' 0";;',
+                        '  "GetAutoVolume|u|1|") echo "ui 0 0";;',
+                        '  "GetAutoVolume|u|0|") echo "ui 1 0";;',
+                        '  "GetAiAudioSceneBased|||") echo "ii ' + aiVal + ' 0";;',
+                        '  "Get7bandEqualizer|uu|3|1") echo "ii 50 0";;',
+                        '  "Get7bandEqualizer|uu|3|0") echo "ii 55 0";;',
+                        '  "Get7bandEqualizer|uu|4|1") echo "ii 50 0";;',
+                        '  "Get7bandEqualizer|uu|4|0") echo "ii 60 0";;',
+                        '  "Get7bandEqualizer|uu|5|1") echo "ii 50 0";;',
+                        '  "Get7bandEqualizer|uu|5|0") echo "ii 55 0";;',
+                        '  Get7bandEqualizer*) echo "ii 50 0";;',
+                        '  *) echo "i 0";;',
+                        'esac; }',
+                        'sleep(){ echo "SLEEP:$1" >> "' + logFile + '"; }',
+                        'rm -f "' + logFile + '"',
+                        snip,
+                        '[ -f "' + logFile + '" ] && cat "' + logFile + '" || true',
+                        'rm -f "' + logFile + '"'
+                    ].join('\n');
+                    var rRun = childProcess.spawnSync(shBin, ['-c', shScript], { encoding: 'utf8' });
+                    assert.strictEqual(rRun.status, 0, 'ExecStopPost snippet run failed: ' + rRun.stderr);
+                    return String(rRun.stdout || '');
+                }
+
+                var outTv = runSnipMock(0, 1);
+                var idx3dOff = outTv.indexOf('AMIXER_CSET:numid=188:off');
+                var idxAiOn = outTv.indexOf('CALL:SetAiAudioSceneBased ii 1 0');
+                assert(idx3dOff >= 0 && idxAiOn > idx3dOff, 'Hard Interlock: ExecStopPost MUST set numid=188 (dnse 3d) off BEFORE SetAiAudioSceneBased ii 1 0');
+                assert(outTv.indexOf('CALL:SetSoundMode uu 5 0') >= 0, 'must restore SoundMode');
+                assert(outTv.indexOf('CALL:SetAutoVolume uu 0 0') >= 0, 'must restore AutoVolume');
+                assert(outTv.indexOf('CALL:SetAiAudioSceneBased ii 1 0') >= 0, 'must restore AiAudioSceneBased=1');
+                assert(outTv.indexOf('CALL:Set7bandEqualizer iii 3 50 0') >= 0, 'must restore EQ band 3');
+                assert(outTv.indexOf('CALL:Set7bandEqualizer iii 4 50 0') >= 0, 'must restore EQ band 4');
+                assert(outTv.indexOf('CALL:Set7bandEqualizer iii 5 50 0') >= 0, 'must restore EQ band 5');
+                assert.strictEqual(outTv.indexOf('CALL:Set7bandEqualizer iii 0'), -1, 'must NOT write unchanged EQ band 0');
+                assert(outTv.indexOf('AMIXER_CSET:numid=172:0,0,0,0,0,0,0,0') >= 0, 'must reset numid=172 (dnse ai sound) to 0,0,0,0,0,0,0,0');
+
+                // Even when DbAi=0 (stock Standard without AI), live Max Dialog AI (values=1,...) must restore AI=0 both when SM settled (t=1) and when SM was already equal (t=0)
+                var outTvAiZeroT0 = runSnipMock(0, 0, 'values=1,294649856,543,0', 5);
+                assert(outTvAiZeroT0.indexOf('CALL:SetAiAudioSceneBased ii 0 0') >= 0, 'must restore AiAudioSceneBased=0 when live scene=1 and SM unchanged');
+
+                // Bug F: even when DbAi=0, SetSoundMode must still settle via sleep 0.35 before SetAutoVolume & Set7bandEqualizer
+                var outTvNoAi = runSnipMock(0, 0);
+                var idxSm = outTvNoAi.indexOf('CALL:SetSoundMode uu 5 0');
+                var idxSlp = outTvNoAi.indexOf('SLEEP:0.35');
+                var idxAv = outTvNoAi.indexOf('CALL:SetAutoVolume uu 0 0');
+                var idxEq = outTvNoAi.indexOf('CALL:Set7bandEqualizer iii 3 50 0');
+                assert(idxSm >= 0 && idxSlp > idxSm && idxAv > idxSlp && idxEq > idxSlp, 'SetSoundMode must settle via sleep 0.35 before SetAutoVolume and Set7bandEqualizer when DbAi=0');
+
+                var outExt = runSnipMock(2, 1);
+                assert.strictEqual(outExt.indexOf('CALL:'), -1, 'external SpeakerSelection=2 must make ZERO AVOC calls');
+                assert(outExt.indexOf('AMIXER_CSET:numid=172:0,0,0,0,0,0,0,0') >= 0, 'even on external speaker, ExecStopPost must reset numid=172 to stock');
+            }
+
+            // Verify ZERO forbidden AVOC/ALSA calls exist anywhere in source code (excluding comments that say NEVER)
+            var srcFiles = [
+                'index.js', 'config.js', 'helper-manager.js', 'ui.js',
+                path.join('helper', 'TvDspGuard.cs'),
+                path.join('helper', 'OutputDetector.cs'),
+                path.join('helper', 'Program.cs'),
+                path.join('helper', 'Trampoline.cs')
+            ];
+            var forbiddenCalls = ['Reset7bandEqualizer', 'SetDolbyDigitalComp', 'SetDialogClarity', 'numid=179', 'numid=195', 'numid=213', 'numid=76'];
+            for (var i = 0; i < srcFiles.length; i++) {
+                var txt = fs.readFileSync(path.join(__dirname, srcFiles[i]), 'utf8');
+                // Strip single-line comments so explanatory "NEVER call Reset7bandEqualizer" comments don't trigger false positives
+                var noComments = txt.replace(/\/\/[^\n]*/g, '');
+                for (var j = 0; j < forbiddenCalls.length; j++) {
+                    assert.strictEqual(
+                        noComments.indexOf(forbiddenCalls[j]),
+                        -1,
+                        srcFiles[i] + ' must NEVER call ' + forbiddenCalls[j]
+                    );
+                }
+            }
         });
     });
 
@@ -339,6 +532,8 @@ function runAll() {
             assert(mScript && mScript[1], 'inline <script> missing from ui.renderPage()');
             var scriptSrc = mScript[1];
             assert(html.indexOf('Lossless Audio Bridge') >= 0);
+            assert(html.indexOf('Spatial Cinema (AI=1, Recommended)') >= 0, 'UI must label spatial-ai as Spatial Cinema (AI=1, Recommended)');
+            assert(html.indexOf('cfgEac3Boost') >= 0, 'UI must include opt-in E-AC-3 Dialog Boost toggle');
             assert(html.indexOf('live mid-stream (0 ms)') >= 0, 'UI must label live DSP updates');
             assert(html.indexOf('next stream start') >= 0, 'UI must label VOD buffer + Fast Rendering as next stream start');
 
@@ -380,6 +575,8 @@ function runAll() {
                     nativeAudioConflict: true,
                     config: {
                         enabled: true,
+                        soundMode: 'cinema',
+                        cinemaStyle: 'living-room',
                         extraDialog: false,
                         routeHttpToMuse: true,
                         outputMode: 'auto-mch',
@@ -399,10 +596,15 @@ function runAll() {
                         state: 'active',
                         musePid: 4321,
                         output: 'tv-speakers',
+                        activePath: 'sw-mmpcmsink',
+                        dec0Codec: 'PCM',
+                        dec0Channels: 8,
+                        atmosPresent: false,
                         spdifFormat: 'PCM',
                         passThrough: 'off',
                         tvDspGuardState: 'active',
                         tvDspGuardDetail: 'engaged-mmpcmsink',
+                        tvEqActive: false,
                         effectiveDsp: true,
                         effectiveBaseGainDb: 6,
                         effectiveDialogBoostDb: 2,
@@ -584,10 +786,12 @@ function runAll() {
                 assert.strictEqual(pollMs, 3000, '3s polling interval must be registered');
                 assert.strictEqual(elements.stState.textContent, 'active');
                 assert.strictEqual(elements.stPid.textContent, '4321');
+                assert.strictEqual(elements.stPath.textContent, 'SW mmpcmsink · PCM · 8ch');
                 assert.strictEqual(elements.stSpdif.textContent, 'PCM · Pass-Through: off');
                 assert.strictEqual(elements.stGuard.textContent, 'active (engaged-mmpcmsink)');
                 assert.strictEqual(elements.stDsp.textContent, 'F32LE +6dB / FC+2dB +Lim');
                 assert.strictEqual(elements.btnPresetCinema.className, 'preset-btn active');
+                assert.strictEqual(elements.cfgCinemaStyle.value, 'living-room');
                 assert.strictEqual(elements.warnLegacy.className, 'banner show', 'legacy conflict banner must show when nativeAudioConflict is true');
                 assert.strictEqual(elements.cfgRingMb.value, '32');
                 assert.strictEqual(elements.cfgBufSec.value, '3');
@@ -599,10 +803,10 @@ function runAll() {
                 elements.cfgDialog.dispatch('input');
                 assert.strictEqual(elements.valDialog.textContent, '5');
 
+                elements.cfgCinemaStyle.value = 'pure';
                 elements.cfgHttpRoute.checked = false;
                 elements.cfgOutputMode.value = 'stereo-downmix';
                 elements.cfgGuard.value = 'keep-tone';
-                elements.cfgExtraDialog.checked = true;
                 elements.cfgRingMb.value = '48';
                 elements.cfgBufSec.value = '4.5';
                 elements.btnSave.dispatch('click');
@@ -610,9 +814,10 @@ function runAll() {
             }).then(function () {
                 var saveCall = fetchCalls.filter(function (c) { return c.url === 'config'; })[0];
                 var body = JSON.parse(saveCall.opts.body);
+                assert.strictEqual(body.cinemaStyle, 'pure');
                 assert.strictEqual(body.tvParityGainDb, 4);
                 assert.strictEqual(body.dialogBoostDb, 5);
-                assert.strictEqual(body.extraDialog, true);
+                assert.strictEqual(body.extraDialog, false);
                 assert.strictEqual(body.outputMode, 'stereo-downmix');
                 assert.strictEqual(body.tvDspGuardMode, 'keep-tone');
                 assert.strictEqual(body.routeHttpToMuse, false);
@@ -637,13 +842,49 @@ function runAll() {
                 assert.strictEqual(elements.stOut.textContent, 'earc');
                 assert.strictEqual(elements.cfgGain.value, '2', 'dirty guard must prevent 3s poll from clobbering unsaved slider edits');
 
+                elements.btnPresetMaxDialog.dispatch('click');
+                return tick();
+            }).then(function () {
+                var maxCall = fetchCalls.filter(function (c) { return c.url === 'config'; }).pop();
+                var mb = JSON.parse(maxCall.opts.body);
+                assert.strictEqual(mb.soundMode, 'dialog');
+                assert.strictEqual(mb.dialogBoostDb, 9);
+                assert.strictEqual(elements.btnPresetMaxDialog.className, 'preset-btn active');
+                assert.strictEqual(elements.cfgCinemaStyle.disabled, true, 'Cinema Style must be disabled when soundMode != cinema');
+
                 elements.btnPresetNight.dispatch('click');
                 return tick();
             }).then(function () {
                 var nightCall = fetchCalls.filter(function (c) { return c.url === 'config'; }).pop();
                 var nb = JSON.parse(nightCall.opts.body);
+                assert.strictEqual(nb.soundMode, 'night');
                 assert.strictEqual(nb.nightMode, true);
+                assert.strictEqual(nb.tvParityGainDb, 6, 'UI Night preset must send tvParityGainDb=6');
+                assert.strictEqual(nb.dialogBoostDb, 3);
+                assert.strictEqual(nb.enabled, undefined, 'sound mode preset must NOT touch enabled axis');
                 assert.strictEqual(elements.btnPresetNight.className, 'preset-btn active');
+
+                elements.btnPresetOriginal.dispatch('click');
+                return tick();
+            }).then(function () {
+                var origCall = fetchCalls.filter(function (c) { return c.url === 'config'; }).pop();
+                var ob = JSON.parse(origCall.opts.body);
+                assert.strictEqual(ob.soundMode, 'original');
+                assert.strictEqual(ob.enabled, undefined, 'Original mode must NOT disable Layer 0A engine');
+                assert.strictEqual(elements.btnPresetOriginal.className, 'preset-btn active');
+                assert.strictEqual(elements.cfgDialog.disabled, true, 'Dialog Boost must be disabled in Original mode');
+                assert.strictEqual(elements.cfgGuard.disabled, true, 'Samsung Amplify handling must be disabled in Original mode');
+                assert.strictEqual(elements.cfgLimiter.disabled, true, 'Soft Limiter must be disabled in Original mode');
+
+                // Saving unrelated VOD settings while in Original mode must preserve Original (no hijack!)
+                elements.cfgVod.checked = false;
+                elements.btnSave.dispatch('click');
+                return tick();
+            }).then(function () {
+                var saveOrigCall = fetchCalls.filter(function (c) { return c.url === 'config'; }).pop();
+                var sob = JSON.parse(saveOrigCall.opts.body);
+                assert.strictEqual(sob.soundMode, 'original', 'Apply Settings must preserve Original mode');
+                assert.strictEqual(sob.vodBufferTuning, false);
 
                 elements.btnVerify.dispatch('click');
                 return tick();
@@ -653,7 +894,7 @@ function runAll() {
                 return tick();
             }).then(function () {
                 assert.strictEqual(elements.msg.textContent, 'Restored: restored-100%-verified');
-                assert.strictEqual(elements.stDsp.textContent, 'Stock (Disabled)');
+                assert.strictEqual(elements.stDsp.textContent, 'Stock (Engine Off)');
 
                 expireNextStatus = true;
                 pollCb();
@@ -840,21 +1081,67 @@ function runAll() {
                 assert.strictEqual(ppMounted, true);
 
                 var c0 = plugin.card();
-                assert.strictEqual(c0.rows.length, 6);
-                assert.strictEqual(c0.rows[0].ticked, true);
+                assert.strictEqual(c0.choosable, true);
+                assert.strictEqual(c0.rows.length, 5);
+                assert.strictEqual(c0.rows[0].id, 'preset.cinema');
+                assert.strictEqual(c0.rows[1].id, 'preset.dialog');
+                assert.strictEqual(c0.rows[2].id, 'preset.maxdialog');
+                assert.strictEqual(c0.rows[3].id, 'preset.night');
+                assert.strictEqual(c0.rows[4].id, 'preset.original');
+                assert.strictEqual(c0.rows[4].label, 'Original (Music)', 'Row 5 must be labeled Original (Music)');
+                var tickedCount0 = 0;
+                for (var ri = 0; ri < c0.rows.length; ri++) {
+                    assert.strictEqual(c0.rows[ri].value, '', 'Preset rows must have clean empty value');
+                    if (c0.rows[ri].ticked) tickedCount0++;
+                }
+                assert.strictEqual(tickedCount0, 1, 'Strictly 1 radio row must be ticked');
+                assert(c0.note && c0.note.length <= 22, 'card note must be non-empty and <= 22 chars: ' + c0.note);
 
                 return plugin.cardSelect('preset.dialog');
             }).then(function (sel) {
                 assert.strictEqual(sel.ok, true);
+                assert(typeof sel.note === 'string' && sel.note.length > 0 && sel.note.length <= 22, 'Bug Fix #2: cardSelect must return short note');
+                assert.strictEqual(sel.choosable, true, 'Bug Fix #2: cardSelect must return choosable=true');
+                assert.strictEqual(savedCfg.soundMode, 'dialog');
                 assert.strictEqual(savedCfg.dialogBoostDb, 6);
+                assert.strictEqual(sel.rows[1].ticked, true);
+                return plugin.cardSelect('preset.maxdialog');
+            }).then(function (selMax) {
+                assert.strictEqual(savedCfg.soundMode, 'dialog');
+                assert.strictEqual(savedCfg.dialogBoostDb, 9);
+                assert.strictEqual(selMax.rows[2].ticked, true);
+                assert.strictEqual(selMax.rows[1].ticked, false);
                 return plugin.cardSelect('preset.night');
-            }).then(function () {
-                return plugin.cardSelect('toggle.extraDialog');
-            }).then(function () {
+            }).then(function (selNight) {
+                assert.strictEqual(savedCfg.soundMode, 'night');
+                assert.strictEqual(selNight.rows[3].ticked, true);
+                return plugin.cardSelect('toggle.amplify');
+            }).then(function (selAmp1) {
+                assert.strictEqual(selAmp1.ok, true);
+                assert.strictEqual(savedCfg.tvDspGuardMode, 'keep-tone');
+                assert.strictEqual(savedCfg.soundMode, 'night', 'toggle.amplify backwards-compat must not change soundMode');
+                assert.strictEqual(selAmp1.rows.length, 5, 'Card shows 5 pure presets only');
+                assert.strictEqual(selAmp1.rows[3].ticked, true, 'toggle.amplify must keep Night ticked');
+                return plugin.cardSelect('preset.night');
+            }).then(function (selNightForceFull) {
+                assert.strictEqual(savedCfg.tvDspGuardMode, 'full', 'Preset click resets tvDspGuardMode to full');
+                assert.strictEqual(selNightForceFull.rows[3].ticked, true);
                 mockOutput = 'earc';
-                return plugin.cardSelect('preset.bitexact');
-            }).then(function () {
+                return plugin.cardSelect('preset.original');
+            }).then(function (selOrig) {
+                assert.strictEqual(selOrig.ok, true);
+                assert.strictEqual(savedCfg.soundMode, 'original');
+                assert.strictEqual(savedCfg.enabled, true, 'Original must NOT disable Layer 0A engine');
+                assert.strictEqual(ppMounted, true, 'Original must keep HTTP routing / Layer 0A alive');
                 assert.strictEqual(savedCfg.earcDspMode, 'bit-exact');
+                assert.strictEqual(selOrig.rows.length, 5, 'External output must show 5 clean presets only (no Amplify row)');
+                assert.strictEqual(selOrig.rows[4].ticked, true);
+                return plugin.cardSelect('preset.cinema');
+            }).then(function (selExtCin) {
+                assert.strictEqual(savedCfg.earcDspMode, 'bit-exact');
+                assert.strictEqual(savedCfg.limiterEnabled, true);
+                assert.strictEqual(selExtCin.rows.length, 5);
+                assert.strictEqual(selExtCin.rows[0].ticked, true);
                 mockOutput = 'tv-speakers';
                 return plugin.cardSelect('preset.dialog');
             }).then(function () {
@@ -880,10 +1167,21 @@ function runAll() {
                 return callRoute('POST', 'config', { fastRenderingMs: 40, dialogBoostDb: 3, routeHttpToMuse: true, wrtDeviceProfile: true });
             }).then(function () {
                 assert.strictEqual(ppMounted, true);
-                return plugin.cardSelect('preset.off');
+                return callRoute('POST', 'config', { enabled: false });
             }).then(function () {
                 assert.strictEqual(ppMounted, false);
+                var cOff = plugin.card();
+                assert.strictEqual(cOff.choosable, false, 'Card must be choosable=false when Engine Off');
+                assert.strictEqual(cOff.note, 'Open Web UI');
+                assert.strictEqual(cOff.rows.length, 1);
+                assert.strictEqual(cOff.rows[0].label, 'Engine Off');
                 return plugin.cardSelect('preset.cinema');
+            }).then(function (selOff) {
+                assert.strictEqual(selOff.ok, true);
+                assert.strictEqual(savedCfg.enabled, false, 'soundMode selection must remain independent of enabled=false');
+                assert.strictEqual(ppMounted, false);
+                assert.strictEqual(selOff.choosable, false);
+                return callRoute('POST', 'config', { enabled: true });
             }).then(function () {
                 assert.strictEqual(ppMounted, true);
                 return callRoute('POST', 'verify');
@@ -897,7 +1195,7 @@ function runAll() {
             }).then(function () {
                 assert(cmds.some(function (c) { return c.indexOf('rm -rf /tmp/vetro-audio-bridge') >= 0; }));
                 for (var k = 0; k < cmds.length; k++) {
-                    assert(cmds[k].length < 2048, 'ctx.execute command too long');
+                    assert(cmds[k].length < 2010, 'ctx.execute command too close to 2048 B limit: ' + cmds[k].length);
                     assert.strictEqual(stripWindowsTestPaths(cmds[k]).indexOf('\\'), -1, 'ctx.execute command must contain ZERO backslashes');
                 }
             });
@@ -990,10 +1288,167 @@ function runAll() {
     });
 
     chain = chain.then(function () {
+        return test('Bug Fix #3: card() & status() read live status.json directly from disk (fresh output/path/Pass-Through without refreshLiveStatus)', function () {
+            var tmpStatus = path.join(os.tmpdir(), 'vab-test-status-' + process.pid + '-' + Date.now() + '.json');
+            var cfgStore = { enabled: true, soundMode: 'cinema', cinemaStyle: 'living-room', tvDspGuardMode: 'full', limiterEnabled: true };
+            var pluginFresh = pluginFactory({
+                id: 'audio-bridge',
+                dir: __dirname,
+                statusPath: tmpStatus,
+                config: {
+                    get: function () { return cfgStore; },
+                    set: function (v) { cfgStore = v; }
+                }
+            });
+            try {
+                fs.writeFileSync(tmpStatus, JSON.stringify({
+                    state: 'active',
+                    output: 'tv-speakers',
+                    activePath: 'hw-mmaudiosink',
+                    dec0Locked: true,
+                    dec0Codec: 'EAC3',
+                    atmosPresent: true,
+                    passThrough: 'off',
+                    tvDspGuardState: 'active',
+                    tvEqActive: true,
+                    tvEqBands: [50, 50, 50, 55, 60, 55, 50],
+                    alsaAutoVol: 1,
+                    alsaSoundMode: 1,
+                    tvDspGuardEvents: [
+                        { tsUtc: '2026-12-10T01:15:37.000Z', kind: 'stream-recheck-drift', detail: 'mmpcm-open alsaAv=0!=1' },
+                        { tsUtc: '2026-12-10T01:15:37.500Z', kind: 'apply', detail: 'reason=stream-recheck(alsaAv=0!=1) mode=full sm=1 av=1 ai=0 3d=0 eq=1 bounceAv' }
+                    ]
+                }), 'utf8');
+
+                var cTv = pluginFresh.card();
+                assert.strictEqual(cTv.choosable, true);
+                assert.strictEqual(cTv.rows.length, 5);
+                assert.strictEqual(cTv.rows[0].id, 'preset.cinema');
+                assert.strictEqual(cTv.note, 'TV · Dolby Atmos', 'card note must reflect live TV Dolby Atmos <= 22 chars: ' + cTv.note);
+                assert(cTv.note.length <= 22, 'card note > 22 chars: ' + cTv.note);
+                var stTv = pluginFresh.status();
+                assert.strictEqual(stTv.activePath, 'hw-mmaudiosink');
+                assert.strictEqual(stTv.dec0Codec, 'EAC3');
+                assert.strictEqual(stTv.atmosPresent, true);
+                assert.strictEqual(stTv.tvEqActive, true);
+                assert.strictEqual(stTv.alsaAutoVol, 1, 'status() must expose live alsaAutoVol telemetry');
+                assert.strictEqual(stTv.alsaSoundMode, 1, 'status() must expose live alsaSoundMode telemetry');
+                assert(Array.isArray(stTv.tvDspGuardEvents) && stTv.tvDspGuardEvents.length === 2, 'status() must expose tvDspGuardEvents ring buffer');
+                assert.strictEqual(stTv.tvDspGuardEvents[1].kind, 'apply');
+
+                // Mutate status.json on disk directly (eARC Pass-Through) without calling any refresh method
+                fs.writeFileSync(tmpStatus, JSON.stringify({
+                    state: 'active',
+                    output: 'earc',
+                    activePath: 'plusplayer',
+                    dec0Locked: true,
+                    dec0Codec: 'EAC3',
+                    atmosPresent: true,
+                    passThrough: 'on',
+                    spdifFormat: 'MAT',
+                    tvDspGuardState: 'standby'
+                }), 'utf8');
+
+                var cPt = pluginFresh.card();
+                assert.strictEqual(cPt.choosable, false, 'eARC Pass-Through must set choosable=false');
+                assert.strictEqual(cPt.note, 'eARC · Pass-Through');
+                assert(cPt.note.length <= 22);
+                assert.strictEqual(cPt.rows.length, 1);
+                assert.strictEqual(cPt.rows[0].label, 'Pass-Through');
+                assert.strictEqual(cPt.rows[0].value, 'Bitstream');
+
+                // Bug A: Bluetooth with lingering HDMI passThrough=on MUST NOT be treated as Pass-Through!
+                cfgStore = { enabled: true, soundMode: 'night', nightMode: true, earcDspMode: 'keep-dsp', limiterEnabled: true };
+                fs.writeFileSync(tmpStatus, JSON.stringify({
+                    state: 'active',
+                    output: 'bluetooth',
+                    activePath: 'sw-mmpcmsink',
+                    dec0Locked: true,
+                    dec0Codec: 'PCM',
+                    passThrough: 'on',
+                    tvDspGuardState: 'standby'
+                }), 'utf8');
+                var cBt = pluginFresh.card();
+                assert.strictEqual(cBt.choosable, true);
+                assert.strictEqual(cBt.rows.length, 5, 'Bluetooth must show 5 presets only');
+                assert.strictEqual(cBt.rows[3].id, 'preset.night');
+                assert.strictEqual(cBt.rows[3].ticked, true);
+                assert.strictEqual(cBt.note, 'BT · Lossless');
+                assert(cBt.note.length <= 22);
+
+                // Verify Cinema Style short tags on row 1 (empty for default spatial-ai; 'Smooth'/'Loud'/'Warm'/'3D'/'Pure' for non-default)
+                cfgStore = { enabled: true, soundMode: 'cinema', cinemaStyle: 'spatial-ai' };
+                assert.strictEqual(pluginFresh.card().rows[0].value, '', 'spatial-ai (default) card row value == empty');
+                cfgStore = { enabled: true, soundMode: 'cinema', cinemaStyle: 'spatial-smooth' };
+                assert.strictEqual(pluginFresh.card().rows[0].value, 'Smooth', 'spatial-smooth card row value == Smooth');
+                cfgStore = { enabled: true, soundMode: 'cinema', cinemaStyle: 'amplify-3d' };
+                assert.strictEqual(pluginFresh.card().rows[0].value, 'Loud', 'amplify-3d card row value == Loud');
+                cfgStore = { enabled: true, soundMode: 'cinema', cinemaStyle: '3d-surround' };
+                assert.strictEqual(pluginFresh.card().rows[0].value, '3D', '3d-surround card row value == 3D');
+                cfgStore = { enabled: true, soundMode: 'cinema', cinemaStyle: 'living-room' };
+                assert.strictEqual(pluginFresh.card().rows[0].value, 'Warm', 'living-room card row value == Warm');
+                cfgStore = { enabled: true, soundMode: 'cinema', cinemaStyle: 'pure' };
+                assert.strictEqual(pluginFresh.card().rows[0].value, 'Pure', 'pure card row value == Pure');
+
+                // Defensive Atmos label hygiene: NEVER show Dolby Atmos on sw-mmpcmsink or non-Atmos codecs (e.g. PCM/AC3/DTS)
+                fs.writeFileSync(tmpStatus, JSON.stringify({
+                    state: 'active',
+                    output: 'tv-speakers',
+                    activePath: 'sw-mmpcmsink',
+                    dec0Locked: true,
+                    dec0Codec: 'MCH PCM',
+                    atmosPresent: true,
+                    passThrough: 'off'
+                }), 'utf8');
+                assert.strictEqual(pluginFresh.card().note, 'TV · Lossless', 'sw-mmpcmsink with stale atmosPresent=true must NOT show Dolby Atmos');
+
+                fs.writeFileSync(tmpStatus, JSON.stringify({
+                    state: 'active',
+                    output: 'tv-speakers',
+                    activePath: 'hw-mmaudiosink',
+                    dec0Locked: true,
+                    dec0Codec: 'AC3',
+                    atmosPresent: true,
+                    passThrough: 'off'
+                }), 'utf8');
+                assert.strictEqual(pluginFresh.card().note, 'TV · Dolby', 'Plain AC3 with stale atmosPresent=true must NOT show Dolby Atmos');
+
+                // TV DD+ non-Atmos check (<= 22 chars)
+                cfgStore = { enabled: true, soundMode: 'cinema' };
+                fs.writeFileSync(tmpStatus, JSON.stringify({
+                    state: 'active',
+                    output: 'tv-speakers',
+                    activePath: 'hw-mmaudiosink',
+                    dec0Locked: true,
+                    dec0Codec: 'EAC3',
+                    atmosPresent: false,
+                    passThrough: 'off'
+                }), 'utf8');
+                var cDd = pluginFresh.card();
+                assert.strictEqual(cDd.note, 'TV · DD+');
+                assert(cDd.note.length <= 22);
+
+                // Idle TV check
+                fs.writeFileSync(tmpStatus, JSON.stringify({
+                    state: 'active',
+                    output: 'tv-speakers',
+                    activePath: 'idle',
+                    passThrough: 'off'
+                }), 'utf8');
+                var cIdle = pluginFresh.card();
+                assert.strictEqual(cIdle.note, 'TV Speakers');
+                assert(cIdle.note.length <= 22);
+            } finally {
+                try { if (fs.existsSync(tmpStatus)) fs.unlinkSync(tmpStatus); } catch (e) {}
+            }
+        });
+    });
+
+    chain = chain.then(function () {
         return test('index.js POST /config waits for helper configFingerprint sync (prevents stale UI telemetry)', function () {
             var savedCfg3 = {};
             var pollCount = 0;
-            var currentFp = 'true|6.00|0.00|false|true|false|bit-exact|auto-mch|full|40|true|33554432|3.00';
+            var currentFp = 'true|cinema|spatial-ai|6.00|0.00|false|true|false|bit-exact|auto-mch|full|40|true|33554432|3.00|true|false';
             var plugin3 = pluginFactory({
                 id: 'audio-bridge',
                 dir: __dirname,
@@ -1006,7 +1461,7 @@ function runAll() {
                         pollCount++;
                         var synced = pollCount >= 3;
                         var effDsp = !synced;
-                        var fp = synced ? 'true|0.00|0.00|false|false|false|bit-exact|auto-mch|full|40|true|33554432|3.00' : currentFp;
+                        var fp = synced ? 'true|original|spatial-ai|6.00|0.00|false|false|false|bit-exact|auto-mch|full|40|true|33554432|3.00|true|false' : currentFp;
                         return Promise.resolve({
                             stdout: 'UNIT=active\nNATIVE=inactive\n' + JSON.stringify({
                                 state: 'active',
@@ -1045,7 +1500,7 @@ function runAll() {
 
             return plugin3.start().then(function () {
                 pollCount = 0;
-                return postCfg3({ tvParityGainDb: 0, dialogBoostDb: 0, limiterEnabled: false });
+                return postCfg3({ soundMode: 'original', dialogBoostDb: 0, limiterEnabled: false });
             }).then(function (r) {
                 var j = JSON.parse(r.body);
                 assert.strictEqual(r.statusCode, 200);

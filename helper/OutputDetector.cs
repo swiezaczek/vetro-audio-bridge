@@ -6,6 +6,14 @@ namespace AudioBridge;
 
 public sealed record MuseSinkSnapshot(bool MmpcmOpen, bool HwComprOpen);
 
+public sealed record ShellResult(
+    bool Ok,
+    int ExitCode,
+    bool TimedOut,
+    string Stdout,
+    string Stderr,
+    string? Error = null);
+
 public sealed record AudioOutputState(
     bool Ok,
     int? SpeakerSelection,
@@ -17,17 +25,61 @@ public sealed record AudioOutputState(
     bool ExternalSpeaker,
     string SpdifFormat = "unknown",
     string PassThrough = "unknown",
-    int? MainOutSource = null)
+    int? MainOutSource = null,
+    bool Dec0Locked = false,
+    string Dec0Codec = "unknown",
+    bool AtmosPresent = false,
+    int? Dec0Channels = null,
+    bool MainOutMuted = false,
+    int? DnseScene = null,
+    bool? Dnse3dOn = null,
+    DateTime ProbedAtUtc = default,
+    string? DnseAiSound = null,
+    int? AlsaAutoVol = null,
+    int? AlsaSoundMode = null)
 {
+    public static bool IsSymphonySelection(int? sel) =>
+        sel is 8 or 9 or 10 or 11 or 12 or 16 or 17 or 18;
+
+    public static bool IsBluetoothSelection(int? sel) =>
+        sel is 5 or 6;
+
+    public bool IsPassThroughActive =>
+        string.Equals(PassThrough, "on", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(PassThrough, "1", StringComparison.Ordinal);
+
+    public bool IsDigitalPassThroughOutput =>
+        Summary() is "earc" or "arc" or "hdmi" or "optical" or "symphony";
+
+    public bool IsEffectivePassThrough =>
+        IsPassThroughActive && IsDigitalPassThroughOutput;
+
     public string Summary()
     {
         if (!Ok) return "unknown";
+        if (SymphonyOn || IsSymphonySelection(SpeakerSelection)) return "symphony";
+        if (IsBluetoothSelection(SpeakerSelection)) return "bluetooth";
+        if (SpeakerSelection.HasValue && SpeakerSelection.Value != 0 && SpeakerSelection.Value != 2)
+        {
+            return SpeakerSelection.Value switch
+            {
+                1 => "optical",
+                3 => "sound-share",
+                4 => "wifi-speaker",
+                13 => "headphones",
+                14 => "line-out",
+                15 => "usb-headset",
+                19 => "auracast",
+                _ => $"external(spk={SpeakerSelection.Value})"
+            };
+        }
         if (EarcOn) return "earc";
         if (ArcOn) return "arc";
-        if (SymphonyOn) return "symphony";
-        if (WifiConnected) return "wifi-speaker";
         if (BtKernelOut) return "bluetooth";
-        if (ExternalSpeaker) return $"external(spk={SpeakerSelection})";
+        if (WifiConnected) return "wifi-speaker";
+        if (SpeakerSelection == 2) return "hdmi";
+        if (SpeakerSelection == 0) return ExternalSpeaker ? "external(spk=0)" : "tv-speakers";
+        if (ExternalSpeaker) return "external";
         return "tv-speakers";
     }
 
@@ -35,14 +87,22 @@ public sealed record AudioOutputState(
 
     // Only output-routing changes that affect ComputeEffectiveDsp() should trigger UpdateLiveHdr()
     public string Fingerprint() =>
-        $"{Ok}|{SpeakerSelection}|{EarcOn}|{ArcOn}|{SymphonyOn}|{WifiConnected}|{BtKernelOut}|{ExternalSpeaker}";
+        $"{Ok}|{SpeakerSelection}|{EarcOn}|{ArcOn}|{SymphonyOn}|{WifiConnected}|{BtKernelOut}|{ExternalSpeaker}|{IsEffectivePassThrough}";
 
     public string TelemetryFingerprint() =>
-        $"{Fingerprint()}|{SpdifFormat}|{PassThrough}|{MainOutSource}";
+        $"{Fingerprint()}|{SpdifFormat}|{PassThrough}|{MainOutSource}|{Dec0Locked}|{Dec0Codec}|{AtmosPresent}|{Dec0Channels}|{MainOutMuted}|{DnseScene}|{Dnse3dOn}|{DnseAiSound}|{AlsaAutoVol}|{AlsaSoundMode}";
 }
 
 public static class OutputDetector
 {
+    public static string ClassifyActivePath(AudioOutputState output, MuseSinkSnapshot sinks)
+    {
+        if (sinks.MmpcmOpen) return "sw-mmpcmsink";
+        if (sinks.HwComprOpen) return "hw-mmaudiosink";
+        if (output.MainOutSource == 10 && (output.Dec0Locked || !output.MainOutMuted)) return "plusplayer";
+        if (output.MainOutSource == 11) return "dec1";
+        return "idle";
+    }
     [DllImport("libcapi-media-sound-manager-tv.so.0", EntryPoint = "sound_manager_get_speaker_selection", CallingConvention = CallingConvention.Cdecl)]
     private static extern int NativeGetSpeakerSelection(out int speakerSelection);
 
@@ -94,10 +154,104 @@ public static class OutputDetector
         return new MuseSinkSnapshot(mmpcm, hwCompr);
     }
 
-    public static AudioOutputState Probe()
+    private static readonly object _dec0ChLock = new();
+    private static bool _dec0ChProbed;
+    private static string? _dec0ChControl;
+
+    private static string? GetCachedDec0ChannelControl()
     {
+        lock (_dec0ChLock)
+        {
+            if (_dec0ChProbed) return _dec0ChControl;
+        }
+        if (!OperatingSystem.IsLinux())
+        {
+            lock (_dec0ChLock) { _dec0ChProbed = true; _dec0ChControl = null; }
+            return null;
+        }
         try
         {
+            string found = RunShell(
+                "amixer -c 0 controls 2>/dev/null | grep -m 1 -iE \"dec0[^']*(channel|ch info|ch num|ch')\" | cut -d, -f1",
+                2000).Trim();
+            string? ctrl = Regex.IsMatch(found, @"^numid=\d+$") ? found : null;
+            lock (_dec0ChLock)
+            {
+                _dec0ChControl = ctrl;
+                _dec0ChProbed = true;
+            }
+            return ctrl;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static AudioOutputState? TryProbeNative()
+    {
+        if (!OperatingSystem.IsLinux() || !NativeAlsa.IsAvailable)
+            return null;
+
+        try
+        {
+            DateTime startedUtc = DateTime.UtcNow;
+            int? spk = TryGetFastSpeakerSelection();
+            if (!spk.HasValue)
+            {
+                var vconfRes = RunShellResult("vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null", 1500);
+                if (vconfRes.Ok) spk = ParseVconfInt(vconfRes.Stdout);
+            }
+
+            bool earcOk = NativeAlsa.TryReadBool("earc out enable", out bool earcVal);
+            bool arcOk = NativeAlsa.TryReadBool("arc out enable", out bool arcVal);
+            if (!spk.HasValue && !earcOk && !arcOk)
+                return null;
+
+            bool symphOn = NativeAlsa.TryReadBool("symphony sound enable", out bool symphVal) && symphVal;
+            bool wifiOn = NativeAlsa.TryReadInt("wifi speaker connected", out int wifiVal) && wifiVal != 0;
+            bool btOn = NativeAlsa.TryReadBool("bt kernel out buffer enable", out bool btVal) && btVal;
+            string spdifFmt = NativeAlsa.TryReadEnumName("spdif out format", out string spdifName, out _) ? spdifName : "unknown";
+            string passThrough = NativeAlsa.TryReadBool("pass through out", out bool ptVal) ? (ptVal ? "on" : "off") : "unknown";
+            int? mainOutSrc = NativeAlsa.TryReadInt("main out source select", out int srcVal) ? srcVal : (int?)null;
+            bool dec0Locked = NativeAlsa.TryReadBool("dec0 out lock state", out bool lockVal) && lockVal;
+            bool mainOutMuted = NativeAlsa.TryReadBool("main out mute", out bool muteVal) && muteVal;
+            string dec0Codec = NativeAlsa.TryReadEnumName("audio info dec0 codec", out string codecName, out _) ? codecName : "unknown";
+            bool atmosPresent = NativeAlsa.TryReadBool("atmos present info", out bool atmosVal) && atmosVal;
+            int? dnseScene = NativeAlsa.TryReadInt("dnse scene info", out int scnVal) ? scnVal : (int?)null;
+            bool? dnse3dOn = NativeAlsa.TryReadBool("dnse 3d sound enable", out bool d3dVal) ? d3dVal : (bool?)null;
+            string? dnseAiSound = NativeAlsa.TryReadIntVector("dnse ai sound", out string aiVec) ? aiVec : null;
+            int? alsaAutoVol = NativeAlsa.TryReadInt("dnse auto vol", out int avVal) ? avVal : (int?)null;
+            int? alsaSoundMode = NativeAlsa.TryReadInt("sound mode", out int smVal) ? smVal : (int?)null;
+
+            bool earcOn = earcOk && earcVal;
+            bool arcOn = arcOk && arcVal;
+            bool externalSpk = (spk.HasValue && spk.Value != 0) || earcOn || arcOn || symphOn || wifiOn || btOn;
+
+            return new AudioOutputState(
+                true, spk, earcOn, arcOn, symphOn, wifiOn, btOn, externalSpk,
+                spdifFmt, passThrough, mainOutSrc, dec0Locked, dec0Codec, atmosPresent,
+                Dec0Channels: null, MainOutMuted: mainOutMuted, DnseScene: dnseScene, Dnse3dOn: dnse3dOn, ProbedAtUtc: startedUtc,
+                DnseAiSound: dnseAiSound, AlsaAutoVol: alsaAutoVol, AlsaSoundMode: alsaSoundMode);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static AudioOutputState Probe()
+    {
+        var native = TryProbeNative();
+        if (native != null) return native;
+
+        try
+        {
+            string? dec0ChCtrl = GetCachedDec0ChannelControl();
+            string dec0ChCmd = !string.IsNullOrEmpty(dec0ChCtrl)
+                ? $"echo \"DEC0CH|$(amixer -c 0 cget {dec0ChCtrl} 2>/dev/null | grep -E 'Item #|: *values=' | tr '\\n' ';')\""
+                : "echo \"DEC0CH|\"";
+
             string script =
                 "echo \"SPK|$(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null)\"; " +
                 "echo \"EARC|$(amixer -c 0 cget 'name=earc out enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
@@ -107,10 +261,25 @@ public static class OutputDetector
                 "echo \"BT|$(amixer -c 0 cget 'name=bt kernel out buffer enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"SPDIF|$(amixer -c 0 cget 'name=spdif out format' 2>/dev/null | grep -E 'Item #|: *values=' | tr '\\n' ';')\"; " +
                 "echo \"PT|$(amixer -c 0 cget 'name=pass through out' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
-                "echo \"SRC|$(amixer -c 0 cget 'name=main out source select' 2>/dev/null | grep ': *values=' | tail -n 1)\"";
+                "echo \"SRC|$(amixer -c 0 cget 'name=main out source select' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"LOCK|$(amixer -c 0 cget 'name=dec0 out lock state' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"MUTE|$(amixer -c 0 cget 'name=main out mute' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"CODEC|$(amixer -c 0 cget 'name=audio info dec0 codec' 2>/dev/null | grep -E 'Item #|: *values=' | tr '\\n' ';')\"; " +
+                "echo \"ATMOS|$(amixer -c 0 cget 'name=atmos present info' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"SCN|$(amixer -c 0 cget 'name=dnse scene info' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"D3D|$(amixer -c 0 cget 'name=dnse 3d sound enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"AISOUND|$(amixer -c 0 cget 'name=dnse ai sound' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"AVALSA|$(amixer -c 0 cget 'name=dnse auto vol' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"SMALSA|$(amixer -c 0 cget 'name=sound mode' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                dec0ChCmd;
 
-            string stdout = RunShell(script, 3000);
-            return Parse(stdout);
+            DateTime startedUtc = DateTime.UtcNow;
+            ShellResult res = RunShellResult(script, 3000);
+            if (!res.Ok)
+            {
+                return new AudioOutputState(false, null, false, false, false, false, false, false);
+            }
+            return Parse(res.Stdout, startedUtc);
         }
         catch
         {
@@ -118,7 +287,7 @@ public static class OutputDetector
         }
     }
 
-    public static AudioOutputState Parse(string stdout)
+    public static AudioOutputState Parse(string stdout, DateTime probedAtUtc = default)
     {
         var map = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var raw in (stdout ?? "").Split('\n'))
@@ -134,9 +303,23 @@ public static class OutputDetector
         bool? symph = ParseAlsaBool(map.GetValueOrDefault("SYMPH"));
         int? wifi = ParseAlsaInt(map.GetValueOrDefault("WIFI"));
         bool? bt = ParseAlsaBool(map.GetValueOrDefault("BT"));
-        string spdifFmt = ParseSpdifFormat(map.GetValueOrDefault("SPDIF"));
+        string spdifFmt = ParseAlsaEnumOrValue(map.GetValueOrDefault("SPDIF"));
         string passThrough = ParseAlsaRawValue(map.GetValueOrDefault("PT"));
         int? mainOutSrc = ParseAlsaInt(map.GetValueOrDefault("SRC"));
+        bool? dec0LockBool = ParseAlsaBool(map.GetValueOrDefault("LOCK"));
+        int? dec0LockInt = ParseAlsaInt(map.GetValueOrDefault("LOCK"));
+        bool dec0Locked = dec0LockBool == true || (dec0LockInt.HasValue && dec0LockInt.Value != 0);
+        string dec0Codec = ParseAlsaEnumOrValue(map.GetValueOrDefault("CODEC"));
+        bool? atmosBool = ParseAlsaBool(map.GetValueOrDefault("ATMOS"));
+        int? atmosInt = ParseAlsaInt(map.GetValueOrDefault("ATMOS"));
+        bool atmosPresent = atmosBool == true || (atmosInt.HasValue && atmosInt.Value != 0);
+        int? dec0Channels = ParseDec0Channels(map.GetValueOrDefault("DEC0CH"));
+        bool mainOutMuted = ParseAlsaBool(map.GetValueOrDefault("MUTE")) ?? false;
+        int? dnseScene = ParseAlsaInt(map.GetValueOrDefault("SCN"));
+        bool? dnse3dOn = ParseAlsaBool(map.GetValueOrDefault("D3D"));
+        string? dnseAiSound = ParseAlsaVector(map.GetValueOrDefault("AISOUND"));
+        int? alsaAutoVol = ParseAlsaInt(map.GetValueOrDefault("AVALSA"));
+        int? alsaSoundMode = ParseAlsaInt(map.GetValueOrDefault("SMALSA"));
 
         bool ok = spk.HasValue || earc.HasValue || arc.HasValue;
         bool earcOn = earc == true;
@@ -146,7 +329,9 @@ public static class OutputDetector
         bool btOn = bt == true;
         bool externalSpk = (spk.HasValue && spk.Value != 0) || earcOn || arcOn || symphOn || wifiOn || btOn;
 
-        return new AudioOutputState(ok, spk, earcOn, arcOn, symphOn, wifiOn, btOn, externalSpk, spdifFmt, passThrough, mainOutSrc);
+        return new AudioOutputState(
+            ok, spk, earcOn, arcOn, symphOn, wifiOn, btOn, externalSpk,
+            spdifFmt, passThrough, mainOutSrc, dec0Locked, dec0Codec, atmosPresent, dec0Channels, mainOutMuted, dnseScene, dnse3dOn, probedAtUtc, dnseAiSound, alsaAutoVol, alsaSoundMode);
     }
 
     private static string ParseAlsaRawValue(string? s)
@@ -156,14 +341,34 @@ public static class OutputDetector
         return m.Success ? m.Groups[1].Value.Trim() : "unknown";
     }
 
-    private static string ParseSpdifFormat(string? s)
+    private static string ParseAlsaEnumOrValue(string? s)
     {
         if (string.IsNullOrWhiteSpace(s)) return "unknown";
-        var mVal = Regex.Match(s, @"values=(\d+)\b");
-        if (!mVal.Success) return "unknown";
+        var mVal = Regex.Match(s, @"values=(-?\d+)\b");
+        if (!mVal.Success) return ParseAlsaRawValue(s);
         string idx = mVal.Groups[1].Value;
         var mItem = Regex.Match(s, @"Item\s+#" + Regex.Escape(idx) + @"\s+'([^']+)'");
         return mItem.Success ? mItem.Groups[1].Value : idx;
+    }
+
+    public static int? ParseDec0Channels(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return null;
+        string item = ParseAlsaEnumOrValue(s);
+        if (item == "unknown") return null;
+        if (int.TryParse(item, out int n))
+        {
+            return (n >= 1 && n <= 16) ? n : null;
+        }
+        string low = item.ToLowerInvariant();
+        if (low.Contains("7.1") || low.Contains("8ch")) return 8;
+        if (low.Contains("5.1") || low.Contains("6ch") || low.Contains("3/2.1")) return 6;
+        if (low.Contains("5.0") || low.Contains("5ch") || low.Contains("3/2")) return 5;
+        if (low.Contains("3.1") || low.Contains("4ch")) return 4;
+        if (low.Contains("2.1") || low.Contains("3ch")) return 3;
+        if (low.Contains("2.0") || low.Contains("2ch") || low.Contains("2/0") || low.Contains("stereo") || low.Contains("dual")) return 2;
+        if (low.Contains("1.0") || low.Contains("1ch") || low.Contains("1/0") || low.Contains("mono")) return 1;
+        return null;
     }
 
     private static int? ParseVconfInt(string? s)
@@ -182,14 +387,81 @@ public static class OutputDetector
         return v == "on" || v == "1";
     }
 
-    private static int? ParseAlsaInt(string? s)
+    public static int? ParseAlsaInt(string? s)
     {
         if (string.IsNullOrWhiteSpace(s)) return null;
         var m = Regex.Match(s, @"values=(-?\d+)\b");
         return m.Success && int.TryParse(m.Groups[1].Value, out int v) ? v : null;
     }
 
-    public static string RunShell(string cmd, int timeoutMs = 4000)
+    public static string? ParseAlsaVector(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return null;
+        var m = Regex.Match(s, @"values=(-?\d+(?:\s*,\s*-?\d+)*)");
+        return m.Success ? Regex.Replace(m.Groups[1].Value, @"\s+", "") : null;
+    }
+
+    private static string TryReadTask(Task<string> task, int waitMs)
+    {
+        try
+        {
+            return task.Wait(waitMs) ? task.Result : "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static ShellResult RunProcessCore(ProcessStartInfo psi, int timeoutMs)
+    {
+        try
+        {
+            using var proc = Process.Start(psi);
+            if (proc == null)
+                return new ShellResult(false, -1, false, "", "", "process-start-null");
+            var tOut = proc.StandardOutput.ReadToEndAsync();
+            var tErr = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(timeoutMs))
+            {
+                try { proc.Kill(entireProcessTree: true); }
+                catch { try { proc.Kill(); } catch { } }
+                try { proc.WaitForExit(500); } catch { }
+                string partialOut = TryReadTask(tOut, 500);
+                string partialErr = TryReadTask(tErr, 500);
+                return new ShellResult(false, -1, true, partialOut, partialErr, $"timeout({timeoutMs}ms)");
+            }
+            string stderr = TryReadTask(tErr, 500);
+            string stdout = TryReadTask(tOut, 1000);
+            int exitCode = proc.ExitCode;
+            return new ShellResult(
+                exitCode == 0,
+                exitCode,
+                false,
+                stdout,
+                stderr,
+                exitCode == 0 ? null : $"exit({exitCode})");
+        }
+        catch (Exception ex)
+        {
+            return new ShellResult(false, -1, false, "", "", ex.Message);
+        }
+    }
+
+    public static ShellResult RunProcessResult(string fileName, IReadOnlyList<string> args, int timeoutMs = 4000)
+    {
+        var psi = new ProcessStartInfo(fileName)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        for (int i = 0; i < args.Count; i++)
+            psi.ArgumentList.Add(args[i]);
+        return RunProcessCore(psi, timeoutMs);
+    }
+
+    public static ShellResult RunShellResult(string cmd, int timeoutMs = 4000)
     {
         var psi = new ProcessStartInfo("/bin/sh")
         {
@@ -199,16 +471,9 @@ public static class OutputDetector
         };
         psi.ArgumentList.Add("-c");
         psi.ArgumentList.Add(cmd);
-        using var proc = Process.Start(psi)!;
-        var tOut = proc.StandardOutput.ReadToEndAsync();
-        var tErr = proc.StandardError.ReadToEndAsync();
-        if (!proc.WaitForExit(timeoutMs))
-        {
-            try { proc.Kill(entireProcessTree: true); }
-            catch { try { proc.Kill(); } catch { } }
-            return tOut.Wait(500) ? tOut.Result : "";
-        }
-        tErr.Wait(500);
-        return tOut.Wait(1000) ? tOut.Result : "";
+        return RunProcessCore(psi, timeoutMs);
     }
+
+    public static string RunShell(string cmd, int timeoutMs = 4000) =>
+        RunShellResult(cmd, timeoutMs).Stdout;
 }

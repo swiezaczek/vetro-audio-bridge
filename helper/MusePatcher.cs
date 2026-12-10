@@ -162,13 +162,19 @@ public static unsafe class MusePatcher
         return -1;
     }
 
-    public static RxpMapping? FindRxpMapping(int pid, string libSubstr)
+    public static RxpMapping? FindRxpMapping(int pid, string libSubstr) =>
+        FindMappingByPerm(pid, libSubstr, "r-xp");
+
+    public static RxpMapping? FindRwMapping(int pid, string libSubstr) =>
+        FindMappingByPerm(pid, libSubstr, "rw-p");
+
+    private static RxpMapping? FindMappingByPerm(int pid, string libSubstr, string perm)
     {
         try
         {
             foreach (var line in File.ReadAllLines($"/proc/{pid}/maps"))
             {
-                if (!line.Contains("r-xp") || !line.Contains(libSubstr)) continue;
+                if (!line.Contains(perm) || !line.Contains(libSubstr)) continue;
                 string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length < 6) continue;
                 int dash = parts[0].IndexOf('-');
@@ -181,6 +187,28 @@ public static unsafe class MusePatcher
         }
         catch { }
         return null;
+    }
+
+    public static int? ReadSwChannels(int musePid, uint mmfBase)
+    {
+        if (!OperatingSystem.IsLinux() || musePid <= 1 || mmfBase == 0) return null;
+        int fd = open($"/proc/{musePid}/mem", O_RDONLY);
+        if (fd < 0) return null;
+        try
+        {
+            byte[] buf = new byte[4];
+            if (!ReadMem(fd, mmfBase + Trampoline.OFF_SW_CHANNELS_RW, buf)) return null;
+            uint ch = BitConverter.ToUInt32(buf, 0);
+            return (ch >= 1 && ch <= 16) ? (int)ch : null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            close(fd);
+        }
     }
 
     public static string Sha256File(string path)
@@ -335,6 +363,7 @@ public static unsafe class MusePatcher
             return new PatchApplyResult(false, true, musePid, 0, false, false, fw.Detail);
 
         var mmfMap   = FindRxpMapping(musePid, "libmmfplayer.so.0.0.0");
+        var mmfRwMap = FindRwMapping(musePid, "libmmfplayer.so.0.0.0");
         var ffMap    = FindRxpMapping(musePid, "libgstffmpeg.so");
         var mmpcmMap = FindRxpMapping(musePid, "libgstmmpcmsink.so");
         if (mmfMap == null || ffMap == null)
@@ -348,8 +377,13 @@ public static unsafe class MusePatcher
         uint mmpcmBase = mmpcmMap != null ? (mmpcmMap.Start - mmpcmMap.FileOffset) : 0u;
         hdrMuseAddr = mmfBase + Trampoline.OFF_HDR;
 
+        // Verify libmmfplayer.so rw-p page covers our 4-byte swCh scratch cell @ 0x14c430 (immediately past .bss, before dl-minimal-malloc)
+        bool swChCellOk = mmfRwMap != null &&
+            mmfBase + Trampoline.OFF_SW_CHANNELS_RW >= mmfRwMap.Start &&
+            mmfBase + Trampoline.OFF_SW_CHANNELS_RW + 4u <= mmfRwMap.End;
+
         var patches = Trampoline.BuildCodePatches();
-        byte[] initHdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, hdrSeq: 2u);
+        byte[] initHdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, hdrSeq: 2u, swChCellAvailable: swChCellOk);
         byte[] initRegion = Trampoline.BuildInitRegion(initHdr);
 
         int fd = open($"/proc/{musePid}/mem", O_RDWR);
@@ -364,28 +398,45 @@ public static unsafe class MusePatcher
                 return new PatchApplyResult(false, false, musePid, 0, false, false, "read-0xref-failed");
 
             bool regionIsStock = curRegion.All(b => b == 0);
+            int autoplugAc3Off  = (int)(Trampoline.OFF_AUTOPLUG_AC3_CODE - Trampoline.OFF_3B_CODE);
             int code3aOff       = (int)(Trampoline.OFF_3A_CODE - Trampoline.OFF_3B_CODE);
             int waitMmpcmOff    = (int)(Trampoline.OFF_WAIT_MMPCM_CODE - Trampoline.OFF_3B_CODE);
             int iniOff          = (int)(Trampoline.OFF_INI_CODE - Trampoline.OFF_3B_CODE);
             int trackCapOff     = (int)(Trampoline.OFF_TRACKCAP_CODE - Trampoline.OFF_3B_CODE);
             int trackInfoCapOff = (int)(Trampoline.OFF_TRACKINFOCAP_CODE - Trampoline.OFF_3B_CODE);
-            int attachProbeOff  = (int)(Trampoline.OFF_ATTACH_PROBE_CODE - Trampoline.OFF_3B_CODE);
             int setArgDupOff    = (int)(Trampoline.OFF_SETARGDUP_CODE - Trampoline.OFF_3B_CODE);
+            int helper3bOff     = (int)(Trampoline.OFF_3B_HELPER_CODE - Trampoline.OFF_3B_CODE);
+            int attachProbeOff  = (int)(Trampoline.OFF_ATTACH_PROBE_CODE - Trampoline.OFF_3B_CODE);
             int probeOff        = (int)(Trampoline.OFF_PROBE_CODE - Trampoline.OFF_3B_CODE);
 
             bool regionIsOurs =
                 curRegion.AsSpan(0, Trampoline.Code3B.Length).SequenceEqual(Trampoline.Code3B) &&
+                curRegion.AsSpan(autoplugAc3Off, Trampoline.CodeAutoplugAc3.Length).SequenceEqual(Trampoline.CodeAutoplugAc3) &&
                 curRegion.AsSpan(code3aOff, Trampoline.Code3A.Length).SequenceEqual(Trampoline.Code3A) &&
                 curRegion.AsSpan(waitMmpcmOff, Trampoline.CodeWaitMmpcm.Length).SequenceEqual(Trampoline.CodeWaitMmpcm) &&
                 curRegion.AsSpan(iniOff, Trampoline.CodeIni.Length).SequenceEqual(Trampoline.CodeIni) &&
                 curRegion.AsSpan(trackCapOff, Trampoline.CodeTrackCap.Length).SequenceEqual(Trampoline.CodeTrackCap) &&
                 curRegion.AsSpan(trackInfoCapOff, Trampoline.CodeTrackInfoCap.Length).SequenceEqual(Trampoline.CodeTrackInfoCap) &&
                 curRegion.AsSpan(setArgDupOff, Trampoline.CodeSetArgDup.Length).SequenceEqual(Trampoline.CodeSetArgDup) &&
+                curRegion.AsSpan(helper3bOff, Trampoline.Code3BHelper.Length).SequenceEqual(Trampoline.Code3BHelper) &&
                 curRegion.AsSpan(attachProbeOff, Trampoline.AttachProbe.Length).SequenceEqual(Trampoline.AttachProbe) &&
                 curRegion.AsSpan(probeOff, Trampoline.CodeProbe.Length).SequenceEqual(Trampoline.CodeProbe);
 
             if (!regionIsStock && !regionIsOurs)
                 return new PatchApplyResult(false, true, musePid, 0, false, false, "0xref-region-unexpected-bytes");
+
+            if (swChCellOk)
+            {
+                byte[] curSwCh = new byte[4];
+                if (!ReadMem(fd, mmfBase + Trampoline.OFF_SW_CHANNELS_RW, curSwCh))
+                    return new PatchApplyResult(false, false, musePid, 0, false, false, "read-swch-cell-failed");
+                byte[] stockSwCh = ReadDiskBytes(Trampoline.LIB_MMF, Trampoline.OFF_SW_CHANNELS_DISK, 4) ?? Trampoline.EXPECTED_SW_CHANNELS_STOCK;
+                uint curSwChVal = BitConverter.ToUInt32(curSwCh, 0);
+                bool swChIsStock = curSwCh.SequenceEqual(stockSwCh);
+                bool swChIsValidLive = curSwChVal <= 16u;
+                if (regionIsStock && !swChIsStock && !swChIsValidLive)
+                    return new PatchApplyResult(false, true, musePid, 0, false, false, "swch-cell-unexpected-bytes");
+            }
 
             bool mmpcmCaveIsStock = false;
             bool mmpcmCaveIsOurs = false;
@@ -442,11 +493,13 @@ public static unsafe class MusePatcher
             //    - Otherwise write 0-xref code+HDR FIRST, then libgstmmpcmsink cave (if mapped), then core patches, then hooks LAST.
             if (regionIsOurs)
             {
-                if (!WriteHdrSeqlock(fd, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null))
+                if (!WriteHdrSeqlock(fd, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, swChCellOk))
                     return new PatchApplyResult(false, false, musePid, 0, false, false, "write-hdr-seqlock-failed");
             }
             else
             {
+                if (swChCellOk)
+                    WriteMem(fd, mmfBase + Trampoline.OFF_SW_CHANNELS_RW, BitConverter.GetBytes(0u));
                 if (!WriteMem(fd, mmfBase + Trampoline.OFF_3B_CODE, initRegion))
                     return new PatchApplyResult(false, false, musePid, 0, false, false, "write-0xref-failed");
             }
@@ -493,7 +546,7 @@ public static unsafe class MusePatcher
         }
     }
 
-    private static bool WriteHdrSeqlock(int fd, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady)
+    private static bool WriteHdrSeqlock(int fd, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady, bool swChCellAvailable = true)
     {
         byte[] seqBytes = new byte[4];
         if (!ReadMem(fd, hdrMuseAddr + 0x8cu, seqBytes)) return false;
@@ -505,7 +558,7 @@ public static unsafe class MusePatcher
         byte[] mmpcmBytes = new byte[4];
         bool curMmpcm = ReadMem(fd, hdrMuseAddr + 0x54u, mmpcmBytes) && BitConverter.ToUInt32(mmpcmBytes, 0) != 0;
 
-        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq);
+        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq, swChCellAvailable: swChCellAvailable);
 
         // 3-step seqlock:
         //   1) odd seq+1 -> signals readers (CodeProbe / Code3B) that a write is in progress
@@ -648,11 +701,15 @@ public static unsafe class MusePatcher
         if (musePid <= 1 || mmfBase == 0 || hdrMuseAddr == 0 || syms == null) return false;
         lock (PatchLock)
         {
+            var mmfRwMap = FindRwMapping(musePid, "libmmfplayer.so.0.0.0");
+            bool swChCellOk = mmfRwMap != null &&
+                mmfBase + Trampoline.OFF_SW_CHANNELS_RW >= mmfRwMap.Start &&
+                mmfBase + Trampoline.OFF_SW_CHANNELS_RW + 4u <= mmfRwMap.End;
             int fd = open($"/proc/{musePid}/mem", O_RDWR);
             if (fd < 0) return false;
             try
             {
-                return WriteHdrSeqlock(fd, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady);
+                return WriteHdrSeqlock(fd, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk);
             }
             finally
             {
@@ -734,6 +791,20 @@ public static unsafe class MusePatcher
                 byte[] rb = new byte[stockRegion.Length];
                 if (ReadMem(fd, mmfBase + Trampoline.OFF_3B_CODE, rb) && rb.SequenceEqual(stockRegion))
                     ok++;
+            }
+
+            // Restore 4-byte swCh scratch cell @ 0x14c430 back to exact stock ELF shdr disk bytes
+            var mmfRwMap = FindRwMapping(musePid, "libmmfplayer.so.0.0.0");
+            if (mmfRwMap != null &&
+                mmfBase + Trampoline.OFF_SW_CHANNELS_RW >= mmfRwMap.Start &&
+                mmfBase + Trampoline.OFF_SW_CHANNELS_RW + 4u <= mmfRwMap.End)
+            {
+                byte[] stockSwCh = ReadDiskBytes(Trampoline.LIB_MMF, Trampoline.OFF_SW_CHANNELS_DISK, 4) ?? Trampoline.EXPECTED_SW_CHANNELS_STOCK;
+                byte[] curSwCh = new byte[4];
+                if (ReadMem(fd, mmfBase + Trampoline.OFF_SW_CHANNELS_RW, curSwCh) && !curSwCh.SequenceEqual(stockSwCh))
+                {
+                    WriteMem(fd, mmfBase + Trampoline.OFF_SW_CHANNELS_RW, stockSwCh);
+                }
             }
 
             if (mmpcmMap != null)

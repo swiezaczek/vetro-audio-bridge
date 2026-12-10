@@ -60,6 +60,31 @@ function shellQuote(s) {
     return "'" + String(s || '').replace(/'/g, "'\"'\"'") + "'";
 }
 
+// Quote-free & backslash-free POSIX snippet safe inside systemd ExecStopPost=/bin/sh -c "..."
+// Bug Fix #4: f() and g() use $* (not $1..$4 / $1..$3) so 4-arg Get7bandEqualizer uu $b 1 and 5-arg Set7bandEqualizer iii $b $de 0 work cleanly.
+// Hard Safety Interlock: ALWAYS forces dnse 3d sound enable = off BEFORE restoring SoundMode / AI=1 (AI=1 + 3D=on cancels surrounds by -38..-50 dB!).
+// NEVER calls Reset7bandEqualizer (hardcodes save_type=1 -> flash write to .avoc.db!).
+function buildRestoreTvDspSnippet() {
+    return 'm(){ amixer -c 0 $*;};' +
+        'c(){ s=$(m controls|grep -m1 $1);case $s in n*) m cset ${s%%,*} $2;;esac;};' +
+        'c dnse.3d.sound.enable.$ off;' +
+        'set -- x $(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null);case $5 in 0) ' +
+        'a=org.tizen.tv.avoc;f(){ busctl --timeout=1 call $a /org/tizen/tv/avoc $a.AvOutputControl $*;};' +
+        'g(){ set -- x $(f $*);[ x$4 = x0 ]&&echo $3||echo x;};' +
+        't=0;k=SoundMode;d=$(g Get$k u 1);l=$(g Get$k u 0);' +
+        'case $d in [0-9]|[0-9][0-9]) [ $d != $l ]&&{ f Set$k uu $d 0;t=1;};;esac;' +
+        '[ $t = 1 ]&&sleep 0.35;' +
+        'k=AutoVolume;d=$(g Get$k u 1);l=$(g Get$k u 0);' +
+        'case $d in 0|1|2) [ $t$d != 0$l ]&&f Set$k uu $d 0;;esac;' +
+        'ai=$(g GetAiAudioSceneBased);' +
+        'case $ai in 0|1) s=$(m controls|grep -m1 dnse.scene.info.$);sc=x;' +
+        'case $s in n*) set -- x $(m cget ${s%%,*}|grep :.values=);sc=${3:-x};;esac;' +
+        'case $ai$t:$sc in 11:*|10:*=0*|10:x|01:*|00:*=[1-9]*) f SetAiAudioSceneBased ii $ai 0;;esac;;esac;' +
+        'for b in 0 1 2 3 4 5 6;do de=$(g Get7bandEqualizer uu $b 1);le=$(g Get7bandEqualizer uu $b 0);' +
+        'case $de in [0-9]|[0-9][0-9]|100) [ $de != $le ]&&f Set7bandEqualizer iii $b $de 0;;esac;done;;esac;' +
+        'c dnse.ai.sound.$ 0,0,0,0,0,0,0,0';
+}
+
 function createHelperManager(opts) {
     opts = opts || {};
     var pluginDir = opts.pluginDir || __dirname;
@@ -98,6 +123,7 @@ function createHelperManager(opts) {
             }
             var rtB64 = toBuf(RUNTIME_CONFIG_JSON, 'utf8').toString('base64');
             var cmd = 'set -e; mkdir -p ' + WORK_DIR + '; chmod 0755 ' + WORK_DIR + '; ' +
+                'chsmack -a "_" ' + WORK_DIR + ' >/dev/null 2>&1 || true; ' +
                 'printf %s ' + shellQuote(rtB64) + ' | base64 -d > ' + RUNTIME_CFG_PATH + '.tmp; ' +
                 'chsmack -a "_" ' + RUNTIME_CFG_PATH + '.tmp >/dev/null 2>&1 || true; ' +
                 'mv -f ' + RUNTIME_CFG_PATH + '.tmp ' + RUNTIME_CFG_PATH + '; ' +
@@ -116,6 +142,8 @@ function createHelperManager(opts) {
     function writeHelperConfig(cfg) {
         var json = JSON.stringify({
             enabled: cfg.enabled !== false,
+            soundMode: cfg.soundMode,
+            cinemaStyle: cfg.cinemaStyle,
             tvParityGainDb: cfg.tvParityGainDb,
             dialogBoostDb: cfg.dialogBoostDb,
             extraDialog: cfg.extraDialog === true,
@@ -127,27 +155,16 @@ function createHelperManager(opts) {
             fastRenderingMs: cfg.fastRenderingMs,
             vodBufferTuning: cfg.vodBufferTuning !== false,
             httpMaxRingBufferBytes: cfg.httpMaxRingBufferBytes,
-            httpBufferingTimeSec: cfg.httpBufferingTimeSec
+            httpBufferingTimeSec: cfg.httpBufferingTimeSec,
+            ac3DialogBoost: cfg.ac3DialogBoost !== false,
+            eac3DialogBoost: cfg.eac3DialogBoost === true
         });
         var b64 = toBuf(json, 'utf8').toString('base64');
-        var cmd = 'set -e; mkdir -p ' + WORK_DIR + '; printf %s ' + shellQuote(b64) +
+        var cmd = 'set -e; mkdir -p ' + WORK_DIR + '; chmod 0755 ' + WORK_DIR + '; ' +
+            'chsmack -a "_" ' + WORK_DIR + ' >/dev/null 2>&1 || true; ' +
+            'printf %s ' + shellQuote(b64) +
             ' | base64 -d > ' + HELPER_CFG_PATH + '.tmp && mv -f ' + HELPER_CFG_PATH + '.tmp ' + HELPER_CFG_PATH;
         return execChecked(cmd, 5000, 'writeHelperConfig');
-    }
-
-    // Quote-free & backslash-free POSIX snippet safe inside systemd ExecStopPost=/bin/sh -c "..."
-    function buildRestoreTvDspSnippet() {
-        return 'set -- x $(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null); case $5 in 0) ' +
-            'f(){ busctl --timeout=1 call org.tizen.tv.avoc /org/tizen/tv/avoc org.tizen.tv.avoc.AvOutputControl $1 $2 $3 $4; }; ' +
-            'g(){ set -- x $(f $1 $2 $3); [ ${4:-x} = 0 ] && echo $3 || echo x; }; ' +
-            'dm=$(g GetSoundMode u 1); lm=$(g GetSoundMode u 0); ' +
-            'case $dm in [0-9]|[0-9][0-9]) [ $dm != $lm ] && f SetSoundMode uu $dm 0 || true ;; esac; ' +
-            'da=$(g GetAutoVolume u 1); la=$(g GetAutoVolume u 0); ' +
-            'case $da in 0|1|2) [ $da != $la ] && f SetAutoVolume uu $da 0 || true ;; esac; ' +
-            'dai=$(g GetAiAudioSceneBased); ' +
-            'case $dai in 1) ds=$(amixer -c 0 controls | grep -m 1 name=.dnse.scene.info.$ | cut -d, -f1); sc=x; ' +
-            'case ${ds:-x} in numid=[0-9]*) set -- x $(amixer -c 0 cget $ds | grep :.values= | tail -n 1); sc=${3:-x} ;; esac; ' +
-            'case $sc in values=0|values=0,*|x) sleep 0.15; f SetAiAudioSceneBased ii 1 0 || true ;; esac ;; esac ;; esac';
     }
 
     function stopUnitOnly() {
@@ -173,8 +190,8 @@ function createHelperManager(opts) {
             // UEP-safe signed /bin/sh -c ExecStopPost safety net (zero unsigned .sh files!)
             // Unmounts pp-whitelist RAM bind-mount and runs --restore-only (with shell AVOC DB fallback) so a sudden crash leaves zero dangling mounts or TV DSP overrides.
             var stopPostCmd = '/bin/sh -c "' + ppWhitelist.buildExecStopPostSnippet() +
-                '; rc=1; [ -f ' + DLL_PATH + ' ] && DOTNET_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH +
-                ' --restore-only >/dev/null 2>&1 && rc=0; [ $rc = 0 ] || { ' + buildRestoreTvDspSnippet() + '; }; true"';
+                ';d=' + DLL_PATH + ';([ -f $d ]&&DOTNET_EnableDiagnostics=0 ' + DOTNET_BIN +
+                ' $d --restore-only)||{ ' + buildRestoreTvDspSnippet() + ';};true"';
             var args = [
                 'systemd-run',
                 '--unit=' + UNIT_NAME,
@@ -188,13 +205,12 @@ function createHelperManager(opts) {
                 DOTNET_BIN, DLL_PATH,
                 '--watch',
                 '--parent-pid', String(ppid),
-                '--parent-start', String(pstart),
-                '--config', HELPER_CFG_PATH,
-                '--status', STATUS_PATH
+                '--parent-start', String(pstart)
             ];
             var cmdParts = [];
             for (var i = 0; i < args.length; i++) {
-                cmdParts.push(shellQuote(args[i]));
+                var a = String(args[i]);
+                cmdParts.push(/^[A-Za-z0-9_./:=+-]+$/.test(a) ? a : shellQuote(a));
             }
             var cmd = 'rm -f ' + STATUS_PATH + '; ' + cmdParts.join(' ');
             return execChecked(cmd, 12000, 'startWatcher').then(function (r) {
@@ -265,6 +281,7 @@ function createHelperManager(opts) {
     return {
         WORK_DIR: WORK_DIR,
         DLL_PATH: DLL_PATH,
+        STATUS_PATH: STATUS_PATH,
         UNIT_NAME: UNIT_NAME,
         LEGACY_UNIT_NAME: LEGACY_UNIT_NAME,
         extractBinary: extractBinary,
@@ -280,9 +297,11 @@ function createHelperManager(opts) {
 
 module.exports = {
     WORK_DIR: WORK_DIR,
+    STATUS_PATH: STATUS_PATH,
     UNIT_NAME: UNIT_NAME,
     LEGACY_UNIT_NAME: LEGACY_UNIT_NAME,
     parseJsonLine: parseJsonLine,
     readParentStartTicks: readParentStartTicks,
+    buildRestoreTvDspSnippet: buildRestoreTvDspSnippet,
     createHelperManager: createHelperManager
 };

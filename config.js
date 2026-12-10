@@ -2,6 +2,8 @@
 
 var DEFAULTS = {
     enabled: true,
+    soundMode: 'cinema',
+    cinemaStyle: 'spatial-ai',
     tvParityGainDb: 6,
     dialogBoostDb: 0,
     extraDialog: false,
@@ -15,9 +17,13 @@ var DEFAULTS = {
     httpMaxRingBufferBytes: 33554432,
     httpBufferingTimeSec: 3.0,
     routeHttpToMuse: true,
-    wrtDeviceProfile: false
+    wrtDeviceProfile: false,
+    ac3DialogBoost: true,
+    eac3DialogBoost: false
 };
 
+var VALID_SOUND_MODES = ['cinema', 'dialog', 'night', 'original'];
+var VALID_CINEMA_STYLES = ['spatial-ai', 'spatial-smooth', 'amplify-3d', 'living-room', '3d-surround', 'pure'];
 var VALID_EARC_MODES = ['bit-exact', 'keep-dsp', 'force-dsp'];
 var VALID_OUTPUT_MODES = ['auto-mch', 'stereo-downmix'];
 var VALID_GUARD_MODES = ['full', 'keep-tone', 'off'];
@@ -32,6 +38,25 @@ function clampNumber(val, min, max, fallback) {
 
 function normalize(raw) {
     raw = raw && typeof raw === 'object' ? raw : {};
+
+    var soundMode = raw.soundMode !== undefined ? String(raw.soundMode) : '';
+    if (VALID_SOUND_MODES.indexOf(soundMode) < 0) {
+        if (raw.nightMode === true) {
+            soundMode = 'night';
+        } else if (raw.tvParityGainDb === 0 && raw.dialogBoostDb === 0 && !raw.extraDialog && raw.limiterEnabled === false) {
+            soundMode = 'original';
+        } else if (typeof raw.dialogBoostDb === 'number' && raw.dialogBoostDb >= 6) {
+            soundMode = 'dialog';
+        } else {
+            soundMode = DEFAULTS.soundMode;
+        }
+    }
+
+    var nightMode = soundMode === 'night';
+
+    var cinemaStyle = String(raw.cinemaStyle || DEFAULTS.cinemaStyle);
+    if (VALID_CINEMA_STYLES.indexOf(cinemaStyle) < 0) cinemaStyle = DEFAULTS.cinemaStyle;
+
     var earcMode = String(raw.earcDspMode || DEFAULTS.earcDspMode);
     if (VALID_EARC_MODES.indexOf(earcMode) < 0) earcMode = DEFAULTS.earcDspMode;
 
@@ -48,6 +73,8 @@ function normalize(raw) {
 
     return {
         enabled: raw.enabled !== false,
+        soundMode: soundMode,
+        cinemaStyle: cinemaStyle,
         tvParityGainDb: Math.round(clampNumber(
             raw.tvParityGainDb !== undefined ? raw.tvParityGainDb : DEFAULTS.tvParityGainDb,
             0, 9, DEFAULTS.tvParityGainDb
@@ -58,7 +85,7 @@ function normalize(raw) {
         ) * 10) / 10,
         extraDialog: raw.extraDialog === true,
         limiterEnabled: raw.limiterEnabled !== false,
-        nightMode: raw.nightMode === true,
+        nightMode: nightMode,
         earcDspMode: earcMode,
         outputMode: outputMode,
         tvDspGuardMode: guardMode,
@@ -73,7 +100,9 @@ function normalize(raw) {
             1.0, 10.0, DEFAULTS.httpBufferingTimeSec
         ) * 10) / 10,
         routeHttpToMuse: raw.routeHttpToMuse !== false,
-        wrtDeviceProfile: raw.wrtDeviceProfile === true
+        wrtDeviceProfile: raw.wrtDeviceProfile === true,
+        ac3DialogBoost: raw.ac3DialogBoost !== false,
+        eac3DialogBoost: raw.eac3DialogBoost === true
     };
 }
 
@@ -89,24 +118,33 @@ function isExternalOutput(output) {
     return false;
 }
 
+// Sound mode presets are strictly independent of the Layer 0A `enabled` axis (never flip `enabled`)
+// and 100% deterministic (no inherited fields from previous clicks).
 function presetForId(id, opts) {
     opts = opts || {};
     var ext = isExternalOutput(opts.output);
     if (id === 'preset.cinema') {
-        return { enabled: true, tvParityGainDb: 6, dialogBoostDb: 0, limiterEnabled: true, nightMode: false };
+        var pCin = { soundMode: 'cinema', tvParityGainDb: 6, dialogBoostDb: 0, extraDialog: false, limiterEnabled: true, nightMode: false, tvDspGuardMode: 'full' };
+        if (ext) pCin.earcDspMode = 'bit-exact';
+        return pCin;
     }
     if (id === 'preset.dialog') {
-        var pDialog = { enabled: true, tvParityGainDb: 6, dialogBoostDb: 6, limiterEnabled: true, nightMode: false };
+        var pDialog = { soundMode: 'dialog', tvParityGainDb: 6, dialogBoostDb: 6, extraDialog: false, limiterEnabled: true, nightMode: false, tvDspGuardMode: 'full' };
         if (ext) pDialog.earcDspMode = 'keep-dsp';
         return pDialog;
     }
+    if (id === 'preset.maxdialog') {
+        var pMax = { soundMode: 'dialog', tvParityGainDb: 6, dialogBoostDb: 9, extraDialog: false, limiterEnabled: true, nightMode: false, tvDspGuardMode: 'full' };
+        if (ext) pMax.earcDspMode = 'keep-dsp';
+        return pMax;
+    }
     if (id === 'preset.night') {
-        var pNight = { enabled: true, tvParityGainDb: 3, dialogBoostDb: 3, limiterEnabled: true, nightMode: true };
+        var pNight = { soundMode: 'night', tvParityGainDb: 6, dialogBoostDb: 3, extraDialog: false, limiterEnabled: true, nightMode: true, tvDspGuardMode: 'full' };
         if (ext) pNight.earcDspMode = 'keep-dsp';
         return pNight;
     }
-    if (id === 'preset.bitexact') {
-        return { enabled: true, tvParityGainDb: 0, dialogBoostDb: 0, extraDialog: false, limiterEnabled: false, nightMode: false, earcDspMode: 'bit-exact' };
+    if (id === 'preset.original' || id === 'preset.bitexact') {
+        return { soundMode: 'original', tvParityGainDb: 6, dialogBoostDb: 0, extraDialog: false, limiterEnabled: false, nightMode: false, earcDspMode: 'bit-exact' };
     }
     if (id === 'preset.off') {
         return { enabled: false };
@@ -114,18 +152,22 @@ function presetForId(id, opts) {
     return null;
 }
 
-function activePresetId(cfg, output) {
+function activePresetId(cfg) {
     cfg = normalize(cfg);
     if (!cfg.enabled) return 'preset.off';
-    if (isExternalOutput(output) && cfg.earcDspMode === 'bit-exact') return 'preset.bitexact';
-    if (cfg.nightMode) return 'preset.night';
-    if (cfg.tvParityGainDb === 0 && cfg.dialogBoostDb === 0 && !cfg.extraDialog && !cfg.limiterEnabled) return 'preset.bitexact';
-    if (cfg.dialogBoostDb >= 6) return 'preset.dialog';
+    if (cfg.soundMode === 'original') return 'preset.original';
+    if (cfg.soundMode === 'night') return 'preset.night';
+    if (cfg.soundMode === 'dialog') {
+        var effDlg = cfg.dialogBoostDb + (cfg.extraDialog ? 3 : 0);
+        return effDlg >= 9 ? 'preset.maxdialog' : 'preset.dialog';
+    }
     return 'preset.cinema';
 }
 
 module.exports = {
     DEFAULTS: DEFAULTS,
+    VALID_SOUND_MODES: VALID_SOUND_MODES,
+    VALID_CINEMA_STYLES: VALID_CINEMA_STYLES,
     VALID_EARC_MODES: VALID_EARC_MODES,
     VALID_OUTPUT_MODES: VALID_OUTPUT_MODES,
     VALID_GUARD_MODES: VALID_GUARD_MODES,

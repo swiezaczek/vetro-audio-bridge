@@ -25,6 +25,8 @@ public static class Program
                 return RunRestoreOnly();
             case "--verify-stock":
                 return RunVerifyStock();
+            case "--bench-native":
+                return RunBenchNative();
             case "--watch":
                 return RunWatch(args);
             case "--smoke-play":
@@ -44,18 +46,21 @@ public static class Program
 
         // 1. Verify Trampoline geometry sits inside a single 4 KiB page (0x139000..0x139fff) and < 0x139da8
         Assert(Trampoline.OFF_3B_CODE == 0x1393e0, "OFF_3B_CODE");
-        Assert(Trampoline.OFF_3B_CODE + (uint)Trampoline.Code3B.Length <= Trampoline.OFF_3A_CODE, "Code3B overlap");
+        Assert(Trampoline.OFF_3B_CODE + (uint)Trampoline.Code3B.Length <= Trampoline.OFF_AUTOPLUG_AC3_CODE, "Code3B/CodeAutoplugAc3 overlap");
+        Assert(Trampoline.OFF_AUTOPLUG_AC3_CODE + (uint)Trampoline.CodeAutoplugAc3.Length <= Trampoline.OFF_3A_CODE, "CodeAutoplugAc3/Code3A overlap");
         Assert(Trampoline.OFF_3A_CODE + (uint)Trampoline.Code3A.Length <= Trampoline.OFF_WAIT_MMPCM_CODE, "Code3A overlap");
         Assert(Trampoline.OFF_WAIT_MMPCM_CODE + (uint)Trampoline.CodeWaitMmpcm.Length <= Trampoline.OFF_INI_CODE, "CodeWaitMmpcm overlap");
         Assert(Trampoline.OFF_INI_CODE + (uint)Trampoline.CodeIni.Length <= Trampoline.OFF_TRACKCAP_CODE, "CodeIni overlap");
         Assert(Trampoline.OFF_TRACKCAP_CODE + (uint)Trampoline.CodeTrackCap.Length <= Trampoline.OFF_TRACKINFOCAP_CODE, "CodeTrackCap overlap");
         Assert(Trampoline.OFF_TRACKINFOCAP_CODE + (uint)Trampoline.CodeTrackInfoCap.Length <= Trampoline.OFF_HDR, "CodeTrackInfoCap overlap");
         Assert(Trampoline.OFF_HDR + (uint)Trampoline.HDR_LEN <= Trampoline.OFF_SETARGDUP_CODE, "HDR/CodeSetArgDup overlap");
-        Assert(Trampoline.OFF_SETARGDUP_CODE + (uint)Trampoline.CodeSetArgDup.Length <= Trampoline.OFF_ATTACH_PROBE_CODE, "CodeSetArgDup/AttachProbe overlap");
+        Assert(Trampoline.OFF_SETARGDUP_CODE + (uint)Trampoline.CodeSetArgDup.Length <= Trampoline.OFF_3B_HELPER_CODE, "CodeSetArgDup/Code3BHelper overlap");
+        Assert(Trampoline.OFF_3B_HELPER_CODE + (uint)Trampoline.Code3BHelper.Length <= Trampoline.OFF_ATTACH_PROBE_CODE, "Code3BHelper/AttachProbe overlap");
         Assert(Trampoline.OFF_ATTACH_PROBE_CODE + (uint)Trampoline.AttachProbe.Length <= Trampoline.OFF_PROBE_CODE, "AttachProbe/CodeProbe overlap");
         Assert(Trampoline.OFF_PROBE_CODE + (uint)Trampoline.CodeProbe.Length <= 0x139da8, "0-xref end overflow");
         Assert((Trampoline.OFF_3B_CODE >> 12) == ((Trampoline.OFF_PROBE_CODE + (uint)Trampoline.CodeProbe.Length - 1) >> 12),
             "Entire trampoline + HDR + CodeProbe must fit in single 4 KiB page");
+        Assert(Trampoline.OFF_SW_CHANNELS_RW == 0x14c430 && Trampoline.OFF_SW_CHANNELS_RW + 4u <= 0x14c76c, "swCh cell must sit in shdr tail (0x14c430..0x14c76c) before dl-minimal-malloc");
         Assert(Trampoline.OFF_MMPCM_CAVE == 0xba0c, "OFF_MMPCM_CAVE");
         Assert(Trampoline.OFF_MMPCM_CAVE + (uint)Trampoline.MmpcmCave.Length <= Trampoline.OFF_MMPCM_CAVE_END,
             "MmpcmCave must fit strictly inside 0xba0c..0xbdc4");
@@ -76,16 +81,26 @@ public static class Program
         }
         Assert(idxInfoCap >= 0 && idxCountCap >= 0 && idxInfoCap < idxCountCap,
             "mmf_hook_track_info_cap must precede mmf_hook_track_cap");
+        var ac3Autoplug = patches.First(p => p.Label == "mmf_autoplug_truehd_noini");
+        Assert(ac3Autoplug.Expected.Length == 84, $"mmf_autoplug_truehd_noini expected 84 B, got {ac3Autoplug.Expected.Length}");
 
-        // 3. Verify BuildMixMatrix & BuildDownmixMatrix bounds (strict <= 1.0, row L1 sum <= 1.0, FC ratio)
+        // 3. Verify BuildMixMatrix & BuildDownmixMatrix bounds (3.0/4.0/5.0 -> 5.1 6x3/6x4/6x5, 6x6, 8x8; 2x3/2x4/2x5/2x6/2x8)
+        string mx3 = Trampoline.BuildMixMatrix(3, 6.0);
+        string mx4 = Trampoline.BuildMixMatrix(4, 0.0);
+        string mx5 = Trampoline.BuildMixMatrix(5, 6.0);
         string mx6 = Trampoline.BuildMixMatrix(6, 6.0);
         string mx8 = Trampoline.BuildMixMatrix(8, 9.0);
-        Assert(mx6.Contains("(float)1.0000") && mx6.Contains("(float)0.5012"), "mx6 +6 dB values");
-        Assert(mx8.Contains("(float)1.0000") && mx8.Contains("(float)0.3548"), "mx8 +9 dB values");
+        Assert(mx3 == "<<0.5012,0,0>,<0,0.5012,0>,<0,0,1>,<0,0,0>,<0,0,0>,<0,0,0>>", $"mx3 +6 dB unexpected: {mx3}");
+        Assert(mx4 == "<<1,0,0,0>,<0,1,0,0>,<0,0,0,0>,<0,0,0,0>,<0,0,1,0>,<0,0,0,1>>", $"mx4 unity unexpected: {mx4}");
+        Assert(mx5.Contains(",1,") && mx5.Contains("0.5012"), "mx5 +6 dB values");
+        Assert(mx5.Split("<").Length - 2 == 6, "mx5 6x5 output row count == 6");
+        Assert(mx5.Contains("<0,0,0,0,0>"), "mx5 row 3 (LFE) must be exact silence");
+        Assert(mx6.Contains(",1,") && mx6.Contains("0.5012"), "mx6 +6 dB values");
+        Assert(mx8.Contains(",1,") && mx8.Contains("0.3548"), "mx8 +9 dB values");
         Assert(mx6.Split("<").Length - 2 == 6, "mx6 row count");
         Assert(mx8.Split("<").Length - 2 == 8, "mx8 row count");
 
-        foreach (int ch in new[] { 6, 8 })
+        foreach (int ch in new[] { 3, 4, 5, 6, 8 })
         {
             foreach (double dDb in new[] { 0.0, 3.0, 6.0, 9.0 })
             {
@@ -110,20 +125,30 @@ public static class Program
                     }
                     Assert(sums[r] <= 1.00005, $"downmix row {r} L1 sum > 1.0: {sums[r]}");
                 }
-                double expectedRatio = 0.70710678 * Math.Pow(10.0, dDb / 20.0);
-                double actualRatio = vals[0][2] / vals[0][0];
-                Assert(Math.Abs(actualRatio - expectedRatio) < 0.002, $"downmix FC/FL ratio ch={ch} d={dDb}: {actualRatio} vs {expectedRatio}");
+                if (ch != 4)
+                {
+                    double expectedRatio = 0.70710678 * Math.Pow(10.0, dDb / 20.0);
+                    double actualRatio = vals[0][2] / vals[0][0];
+                    Assert(Math.Abs(actualRatio - expectedRatio) < 0.002, $"downmix FC/FL ratio ch={ch} d={dDb}: {actualRatio} vs {expectedRatio}");
+                }
+                else
+                {
+                    double expectedSurRatio = 0.70710678;
+                    double actualSurRatio = vals[0][2] / vals[0][0];
+                    Assert(Math.Abs(actualSurRatio - expectedSurRatio) < 0.002, $"downmix 4.0 SL/FL ratio: {actualSurRatio} vs {expectedSurRatio}");
+                }
             }
         }
 
-        // 4. Verify EffectiveDspPlan: TV Speakers vs eARC Bit-Exact vs Keep-DSP vs ExtraDialog vs Night
-        var cfg = new DspConfig { Enabled = true, TvParityGainDb = 6.0, DialogBoostDb = 6.0, LimiterEnabled = true, EarcDspMode = "bit-exact", FastRenderingMs = 40 };
+        // 4. Verify EffectiveDspPlan: TV Speakers vs eARC Bit-Exact/Pass-Through/Keep-DSP vs CinemaStyle vs Original vs Night
+        var cfg = new DspConfig { Enabled = true, SoundMode = "dialog", TvParityGainDb = 6.0, DialogBoostDb = 6.0, LimiterEnabled = true, EarcDspMode = "bit-exact", FastRenderingMs = 40 };
         var tvSpk = new AudioOutputState(true, 0, false, false, false, false, false, false);
-        var earc  = new AudioOutputState(true, 1, true,  false, false, false, false, true, "MCH PCM", "off", 10);
-        var arc   = new AudioOutputState(true, 1, false, true,  false, false, false, true, "PCM", "off", 10);
+        var earc  = new AudioOutputState(true, 2, true,  false, false, false, false, true, "MCH PCM", "off", 10);
+        var earcPt = new AudioOutputState(true, 2, true, false, false, false, false, true, "MAT", "on", 10);
+        var arc   = new AudioOutputState(true, 2, false, true,  false, false, false, true, "PCM", "off", 10);
 
         var pTv = Trampoline.ComputeEffectiveDsp(cfg, tvSpk);
-        Assert(pTv.EnableDsp && Math.Abs(pTv.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pTv.DialogBoostDb - 6.0) < 1e-6 && pTv.LimiterEnabled, "TV speaker Cinema DSP");
+        Assert(pTv.EnableDsp && Math.Abs(pTv.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pTv.DialogBoostDb - 6.0) < 1e-6 && pTv.LimiterEnabled, "TV speaker Dialog DSP");
 
         var pEarc = Trampoline.ComputeEffectiveDsp(cfg, earc);
         Assert(!pEarc.EnableDsp && pEarc.Reason == "earc-bit-exact", "eARC bit-exact bypass");
@@ -140,19 +165,72 @@ public static class Program
         var pKeep = Trampoline.ComputeEffectiveDsp(cfg, earc);
         Assert(pKeep.EnableDsp && Math.Abs(pKeep.BaseGainDb) < 1e-6 && Math.Abs(pKeep.DialogBoostDb - 9.0) < 1e-6, "eARC keep-dsp drops TV parity but keeps dialog + extraDialog");
 
-        var nightCfg = new DspConfig { Enabled = true, TvParityGainDb = 3.0, DialogBoostDb = 3.0, ExtraDialog = true, LimiterEnabled = true, NightMode = true };
+        var pEarcPt = Trampoline.ComputeEffectiveDsp(cfg, earcPt);
+        Assert(!pEarcPt.EnableDsp && pEarcPt.Reason == "earc-passthrough-bypass", "eARC Pass-Through must always be honest bypass");
+
+        // Bug A: Optical/HDMI Pass-Through must also bypass, while Bluetooth with lingering HDMI PassThrough=on must NOT be treated as Pass-Through
+        var opticalPt = new AudioOutputState(true, 1, false, false, false, false, false, true, "AC3", "on", 10);
+        var pOptPt = Trampoline.ComputeEffectiveDsp(cfg, opticalPt);
+        Assert(!pOptPt.EnableDsp && pOptPt.Reason == "earc-passthrough-bypass", "Optical Pass-Through must bypass");
+        var btLingeringPt = new AudioOutputState(true, 5, false, false, false, false, true, true, "MAT", "on", 10);
+        Assert(!btLingeringPt.IsEffectivePassThrough, "Bluetooth must never be treated as digital Pass-Through");
+        var pBtKeep = Trampoline.ComputeEffectiveDsp(cfg, btLingeringPt);
+        Assert(pBtKeep.EnableDsp && pBtKeep.Reason == "external-keep-dsp" && Math.Abs(pBtKeep.BaseGainDb) < 1e-6 && pBtKeep.LimiterEnabled, "Bluetooth keep-dsp stays active even if HDMI PassThrough ALSA flag is on");
+
+        cfg.EarcDspMode = "force-dsp";
+        var pForceExt = Trampoline.ComputeEffectiveDsp(cfg, earc);
+        Assert(pForceExt.EnableDsp && Math.Abs(pForceExt.BaseGainDb) < 1e-6, "External output must NEVER receive TV speaker parity gain");
+
+        // Spatial Cinema (spatial-ai default) & Smooth Spatial (spatial-smooth) & Warm Cinema & 3D Surround & Amplify+3D & Pure Cinema on SW
+        var spatialCinemaCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "spatial-ai", TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true };
+        var pSpatial = Trampoline.ComputeEffectiveDsp(spatialCinemaCfg, tvSpk);
+        Assert(pSpatial.EnableDsp && Math.Abs(pSpatial.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pSpatial.DialogBoostDb) < 1e-6 && pSpatial.Reason == "tv-speakers-cinema-spatial", "Spatial Cinema SW gets +6 dB parity, 0 dB FC, limiter");
+
+        var smoothCinemaCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "spatial-smooth", TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true };
+        var pSmooth = Trampoline.ComputeEffectiveDsp(smoothCinemaCfg, tvSpk);
+        Assert(pSmooth.EnableDsp && Math.Abs(pSmooth.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pSmooth.DialogBoostDb) < 1e-6 && pSmooth.Reason == "tv-speakers-cinema-spatial-smooth", "Smooth Spatial Cinema SW gets +6 dB parity, 0 dB FC, limiter");
+
+        var livingCinemaCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "living-room", TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true };
+        var pLiving = Trampoline.ComputeEffectiveDsp(livingCinemaCfg, tvSpk);
+        Assert(pLiving.EnableDsp && Math.Abs(pLiving.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pLiving.DialogBoostDb) < 1e-6 && pLiving.Reason == "tv-speakers-cinema-dsp", "Warm Cinema SW gets +6 dB parity, 0 dB FC (no forced +3 dB FC), limiter");
+
+        var cinema3dCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "3d-surround", TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true };
+        var pCinema3d = Trampoline.ComputeEffectiveDsp(cinema3dCfg, tvSpk);
+        Assert(pCinema3d.EnableDsp && Math.Abs(pCinema3d.BaseGainDb - 3.0) < 1e-6 && Math.Abs(pCinema3d.DialogBoostDb) < 1e-6 && pCinema3d.Reason == "tv-speakers-cinema-3d", "3D Surround SW gets -3 dB parity comp (+3 dB), 0 dB FC");
+
+        // Bug #3 fix: stereo-downmix outputs 2.0 stereo where Samsung bypasses DNSE 3D, so MUST NOT subtract -3 dB parity!
+        var cinema3dDownCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "3d-surround", TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true, OutputMode = "stereo-downmix" };
+        var pCinema3dDown = Trampoline.ComputeEffectiveDsp(cinema3dDownCfg, tvSpk);
+        Assert(pCinema3dDown.EnableDsp && Math.Abs(pCinema3dDown.BaseGainDb - 6.0) < 1e-6, "3D Surround in stereo-downmix must NOT apply -3 dB parity comp (3D bypassed on 2.0)");
+
+        var cinemaAmp3dCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "amplify-3d", TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true };
+        var pCinemaAmp3d = Trampoline.ComputeEffectiveDsp(cinemaAmp3dCfg, tvSpk);
+        Assert(pCinemaAmp3d.EnableDsp && Math.Abs(pCinemaAmp3d.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pCinemaAmp3d.DialogBoostDb) < 1e-6 && pCinemaAmp3d.Reason == "tv-speakers-cinema-amplify-3d", "Cinema Loud (Amplify+3D) SW gets full +6 dB parity (no -3 dB comp), 0 dB FC");
+
+        var pureCinemaCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "pure", TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true };
+        var pPure = Trampoline.ComputeEffectiveDsp(pureCinemaCfg, tvSpk);
+        Assert(pPure.EnableDsp && Math.Abs(pPure.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pPure.DialogBoostDb) < 1e-6 && pPure.Reason == "tv-speakers-cinema-pure", "Pure Cinema SW gets +6 dB parity, 0 dB FC baseline");
+
+        // Original mode keeps Enabled=true (Layer 0A alive) with pure 24-bit bypass
+        var origCfg = new DspConfig { Enabled = true, SoundMode = "original", TvParityGainDb = 6.0, DialogBoostDb = 6.0, ExtraDialog = true, LimiterEnabled = true };
+        var pOrig = Trampoline.ComputeEffectiveDsp(origCfg, tvSpk);
+        Assert(!pOrig.EnableDsp && pOrig.Reason == "original-bypass" && Math.Abs(pOrig.BaseGainDb) < 1e-6 && Math.Abs(pOrig.DialogBoostDb) < 1e-6 && !pOrig.LimiterEnabled, "Original mode is pure bypass while Layer 0A stays enabled");
+
+        var nightCfg = new DspConfig { Enabled = true, TvParityGainDb = 6.0, DialogBoostDb = 3.0, ExtraDialog = true, LimiterEnabled = true, NightMode = true };
         var pNight = Trampoline.ComputeEffectiveDsp(nightCfg, tvSpk);
-        Assert(pNight.EnableDsp && Math.Abs(pNight.BaseGainDb - 3.0) < 1e-6 && Math.Abs(pNight.DialogBoostDb - 6.0) < 1e-6 && pNight.Reason == "tv-speakers-night-dsp", "Night + ExtraDialog");
+        Assert(pNight.EnableDsp && Math.Abs(pNight.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pNight.DialogBoostDb - 6.0) < 1e-6 && pNight.Reason == "tv-speakers-night-dsp", "Night +6 dB parity + ExtraDialog");
 
         // 5. Verify fast-rendering clamp & enum defaults
-        var badCfg = new DspConfig { FastRenderingMs = 200, TvParityGainDb = 99, DialogBoostDb = -5, OutputMode = "bogus", TvDspGuardMode = "bogus" };
+        var badCfg = new DspConfig { FastRenderingMs = 200, TvParityGainDb = 99, DialogBoostDb = -5, OutputMode = "bogus", TvDspGuardMode = "bogus", SoundMode = "bogus", CinemaStyle = "bogus" };
         badCfg.Clamp();
         Assert(badCfg.FastRenderingMs == 80, "fast-rendering clamped to <= 80 ms");
         Assert(Math.Abs(badCfg.TvParityGainDb - 9.0) < 1e-6, "TvParityGainDb clamped to 9");
         Assert(Math.Abs(badCfg.DialogBoostDb) < 1e-6, "DialogBoostDb clamped to 0");
         Assert(badCfg.OutputMode == "auto-mch" && badCfg.TvDspGuardMode == "full", "invalid OutputMode/TvDspGuardMode reset to defaults");
+        Assert(badCfg.SoundMode == "cinema" && badCfg.CinemaStyle == "spatial-ai", "invalid SoundMode/CinemaStyle reset to defaults (cinema / spatial-ai)");
+        Assert(new DspConfig().CinemaStyle == "spatial-ai" && new DspConfig().Ac3DialogBoost && !new DspConfig().Eac3DialogBoost, "Default DspConfig uses Spatial Cinema (spatial-ai), ac3DialogBoost=true, eac3DialogBoost=false");
 
-        // 6. Verify Option 2a BuildHdr + BuildInitRegion + seqlock + dithering=0 across Bit-Exact, auto-mch, stereo-downmix
+        // 6. Verify Option 2a BuildHdr + BuildInitRegion + seqlock + dithering=0 across Original, Bit-Exact, auto-mch, stereo-downmix
         var syms = new MuseSymbols(
             FnSetArg: 0x71001111u, FnStrdup: 0x72002222u, FnFree: 0x72003333u, FnUsleep: 0x72004444u,
             FnGetStaticPad: 0x71005555u, FnAddProbe: 0x71006666u, FnObjUnref: 0x71007777u,
@@ -176,8 +254,16 @@ public static class Program
         Assert(BitConverter.ToUInt32(hdr, 0x04) == 1u, "runCode3B == 1");
         Assert(BitConverter.ToUInt32(hdr, 0x08) == 4u, "creates == 4 for Option 2a");
         Assert(BitConverter.ToUInt32(hdr, 0x0c) == 4u, "staticProps == 4 (slot9, slot17, slot15 dithering=0, slot16)");
-        Assert(BitConverter.ToUInt32(hdr, 0x20) >= hdrAddr + 0x108u, "mx6Ptr valid");
-        Assert(BitConverter.ToUInt32(hdr, 0x24) >= hdrAddr + 0x108u, "mx8Ptr valid");
+        Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x20)).StartsWith("<<"), "mx6Ptr valid 6x6 in single-page HDR");
+        Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x24)).StartsWith("<<"), "mx8Ptr valid 8x8 in single-page HDR");
+        Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x10c)).StartsWith("<<"), "mx5Ptr valid 6x5 in single-page HDR");
+        Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x118)).StartsWith("<<"), "mx3Ptr valid 6x3 in single-page HDR");
+        Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x11c)).StartsWith("<<"), "mx4Ptr valid 6x4 in single-page HDR");
+        Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x2c)) == "1.000000", "Bug Fix #1: volBasePtr MUST ALWAYS be 1.000000 (0 dB unity for SW 1.0/2.0!)");
+        Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x28)) == "3.981072", "volDialogPtr carries Base+Dialog (+12 dB = 3.981072)");
+        Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x110)) == "1.995262", "volMchParityPtr carries +6 dB base parity for 3/4ch");
+        Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x114)) == "audio/x-raw,format=F32LE,layout=interleaved,channels=6", "slot9Pad6CapsPtr pads 3/4/5ch -> 6ch in auto-mch");
+        Assert(BitConverter.ToUInt32(hdr, 0x108) == mmfBase + Trampoline.OFF_SW_CHANNELS_RW, "HDR+0x108 swChPtr points to writable rw-p cell");
         Assert(BitConverter.ToUInt32(hdr, 0x38) == 1u, "enableIniOverride == 1");
         Assert(BitConverter.ToUInt32(hdr, 0x3c) == 33554432u, "32 MB ring buffer");
         Assert(Math.Abs(BitConverter.ToDouble(hdr, 0x40) - 3000.0) < 1e-6, "3000.0 ms buffering time");
@@ -188,6 +274,39 @@ public static class Program
         Assert(BitConverter.ToUInt32(hdr, 0xf8) == 0u, "outputModeId == 0 for auto-mch");
         Assert(BitConverter.ToUInt32(hdr, 0xfc) == ((mmfBase + Trampoline.OFF_PROBE_CODE) | 1u), "probeFnAddr has Thumb bit");
         Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x100)) == "<>", "emptyMxPtr == <>");
+        Assert(BitConverter.ToUInt32(hdr, 0x104) == 1u, "HDR+0x104 forceSwMask == 1 by default on TV speakers (Ac3DialogBoost=true, Eac3DialogBoost=false)");
+
+        // Verify Cinema (0 dB dialog, +6 dB parity): volBase == 1.000000 (for 2.0), volDialog == 1.995262 (for 5.0/5.1/7.1)!
+        byte[] hdrCin = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, livingCinemaCfg, pLiving, mmpcmReady: true, hdrSeq: 2u);
+        Assert(ReadCString(hdrCin, BitConverter.ToUInt32(hdrCin, 0x2c)) == "1.000000", "Cinema volBasePtr == 1.000000 for SW 1.0/2.0");
+        Assert(ReadCString(hdrCin, BitConverter.ToUInt32(hdrCin, 0x28)) == "1.995262", "Cinema volDialogPtr == 1.995262 (+6 dB) for SW 5.0/5.1/7.1 even when dialog==0");
+        Assert(ReadCString(hdrCin, BitConverter.ToUInt32(hdrCin, 0x10c)) == Trampoline.BuildMixMatrix(5, 0.0), "Cinema mx5Ptr uses explicit bit-exact 6x5 zero-LFE matrix (never GStreamer <> default)");
+
+        // Verify HDR+0x104 Option A (AC-3) & Option B (E-AC-3) bitmask & safety matrix
+        var ac3OffCfg = new DspConfig { Enabled = true, SoundMode = "cinema", Ac3DialogBoost = false, Eac3DialogBoost = false };
+        var ac3OnCfg = new DspConfig { Enabled = true, SoundMode = "cinema", Ac3DialogBoost = true, Eac3DialogBoost = false };
+        var eac3OnlyCfg = new DspConfig { Enabled = true, SoundMode = "cinema", Ac3DialogBoost = false, Eac3DialogBoost = true };
+        var bothAc3Eac3Cfg = new DspConfig { Enabled = true, SoundMode = "cinema", Ac3DialogBoost = true, Eac3DialogBoost = true };
+        var ac3OnOrigCfg = new DspConfig { Enabled = true, SoundMode = "original", Ac3DialogBoost = true, Eac3DialogBoost = true };
+        Assert(BitConverter.ToUInt32(Trampoline.BuildHdr(mmfBase, hdrAddr, syms, ac3OffCfg, Trampoline.ComputeEffectiveDsp(ac3OffCfg, tvSpk), mmpcmReady: true, hdrSeq: 2u), 0x104) == 0u, "HDR+0x104 == 0 when both AC3 & EAC3 off");
+        Assert(BitConverter.ToUInt32(Trampoline.BuildHdr(mmfBase, hdrAddr, syms, ac3OnCfg, Trampoline.ComputeEffectiveDsp(ac3OnCfg, tvSpk), mmpcmReady: true, hdrSeq: 2u), 0x104) == 1u, "HDR+0x104 == 1 on TV speakers with Ac3DialogBoost=true");
+        Assert(BitConverter.ToUInt32(Trampoline.BuildHdr(mmfBase, hdrAddr, syms, eac3OnlyCfg, Trampoline.ComputeEffectiveDsp(eac3OnlyCfg, tvSpk), mmpcmReady: true, hdrSeq: 2u), 0x104) == 2u, "HDR+0x104 == 2 on TV speakers with Eac3DialogBoost=true only");
+        Assert(BitConverter.ToUInt32(Trampoline.BuildHdr(mmfBase, hdrAddr, syms, bothAc3Eac3Cfg, Trampoline.ComputeEffectiveDsp(bothAc3Eac3Cfg, tvSpk), mmpcmReady: true, hdrSeq: 2u), 0x104) == 3u, "HDR+0x104 == 3 on TV speakers with both AC3 & EAC3 enabled");
+        Assert(!Trampoline.ComputeEffectiveDsp(ac3OnCfg, new AudioOutputState(true, 1, false, false, false, false, false, true)).ForceSwAc3, "Optical spk=1 disables ForceSwAc3");
+        Assert(!Trampoline.ComputeEffectiveDsp(ac3OnCfg, arc).ForceSwAc3, "ARC without eARC disables ForceSwAc3");
+        Assert(!Trampoline.ComputeEffectiveDsp(ac3OnCfg, earcPt).ForceSwAc3, "eARC Pass-Through disables ForceSwAc3");
+        Assert(!Trampoline.ComputeEffectiveDsp(ac3OnCfg, unknownOut).ForceSwAc3, "Unknown output disables ForceSwAc3");
+        Assert(!Trampoline.ComputeEffectiveDsp(ac3OnOrigCfg, tvSpk).ForceSwAc3 && !Trampoline.ComputeEffectiveDsp(ac3OnOrigCfg, tvSpk).ForceSwEac3, "Original (Music) MUST keep AC-3/E-AC-3 on stock HW OMX (no -6 dB SW drop or Atmos strip)");
+        Assert(!Trampoline.ComputeEffectiveDsp(new DspConfig { Enabled = false, Ac3DialogBoost = true, Eac3DialogBoost = true }, tvSpk).ForceSwAc3, "Disabled engine clears ForceSwAc3");
+        Assert(!Trampoline.ComputeEffectiveDsp(new DspConfig { Enabled = false, Ac3DialogBoost = true, Eac3DialogBoost = true }, tvSpk).ForceSwEac3, "Disabled engine clears ForceSwEac3");
+        // Option B (ForceSwEac3) MUST be strictly standalone TV speakers ONLY (never eARC even with keep-dsp/force-dsp, Optical, ARC, BT, PT, unknown!)
+        var eac3EarcKeepCfg = new DspConfig { Enabled = true, SoundMode = "dialog", EarcDspMode = "keep-dsp", Eac3DialogBoost = true };
+        Assert(!Trampoline.ComputeEffectiveDsp(eac3EarcKeepCfg, earc).ForceSwEac3, "eARC keep-dsp MUST NEVER enable ForceSwEac3");
+        Assert(!Trampoline.ComputeEffectiveDsp(bothAc3Eac3Cfg, earcPt).ForceSwEac3, "eARC Pass-Through MUST NEVER enable ForceSwEac3");
+        Assert(!Trampoline.ComputeEffectiveDsp(bothAc3Eac3Cfg, arc).ForceSwEac3, "ARC MUST NEVER enable ForceSwEac3");
+        Assert(!Trampoline.ComputeEffectiveDsp(bothAc3Eac3Cfg, opticalPt).ForceSwEac3, "Optical MUST NEVER enable ForceSwEac3");
+        Assert(!Trampoline.ComputeEffectiveDsp(bothAc3Eac3Cfg, btLingeringPt).ForceSwEac3, "Bluetooth MUST NEVER enable ForceSwEac3");
+        Assert(!Trampoline.ComputeEffectiveDsp(bothAc3Eac3Cfg, unknownOut).ForceSwEac3, "Unknown output MUST NEVER enable ForceSwEac3");
         // Verify PropTable contains slot 15 dithering=0
         bool foundDitherZero = false;
         for (int pIdx = 0; pIdx < 4; pIdx++)
@@ -200,37 +319,39 @@ public static class Program
         }
         Assert(foundDitherZero, "Option 2a must explicitly set slot 15 dithering=0");
 
-        // 6b. Option 2a Bit-Exact: DSP chain STILL instantiated (creates == 4) with volume=1.0, rglimiter enabled=false, mix-matrix=<>, dithering=0
-        var bitExactCfg = new DspConfig { Enabled = true, TvParityGainDb = 0.0, DialogBoostDb = 0.0, LimiterEnabled = false, OutputMode = "auto-mch", EarcDspMode = "bit-exact" };
-        var pBitExact = Trampoline.ComputeEffectiveDsp(bitExactCfg, earc);
-        Assert(!pBitExact.EnableDsp && pBitExact.Reason == "earc-bit-exact", "Bit-Exact plan");
-        byte[] hdrBitExact = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, bitExactCfg, pBitExact, mmpcmReady: true, hdrSeq: 2u);
-        Assert(BitConverter.ToUInt32(hdrBitExact, 0x04) == 1u, "Option 2a Bit-Exact keeps Code3B active");
-        Assert(BitConverter.ToUInt32(hdrBitExact, 0x08) == 4u, "Option 2a Bit-Exact creates all 4 DSP slots");
-        Assert(BitConverter.ToUInt32(hdrBitExact, 0x0c) == 4u, "Option 2a Bit-Exact sets 4 staticProps");
-        Assert(ReadCString(hdrBitExact, BitConverter.ToUInt32(hdrBitExact, 0x20)) == "<>", "Bit-Exact mx6 == <>");
-        Assert(ReadCString(hdrBitExact, BitConverter.ToUInt32(hdrBitExact, 0x24)) == "<>", "Bit-Exact mx8 == <>");
-        Assert(ReadCString(hdrBitExact, BitConverter.ToUInt32(hdrBitExact, 0x28)) == "1.000000", "Bit-Exact volDialog == 1.000000");
-        Assert(ReadCString(hdrBitExact, BitConverter.ToUInt32(hdrBitExact, 0x2c)) == "1.000000", "Bit-Exact volBase == 1.000000");
-        Assert(ReadCString(hdrBitExact, BitConverter.ToUInt32(hdrBitExact, 0xf4)) == "false", "Bit-Exact rglimiter enabled == false");
+        // 6b. Option 2a Original/Bit-Exact: DSP chain STILL instantiated (creates == 4) with volume=1.0, rglimiter enabled=false, mix-matrix=<>, dithering=0
+        byte[] hdrOrig = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, origCfg, pOrig, mmpcmReady: true, hdrSeq: 2u);
+        Assert(BitConverter.ToUInt32(hdrOrig, 0x04) == 1u, "Option 2a Original keeps Code3B active");
+        Assert(BitConverter.ToUInt32(hdrOrig, 0x08) == 4u, "Option 2a Original creates all 4 DSP slots");
+        Assert(BitConverter.ToUInt32(hdrOrig, 0x0c) == 4u, "Option 2a Original sets 4 staticProps");
+        Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0x10c)) == Trampoline.BuildMixMatrix(5, 0.0), "Original mx5 == explicit 6x5 unity zero-LFE matrix");
+        Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0x118)) == Trampoline.BuildMixMatrix(3, 0.0), "Original mx3 == explicit 6x3 unity zero-LFE matrix");
+        Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0x11c)) == Trampoline.BuildMixMatrix(4, 0.0), "Original mx4 == explicit 6x4 unity zero-LFE matrix");
+        Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0x20)) == "<>", "Original mx6 == <>");
+        Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0x24)) == "<>", "Original mx8 == <>");
+        Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0x28)) == "1.000000", "Original volDialog == 1.000000");
+        Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0x2c)) == "1.000000", "Original volBase == 1.000000");
+        Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0xf4)) == "false", "Original rglimiter enabled == false");
 
-        // 6c. Option 2a S24LE/Bit-Exact stereo-downmix: creates == 4, slot 9 F32LE channels=2, volume=1.0, rglimiter=false, mx6/mx8 2x6/2x8
-        var s24DownCfg = new DspConfig { Enabled = true, TvParityGainDb = 0.0, DialogBoostDb = 0.0, LimiterEnabled = false, OutputMode = "stereo-downmix", EarcDspMode = "bit-exact" };
+        // 6c. Option 2a S24LE/Bit-Exact stereo-downmix: creates == 4, slot 9 F32LE channels=2, volume=1.0, rglimiter=false, mx5/mx6/mx8 2x5/2x6/2x8
+        var s24DownCfg = new DspConfig { Enabled = true, SoundMode = "original", OutputMode = "stereo-downmix", EarcDspMode = "bit-exact" };
         var pS24Down = Trampoline.ComputeEffectiveDsp(s24DownCfg, earc);
         byte[] hdrS24Down = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, s24DownCfg, pS24Down, mmpcmReady: true, hdrSeq: 6u);
         Assert(BitConverter.ToUInt32(hdrS24Down, 0x08) == 4u && BitConverter.ToUInt32(hdrS24Down, 0x0c) == 4u, "Option 2a downmix creates=4, props=4");
         Assert(BitConverter.ToUInt32(hdrS24Down, 0xf8) == 1u, "outputModeId == 1 for stereo-downmix");
         Assert(ReadCString(hdrS24Down, BitConverter.ToUInt32(hdrS24Down, 0xec)) == "audio/x-raw,format=F32LE,layout=interleaved,channels=2", "Option 2a downmix slot 9 F32LE ch=2");
-        Assert(ReadCString(hdrS24Down, BitConverter.ToUInt32(hdrS24Down, 0x20)).StartsWith("<<"), "downmix mx6 is 2x6");
-        Assert(ReadCString(hdrS24Down, BitConverter.ToUInt32(hdrS24Down, 0x24)).StartsWith("<<"), "downmix mx8 is 2x8");
+        Assert(ReadCString(hdrS24Down, BitConverter.ToUInt32(hdrS24Down, 0x114)) == "audio/x-raw,format=F32LE,layout=interleaved,channels=2", "downmix slot9Pad6CapsPtr == channels=2");
+        Assert(ReadCString(hdrS24Down, BitConverter.ToUInt32(hdrS24Down, 0x10c)).StartsWith("<<"), "downmix mx5 is 2x5 in HDR");
+        Assert(ReadCString(hdrS24Down, BitConverter.ToUInt32(hdrS24Down, 0x20)).StartsWith("<<"), "downmix mx6 is 2x6 in HDR");
+        Assert(ReadCString(hdrS24Down, BitConverter.ToUInt32(hdrS24Down, 0x24)).StartsWith("<<"), "downmix mx8 is 2x8 in HDR");
         Assert(ReadCString(hdrS24Down, BitConverter.ToUInt32(hdrS24Down, 0x28)) == "1.000000", "Bit-Exact downmix vol == 1.000000");
 
-        // 6d. F32LE stereo-downmix (+6 dB stereo / +8 dB MCH parity)
-        var f32DownCfg = new DspConfig { Enabled = true, TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true, OutputMode = "stereo-downmix" };
+        // 6d. F32LE stereo-downmix (0 dB stereo unity / +8 dB MCH parity in Pure Cinema)
+        var f32DownCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "pure", TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true, OutputMode = "stereo-downmix" };
         var pF32Down = Trampoline.ComputeEffectiveDsp(f32DownCfg, tvSpk);
         byte[] hdrF32Down = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, f32DownCfg, pF32Down, mmpcmReady: true, hdrSeq: 8u);
-        Assert(ReadCString(hdrF32Down, BitConverter.ToUInt32(hdrF32Down, 0x2c)) == "1.995262", "F32LE downmix +6dB stereo parity");
-        Assert(ReadCString(hdrF32Down, BitConverter.ToUInt32(hdrF32Down, 0x28)) == "2.511886", "F32LE downmix +8dB MCH parity");
+        Assert(ReadCString(hdrF32Down, BitConverter.ToUInt32(hdrF32Down, 0x2c)) == "1.000000", "F32LE downmix 0 dB unity for native 1.0/2.0 stereo");
+        Assert(ReadCString(hdrF32Down, BitConverter.ToUInt32(hdrF32Down, 0x28)) == "2.511886", "F32LE downmix +8 dB MCH parity");
         Assert(ReadCString(hdrF32Down, BitConverter.ToUInt32(hdrF32Down, 0xf4)) == "true", "F32LE downmix limiter true");
 
         // 6e. Disabled config sets runCode3B == 0 and creates == 0
@@ -242,7 +363,7 @@ public static class Program
         // 6f. Verify worst-case StringPool headroom (Base=9, Dialog=9, ExtraDialog=true, FR=80, auto-mch)
         var maxStrCfg = new DspConfig
         {
-            Enabled = true, TvParityGainDb = 9.0, DialogBoostDb = 9.0, ExtraDialog = true,
+            Enabled = true, SoundMode = "dialog", TvParityGainDb = 9.0, DialogBoostDb = 9.0, ExtraDialog = true,
             LimiterEnabled = true, OutputMode = "auto-mch", FastRenderingMs = 80
         };
         var pMaxStr = Trampoline.ComputeEffectiveDsp(maxStrCfg, tvSpk);
@@ -251,52 +372,796 @@ public static class Program
 
         byte[] region = Trampoline.BuildInitRegion(hdr);
         Assert(region.Length == Trampoline.REGION_LEN, "Region length");
+        Assert(region.AsSpan((int)(Trampoline.OFF_AUTOPLUG_AC3_CODE - Trampoline.OFF_3B_CODE), Trampoline.CodeAutoplugAc3.Length)
+            .SequenceEqual(Trampoline.CodeAutoplugAc3), "CodeAutoplugAc3 embedded in InitRegion");
         Assert(region.AsSpan((int)(Trampoline.OFF_WAIT_MMPCM_CODE - Trampoline.OFF_3B_CODE), Trampoline.CodeWaitMmpcm.Length)
             .SequenceEqual(Trampoline.CodeWaitMmpcm), "CodeWaitMmpcm embedded in InitRegion");
         Assert(region.AsSpan((int)(Trampoline.OFF_TRACKCAP_CODE - Trampoline.OFF_3B_CODE), Trampoline.CodeTrackCap.Length)
             .SequenceEqual(Trampoline.CodeTrackCap), "CodeTrackCap embedded in InitRegion");
         Assert(region.AsSpan((int)(Trampoline.OFF_TRACKINFOCAP_CODE - Trampoline.OFF_3B_CODE), Trampoline.CodeTrackInfoCap.Length)
             .SequenceEqual(Trampoline.CodeTrackInfoCap), "CodeTrackInfoCap embedded in InitRegion");
+        Assert(region.AsSpan((int)(Trampoline.OFF_3B_HELPER_CODE - Trampoline.OFF_3B_CODE), Trampoline.Code3BHelper.Length)
+            .SequenceEqual(Trampoline.Code3BHelper), "Code3BHelper embedded in InitRegion");
         Assert(region.AsSpan((int)(Trampoline.OFF_ATTACH_PROBE_CODE - Trampoline.OFF_3B_CODE), Trampoline.AttachProbe.Length)
             .SequenceEqual(Trampoline.AttachProbe), "AttachProbe embedded in InitRegion");
         Assert(region.AsSpan((int)(Trampoline.OFF_PROBE_CODE - Trampoline.OFF_3B_CODE), Trampoline.CodeProbe.Length)
             .SequenceEqual(Trampoline.CodeProbe), "CodeProbe embedded in InitRegion");
 
-        // 7. Verify OutputDetector parsing + TvDspGuard state transitions + AVOC parsing
+        // 7. Verify OutputDetector parsing (SpeakerSelection map + dec0 telemetry + active path classification)
         var parsedTv = OutputDetector.Parse(
             "SPK|file/private/sound/feature/SpeakerSelection, value = 0\n" +
             "EARC|  : values=off\nARC|  : values=off\nSYMPH|  : values=off\nWIFI|  : values=0\nBT|  : values=off\n" +
-            "SPDIF|; Item #3 'PCM'; Item #7 'MCH PCM';  : values=3\nPT|  : values=off\nSRC|  : values=10");
+            "SPDIF|; Item #3 'PCM'; Item #7 'MCH PCM';  : values=3\nPT|  : values=off\nSRC|  : values=10\n" +
+            "LOCK|  : values=1\nCODEC|; Item #1 'AC3'; Item #2 'EAC3';  : values=2\nATMOS|  : values=1\nDEC0CH|  : values=6");
         Assert(parsedTv.Ok && !parsedTv.ExternalSpeaker && parsedTv.IsStandaloneTvSpeakers && parsedTv.Summary() == "tv-speakers", "Parse TV speakers");
         Assert(parsedTv.SpdifFormat == "PCM" && parsedTv.PassThrough == "off" && parsedTv.MainOutSource == 10, "Parse telemetry PCM/off/10");
+        Assert(parsedTv.Dec0Locked && parsedTv.Dec0Codec == "EAC3" && parsedTv.AtmosPresent && parsedTv.Dec0Channels == 6, "Parse dec0 lock/codec/atmos/ch");
+        Assert(OutputDetector.ClassifyActivePath(parsedTv, new MuseSinkSnapshot(true, false)) == "sw-mmpcmsink", "Classify SW mmpcmsink");
+        Assert(OutputDetector.ClassifyActivePath(parsedTv, new MuseSinkSnapshot(false, true)) == "hw-mmaudiosink", "Classify HW mmaudiosink");
+        Assert(OutputDetector.ClassifyActivePath(parsedTv, new MuseSinkSnapshot(false, false)) == "plusplayer", "Classify PlusPlayer");
+        var parsedIdle = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 0\nSRC|  : values=12\nLOCK|  : values=0\nMUTE|  : values=off\nCODEC|  : values=0\nATMOS|  : values=0");
+        Assert(!parsedIdle.Dec0Locked && OutputDetector.ClassifyActivePath(parsedIdle, new MuseSinkSnapshot(false, false)) == "idle", "Classify Idle");
+        var parsedYtOpus = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 0\nSRC|  : values=10\nLOCK|  : values=0\nMUTE|  : values=off\nCODEC|; Item #20 'OPUS';  : values=20\nATMOS|  : values=0");
+        Assert(parsedYtOpus.Dec0Codec == "OPUS" && !parsedYtOpus.MainOutMuted && OutputDetector.ClassifyActivePath(parsedYtOpus, new MuseSinkSnapshot(false, false)) == "plusplayer", "Classify YouTube Cobalt OPUS (SRC=10, LOCK=0, MUTE=off)");
+        var parsedMuted = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 0\nSRC|  : values=10\nLOCK|  : values=0\nMUTE|  : values=on\nCODEC|  : values=20");
+        Assert(parsedMuted.MainOutMuted && OutputDetector.ClassifyActivePath(parsedMuted, new MuseSinkSnapshot(false, false)) == "idle", "Classify SRC=10 LOCK=0 MUTE=on as idle");
+
         var parsedEarc = OutputDetector.Parse(
             "SPK|file/private/sound/feature/SpeakerSelection, value = 2\nEARC|  : values=on\nARC|  : values=off\n" +
             "SPDIF|; Item #3 'PCM'; Item #7 'MCH PCM';  : values=7\nPT|  : values=on\nSRC|  : values=10");
         Assert(parsedEarc.Ok && parsedEarc.EarcOn && parsedEarc.ExternalSpeaker && !parsedEarc.IsStandaloneTvSpeakers && parsedEarc.Summary() == "earc", "Parse eARC");
-        Assert(parsedEarc.SpdifFormat == "MCH PCM" && parsedEarc.PassThrough == "on", "Parse telemetry MCH PCM/on");
+        Assert(parsedEarc.SpdifFormat == "MCH PCM" && parsedEarc.PassThrough == "on" && parsedEarc.IsPassThroughActive, "Parse telemetry MCH PCM/on");
 
+        // Bug Fix #5: Full VETRO SpeakerSelection mapping
+        var spkExpected = new (int spk, string name)[]
+        {
+            (0, "tv-speakers"), (1, "optical"), (2, "hdmi"), (3, "sound-share"), (4, "wifi-speaker"),
+            (5, "bluetooth"), (6, "bluetooth"), (8, "symphony"), (9, "symphony"), (10, "symphony"),
+            (11, "symphony"), (12, "symphony"), (13, "headphones"), (14, "line-out"), (15, "usb-headset"),
+            (16, "symphony"), (17, "symphony"), (18, "symphony"), (19, "auracast")
+        };
+        foreach (var (spkVal, expName) in spkExpected)
+        {
+            var pSpk = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {spkVal}\nEARC|  : values=off\nARC|  : values=off");
+            Assert(pSpk.Summary() == expName, $"SpeakerSelection={spkVal} expected '{expName}' got '{pSpk.Summary()}'");
+            Assert(pSpk.IsStandaloneTvSpeakers == (spkVal == 0), $"SpeakerSelection={spkVal} standalone mismatch");
+        }
+        // Q-Symphony & explicit Bluetooth with lingering eARC flag must report symphony / bluetooth, not earc
+        var parsedSymphEarc = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 8\nEARC|  : values=on");
+        Assert(parsedSymphEarc.Summary() == "symphony" && !parsedSymphEarc.IsStandaloneTvSpeakers, "Symphony + eARC reports symphony");
+        var parsedBtEarc = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 5\nEARC|  : values=on\nPT|  : values=on");
+        Assert(parsedBtEarc.Summary() == "bluetooth" && !parsedBtEarc.IsEffectivePassThrough, "Bluetooth + lingering eARC/PT reports bluetooth and NOT Pass-Through");
+
+        // Bug #1 & Bug C: ShouldAllow7BandEq uses live swChannels (when present) to allow full vocal EQ on SW 1.0/2.0/4.0 (no discrete FC)
+        // while keeping SW 3.0/5.0/5.1/7.1 (with discrete FC) on SM=5 + FC / non-vocal Night EQ
+        var tvSw2ch = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "PCM", false, 2);
+        var tvSw4ch = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "PCM", false, 4);
+        var tvSw6ch = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "PCM", false, 6);
+        var tvSwUnk = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "PCM", false, null);
+        Assert(TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(false, true), tvSw6ch, pLiving), "HW mmaudiosink allows 7-band EQ");
+        Assert(TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(false, false), tvSw6ch, pLiving), "PlusPlayer allows 7-band EQ");
+        Assert(TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSw2ch, pLiving), "SW 2.0 auto-mch allows 7-band EQ");
+        Assert(TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSw4ch, pLiving), "SW 4.0 Quad Dec0Channels=4 allows 7-band EQ");
+        Assert(TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSwUnk, pLiving, swChannels: 4), "SW live swChannels=4 (4.0 Quad, no discrete FC) MUST allow full 7-band vocal EQ");
+        Assert(TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSwUnk, pLiving, swChannels: 2), "SW live swChannels=2 overrides null Dec0Channels and allows full 7-band vocal EQ");
+        Assert(TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSwUnk, pLiving, swChannels: 1), "SW live swChannels=1 (Mono FLAC) allows full 7-band vocal EQ");
+        Assert(!TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSwUnk, pLiving, swChannels: 3), "SW live swChannels=3 (3.0 with FC) blocks vocal EQ double-stack");
+        Assert(!TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSw2ch, pLiving, swChannels: 5), "SW live swChannels=5 (5.0->5.1) blocks vocal double-stack");
+        Assert(!TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSw6ch, pLiving, swChannels: 6), "SW 5.1 auto-mch blocks vocal double-stack");
+        Assert(!TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSw6ch, pLiving, swChannels: 8), "SW 7.1 auto-mch blocks vocal double-stack");
+        Assert(!TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSwUnk, pLiving), "SW unknown ch fails safe and blocks vocal double-stack");
+        Assert(!TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSw2ch, pF32Down, swChannels: 6), "SW stereo-downmix 5.1 MUST block vocal double-stack");
+        Assert(!TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSw2ch, pF32Down, swChannels: null), "SW stereo-downmix unknown ch MUST block vocal double-stack");
+        Assert(TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSw2ch, pF32Down, swChannels: 4), "SW stereo-downmix native 4.0 Quad (swChannels=4) MUST allow full 7-band vocal EQ");
+        Assert(TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSw2ch, pF32Down, swChannels: 2), "SW stereo-downmix native 2.0 (swChannels=2) MUST allow full 7-band vocal EQ");
+        Assert(TvDspGuard.ShouldAllow7BandEq(new MuseSinkSnapshot(true, false), tvSw2ch, pF32Down, swChannels: 1), "SW stereo-downmix native 1.0 (swChannels=1) MUST allow full 7-band vocal EQ");
+
+        // 8. Verify TvDspGuard Bug Fix #1, calibrated 5-preset curves, SM/AV routing, Atmos tv3dActive, 3D interlock & live drift detection
+        Assert(TvDspGuard.ShouldForceStandardMode(TvDspGuardMode.Full, false), "Full forces Standard");
+        Assert(!TvDspGuard.ShouldForceStandardMode(TvDspGuardMode.KeepTone, false), "Bug Fix #1: KeepTone must NOT force Standard when !enableDsp");
+        Assert(!TvDspGuard.ShouldForceStandardMode(TvDspGuardMode.KeepTone, true), "KeepTone must NOT force Standard when enableDsp");
+        Assert(!TvDspGuard.ShouldForceStandardMode(TvDspGuardMode.Off, false), "Off must NOT force Standard");
+
+        // Verify standby GetSnapshot() reflects configured mode (not hardcoded Full)
+        var snapKeep = TvDspGuard.Update(
+            new DspConfig { Enabled = true, SoundMode = "cinema", TvDspGuardMode = "keep-tone" },
+            parsedIdle, pLiving, new MuseSinkSnapshot(false, false));
+        Assert(snapKeep.Mode == "keep-tone" && TvDspGuard.GetSnapshot().Mode == "keep-tone", "Bug Fix #1: GetSnapshot() in standby preserves configured keep-tone mode");
+
+        // Row 1: Spatial Cinema (spatial-ai default), Smooth Spatial (spatial-smooth), Cinema Loud (amplify-3d), Warm Cinema, 3D Surround, Pure
+        Assert(TvDspGuard.ComputeTargetEqDeltasDb(spatialCinemaCfg, allow7BandEq: true) == null, "Spatial Cinema (spatial-ai) returns null EQ");
+        Assert(TvDspGuard.ComputeTargetSoundMode(spatialCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true) == 5, "Spatial Cinema uses SM=5 (Amplify)");
+        Assert(TvDspGuard.ComputeTargetSoundMode(spatialCinemaCfg, TvDspGuardMode.Full, allow7BandEq: false) == 5, "Spatial Cinema SW MCH uses SM=5 (Amplify)");
+        Assert(TvDspGuard.ComputeTargetAiScene(spatialCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Spatial Cinema uses AI=1");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(spatialCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Spatial Cinema uses AV=0");
+        Assert(!TvDspGuard.ComputeTarget3dSound(spatialCinemaCfg, TvDspGuardMode.Full, 1), "Hard Interlock: Spatial Cinema AI=1 MUST keep 3D=off");
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(spatialCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true, targetAi: 1) == null, "Spatial Cinema @ 0 dB keeps numid=172 stock (null)");
+        var spatialCinemaDlgCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "spatial-ai", DialogBoostDb = 6.0 };
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(spatialCinemaDlgCfg, TvDspGuardMode.Full, allow7BandEq: true, targetAi: 1) == TvDspGuard.VocalAiSoundValue, "Spatial Cinema + Dialog Boost > 0 engages numid=172 vocal filter on HW/2.0/4.0");
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(spatialCinemaDlgCfg, TvDspGuardMode.Full, allow7BandEq: false, targetAi: 1) == null, "Spatial Cinema + Dialog Boost > 0 keeps numid=172=0 on SW MCH (uses discrete FC)");
+
+        Assert(TvDspGuard.ComputeTargetSoundMode(smoothCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true) == 5, "Smooth Spatial uses SM=5");
+        Assert(TvDspGuard.ComputeTargetAiScene(smoothCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Smooth Spatial uses AI=1");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(smoothCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Smooth Spatial uses AV=0");
+        Assert(!TvDspGuard.ComputeTarget3dSound(smoothCinemaCfg, TvDspGuardMode.Full, 1), "Hard Interlock: Smooth Spatial AI=1 MUST keep 3D=off");
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(smoothCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true, targetAi: 1) == TvDspGuard.VocalAiSoundValue, "Smooth Spatial engages numid=172 vocal/treble filter");
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(smoothCinemaCfg, TvDspGuardMode.Full, allow7BandEq: false, targetAi: 1) == TvDspGuard.VocalAiSoundValue, "Smooth Spatial @ 0 dB FC engages numid=172 on SW MCH too");
+        var smoothCinemaDlgCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "spatial-smooth", DialogBoostDb = 6.0 };
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(smoothCinemaDlgCfg, TvDspGuardMode.Full, allow7BandEq: false, targetAi: 1) == null, "Smooth Spatial + Dialog Boost > 0 on SW MCH avoids double-stacking numid=172 on discrete FC");
+
+        Assert(TvDspGuard.ComputeTargetEqDeltasDb(cinemaAmp3dCfg, allow7BandEq: true) == null, "Cinema Loud (amplify-3d) returns null EQ (SM=5 ignores EQ)");
+        Assert(TvDspGuard.ComputeTargetEqDeltasDb(cinemaAmp3dCfg, allow7BandEq: false) == null, "Cinema Loud SW MCH returns null EQ");
+        Assert(TvDspGuard.ComputeTargetSoundMode(cinemaAmp3dCfg, TvDspGuardMode.Full, allow7BandEq: true) == 5, "Cinema Loud HW/2.0/4.0 uses SM=5 (Amplify)");
+        Assert(TvDspGuard.ComputeTargetSoundMode(cinemaAmp3dCfg, TvDspGuardMode.Full, allow7BandEq: false) == 5, "Cinema Loud SW MCH uses SM=5 (Amplify)");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(cinemaAmp3dCfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Cinema Loud uses AV=0");
+        Assert(TvDspGuard.ComputeTargetAiScene(cinemaAmp3dCfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Cinema Loud uses AI=0");
+        Assert(TvDspGuard.ComputeTarget3dSound(cinemaAmp3dCfg, TvDspGuardMode.Full, 0), "Cinema Loud enables 3D=on when AI=0");
+        Assert(TvDspGuard.ComputeReported3dActive(true, true, atmosPresent: false), "tv3dActive == true when engaged, 3D=on, non-Atmos");
+        Assert(!TvDspGuard.ComputeReported3dActive(true, true, atmosPresent: true), "tv3dActive == false when AtmosPresent == true (MS12 Atmos DAP bypasses dnse 3d)");
+
+        var eqLiving = TvDspGuard.ComputeTargetEqDeltasDb(livingCinemaCfg, allow7BandEq: true);
+        Assert(eqLiving != null && eqLiving.SequenceEqual(new[] { 4, 0, 1, 5, 6, 3, -1 }), "Warm Cinema Open Cinema EQ deltas [+4,0,+1,+5,+6,+3,-1]");
+        Assert(TvDspGuard.ComputeTargetEqValues(eqLiving!, TvDspGuardMode.Full).SequenceEqual(new[] { 70, 50, 55, 75, 80, 65, 45 }), "Warm Cinema Open Cinema EQ [70,50,55,75,80,65,45]");
+        var eqLivingSw = TvDspGuard.ComputeTargetEqDeltasDb(livingCinemaCfg, allow7BandEq: false);
+        Assert(eqLivingSw != null && TvDspGuard.ComputeTargetEqValues(eqLivingSw, TvDspGuardMode.Full).SequenceEqual(new[] { 70, 50, 55, 75, 80, 65, 45 }), "Warm Cinema SW MCH also gets Open Cinema EQ [70,50,55,75,80,65,45]");
+        Assert(TvDspGuard.ComputeTargetAiScene(livingCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Warm Cinema forces AI=0");
+        Assert(TvDspGuard.ComputeTargetSoundMode(livingCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Warm Cinema uses SM=1");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(livingCinemaCfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Warm Cinema uses AV=0");
+        Assert(!TvDspGuard.ComputeTarget3dSound(livingCinemaCfg, TvDspGuardMode.Full, 0), "Warm Cinema keeps 3D=off");
+
+        var eq3d = TvDspGuard.ComputeTargetEqDeltasDb(cinema3dCfg, allow7BandEq: false);
+        Assert(eq3d != null && TvDspGuard.ComputeTargetEqValues(eq3d, TvDspGuardMode.Full).SequenceEqual(new[] { 70, 50, 55, 75, 80, 65, 45 }), "3D Surround gets Open Cinema EQ");
+        Assert(TvDspGuard.ComputeTargetSoundMode(cinema3dCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "3D Surround uses SM=1");
+        Assert(TvDspGuard.ComputeTarget3dSound(cinema3dCfg, TvDspGuardMode.Full, 0), "3D Surround enables 3D=on when AI=0");
+        Assert(!TvDspGuard.ComputeTarget3dSound(cinema3dCfg, TvDspGuardMode.Full, 1), "Hard Interlock: 3D MUST NEVER enable when targetAi != 0");
+        Assert(!TvDspGuard.ComputeTarget3dSound(cinema3dCfg, TvDspGuardMode.Off, 0), "Hard Interlock: 3D MUST NEVER enable when Guard == Off");
+
+        Assert(TvDspGuard.ComputeTargetEqDeltasDb(pureCinemaCfg, allow7BandEq: true) == null, "Pure Cinema has flat (null) EQ");
+        Assert(TvDspGuard.ComputeTargetEqDeltasDb(origCfg, allow7BandEq: true) == null, "Original (Music) has null EQ");
+        Assert(TvDspGuard.ComputeTargetAiScene(origCfg, TvDspGuardMode.Full, allow7BandEq: true) == -1, "Original (Music) leaves AI scene untouched");
+        Assert(TvDspGuard.ComputeTargetSoundMode(origCfg, TvDspGuardMode.Full, allow7BandEq: true) == -1, "Original (Music) leaves SoundMode untouched");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(origCfg, TvDspGuardMode.Full, allow7BandEq: true) == -1, "Original (Music) leaves AutoVolume untouched");
+        Assert(!TvDspGuard.ComputeTarget3dSound(origCfg, TvDspGuardMode.Full, -1), "Original (Music) forces 3D=off");
+
+        // Row 2: Clear Dialog — HW/SW 1.0-2.0-4.0 (SM=5 + AI=1 + AV=0 + numid=172 vocal filter) vs SW MCH with FC (SM=5 + AI=1 + AV=0 + numid=172=0 + discrete FC)
+        var dialog6Cfg = new DspConfig { Enabled = true, SoundMode = "dialog", DialogBoostDb = 6.0, ExtraDialog = false };
+        Assert(TvDspGuard.ComputeTargetEqDeltasDb(dialog6Cfg, allow7BandEq: true) == null, "Clear Dialog HW/2.0/4.0 uses SM=5 + AI=1 + numid=172 (null 7-band EQ)");
+        Assert(TvDspGuard.ComputeTargetSoundMode(dialog6Cfg, TvDspGuardMode.Full, allow7BandEq: true) == 5, "Clear Dialog HW/2.0/4.0 uses SM=5 Amplify");
+        Assert(TvDspGuard.ComputeTargetAiScene(dialog6Cfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Clear Dialog HW/2.0/4.0 keeps AI=1 spatiality");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(dialog6Cfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Clear Dialog HW/2.0/4.0 uses AV=0");
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(dialog6Cfg, TvDspGuardMode.Full, allow7BandEq: true, targetAi: 1) == TvDspGuard.VocalAiSoundValue, "Clear Dialog HW/2.0/4.0 engages numid=172 vocal filter");
+        Assert(TvDspGuard.ComputeTargetEqDeltasDb(dialog6Cfg, allow7BandEq: false) == null, "Clear Dialog SW MCH keeps TV EQ null (uses discrete FC on SM=5)");
+        Assert(TvDspGuard.ComputeTargetSoundMode(dialog6Cfg, TvDspGuardMode.Full, allow7BandEq: false) == 5, "Clear Dialog SW MCH uses SM=5 Amplify");
+        Assert(TvDspGuard.ComputeTargetAiScene(dialog6Cfg, TvDspGuardMode.Full, allow7BandEq: false) == 1, "Clear Dialog SW MCH keeps AI=1 spatiality");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(dialog6Cfg, TvDspGuardMode.Full, allow7BandEq: false) == 0, "Clear Dialog SW MCH uses AV=0");
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(dialog6Cfg, TvDspGuardMode.Full, allow7BandEq: false, targetAi: 1) == null, "Clear Dialog SW MCH keeps numid=172=0 so discrete FC is not double-colored");
+        Assert(!TvDspGuard.ComputeTarget3dSound(dialog6Cfg, TvDspGuardMode.Full, 1), "Hard Interlock: Clear Dialog AI=1 keeps 3D=off");
+
+        // Row 3: Max Dialog — HW/SW 1.0-2.0-4.0 (SM=1 + AI=0 + AV=0 NO AGC collapse! + Speech Isolation C500) vs SW MCH with FC (SM=5 + AI=1 + AV=0 + null EQ + +9 dB FC)
+        var dialog9Cfg = new DspConfig { Enabled = true, SoundMode = "dialog", DialogBoostDb = 9.0, ExtraDialog = false };
+        var eqDlg9Tv = TvDspGuard.ComputeTargetEqDeltasDb(dialog9Cfg, allow7BandEq: true);
+        Assert(eqDlg9Tv != null && eqDlg9Tv.SequenceEqual(new[] { -10, -10, -5, 10, 10, 10, 5 }), "Max Dialog HW/2.0/4.0 C500 deltas [-10,-10,-5,+10,+10,+10,+5]");
+        Assert(TvDspGuard.ComputeTargetEqValues(eqDlg9Tv!, TvDspGuardMode.Full).SequenceEqual(new[] { 0, 0, 25, 100, 100, 100, 75 }), "Max Dialog C500 EQ [0,0,25,100,100,100,75]");
+        Assert(TvDspGuard.ComputeTargetSoundMode(dialog9Cfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Max Dialog HW/2.0/4.0 uses SM=1 Standard");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(dialog9Cfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Max Dialog HW/2.0/4.0 uses AV=0 (no -8.4 dB AGC collapse!)");
+        Assert(TvDspGuard.ComputeTargetAiScene(dialog9Cfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Max Dialog HW/2.0/4.0 forces AI=0 for C500 EQ");
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(dialog9Cfg, TvDspGuardMode.Full, allow7BandEq: true, targetAi: 0) == null, "Max Dialog HW/2.0/4.0 keeps numid=172=0");
+        Assert(TvDspGuard.ComputeTargetEqDeltasDb(dialog9Cfg, allow7BandEq: false) == null, "Max Dialog SW MCH keeps TV EQ null (uses discrete +9 dB FC on SM=5)");
+        Assert(TvDspGuard.ComputeTargetSoundMode(dialog9Cfg, TvDspGuardMode.Full, allow7BandEq: false) == 5, "Max Dialog SW MCH uses SM=5 Amplify");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(dialog9Cfg, TvDspGuardMode.Full, allow7BandEq: false) == 0, "Max Dialog SW MCH uses AV=0");
+        Assert(TvDspGuard.ComputeTargetAiScene(dialog9Cfg, TvDspGuardMode.Full, allow7BandEq: false) == 1, "Max Dialog SW MCH keeps AI=1 spatiality");
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(dialog9Cfg, TvDspGuardMode.Full, allow7BandEq: false, targetAi: 1) == null, "Max Dialog SW MCH keeps numid=172=0");
+        Assert(!TvDspGuard.ComputeTarget3dSound(dialog9Cfg, TvDspGuardMode.Full, 0), "Max Dialog keeps 3D=off");
+        Assert(!TvDspGuard.ComputeTarget3dSound(dialog9Cfg, TvDspGuardMode.Full, 1), "Hard Interlock: Max Dialog SW AI=1 keeps 3D=off");
+
+        // Row 4: Night — SM=1 + AI=0 + AV=1 + Soft Night EQ (HW/SW 1.0-2.0-4.0) vs Soft Night Bass-Cut (SW MCH)
+        var nightBaseCfg = new DspConfig { Enabled = true, SoundMode = "night", NightMode = true, TvParityGainDb = 6.0, DialogBoostDb = 3.0, ExtraDialog = false };
+        var eqNightBase = TvDspGuard.ComputeTargetEqDeltasDb(nightBaseCfg, allow7BandEq: true);
+        Assert(eqNightBase != null && eqNightBase.SequenceEqual(new[] { -10, -8, 0, 7, 7, 2, -7 }), "Night HW/2.0/4.0 Soft Night deltas [-10,-8,0,+7,+7,+2,-7]");
+        Assert(TvDspGuard.ComputeTargetEqValues(eqNightBase!, TvDspGuardMode.Full).SequenceEqual(new[] { 0, 10, 50, 85, 85, 60, 15 }), "Night HW/2.0/4.0 Soft Night EQ [0,10,50,85,85,60,15]");
+        var eqNightSw = TvDspGuard.ComputeTargetEqDeltasDb(nightBaseCfg, allow7BandEq: false);
+        Assert(eqNightSw != null && eqNightSw.SequenceEqual(new[] { -10, -8, 0, 0, 0, -2, -7 }), "Night SW MCH Soft Night Bass-Cut deltas [-10,-8,0,0,0,-2,-7]");
+        Assert(TvDspGuard.ComputeTargetEqValues(eqNightSw!, TvDspGuardMode.Full).SequenceEqual(new[] { 0, 10, 50, 50, 50, 40, 15 }), "Night SW MCH Soft Night Bass-Cut EQ [0,10,50,50,50,40,15]");
+        Assert(TvDspGuard.ComputeTargetSoundMode(nightBaseCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Night HW uses SM=1");
+        Assert(TvDspGuard.ComputeTargetSoundMode(nightBaseCfg, TvDspGuardMode.Full, allow7BandEq: false) == 1, "Night SW MCH uses SM=1");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(nightBaseCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Night HW uses AV=1");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(nightBaseCfg, TvDspGuardMode.Full, allow7BandEq: false) == 1, "Night SW MCH uses AV=1");
+        Assert(TvDspGuard.ComputeTargetAiScene(nightBaseCfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Night forces AI=0");
+        var nightZeroCfg = new DspConfig { Enabled = true, SoundMode = "night", NightMode = true, DialogBoostDb = 0.0, ExtraDialog = false };
+        var eqNightZero = TvDspGuard.ComputeTargetEqDeltasDb(nightZeroCfg, allow7BandEq: true);
+        Assert(eqNightZero != null && TvDspGuard.ComputeTargetEqValues(eqNightZero, TvDspGuardMode.Full).SequenceEqual(new[] { 0, 10, 50, 50, 50, 40, 15 }), "Night 0 dB EQ [0,10,50,50,50,40,15]");
+
+        // Verify live drift detection (DnseScene, Dnse3dOn, SoundMode, AutoVolume, 7-Band EQ)
+        var driftOutClean = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 0, false);
+        var driftLiveClean = TvDspGuard.ParseAvocLiveDrift(
+            "SM0=ui 1 0\nAV0=ui 1 0\nEQ0_0=ii 0 0\nEQ0_1=ii 0 0\nEQ0_2=ii 25 0\nEQ0_3=ii 100 0\nEQ0_4=ii 100 0\nEQ0_5=ii 100 0\nEQ0_6=ii 75 0");
+        var expectedC500 = new[] { 0, 0, 25, 100, 100, 100, 75 };
+        Assert(!TvDspGuard.HasLiveAvocDrift(0, false, 1, 1, true, expectedC500, driftOutClean, driftLiveClean), "No drift when SM, AV, EQ, SCN, 3D all match");
+        var driftLiveSm = TvDspGuard.ParseAvocLiveDrift("SM0=ui 5 0\nAV0=ui 1 0");
+        Assert(TvDspGuard.HasLiveAvocDrift(0, false, 1, 1, false, null, driftOutClean, driftLiveSm), "Drift detected on SoundMode reset (1 -> 5)");
+        var driftLiveAv = TvDspGuard.ParseAvocLiveDrift("SM0=ui 1 0\nAV0=ui 0 0");
+        Assert(TvDspGuard.HasLiveAvocDrift(0, false, 1, 1, false, null, driftOutClean, driftLiveAv), "Drift detected on AutoVolume reset (1 -> 0)");
+        var driftLiveEq = TvDspGuard.ParseAvocLiveDrift(
+            "SM0=ui 1 0\nAV0=ui 1 0\nEQ0_0=ii 0 0\nEQ0_1=ii 0 0\nEQ0_2=ii 25 0\nEQ0_3=ii 50 0\nEQ0_4=ii 100 0\nEQ0_5=ii 100 0\nEQ0_6=ii 75 0");
+        Assert(TvDspGuard.HasLiveAvocDrift(0, false, 1, 1, true, expectedC500, driftOutClean, driftLiveEq), "Drift detected on 7-Band EQ band 3 reset (100 -> 50)");
+        Assert(!TvDspGuard.HasLiveAvocDrift(0, false, -1, 1, false, null, driftOutClean, driftLiveSm), "No false SM drift when targetSm == -1 (KeepTone)");
+        var driftOutAi = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false);
+        Assert(TvDspGuard.HasLiveAvocDrift(0, false, 1, 0, false, null, driftOutAi, null), "Drift detected on DnseScene > 0");
+        var driftOut3d = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 0, false);
+        Assert(TvDspGuard.HasLiveAvocDrift(0, true, 5, 0, false, null, driftOut3d, null), "Drift detected on Dnse3dOn == false when 3D expected on");
+        var driftOutAiDropped = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 0, false, default, TvDspGuard.VocalAiSoundValue);
+        Assert(TvDspGuard.HasLiveAvocDrift(1, false, 5, 0, false, null, driftOutAiDropped, null, TvDspGuard.VocalAiSoundValue), "Drift detected when AI=1 expected but DnseScene == 0");
+        var driftOutAiSoundReset = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false, default, TvDspGuard.StockAiSoundValue);
+        Assert(TvDspGuard.HasLiveAvocDrift(1, false, 5, 0, false, null, driftOutAiSoundReset, null, TvDspGuard.VocalAiSoundValue), "Drift detected when numid=172 reset to stock while VocalAiSoundValue expected");
+        var driftOutAiSoundOk = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false, default, TvDspGuard.VocalAiSoundValue);
+        Assert(!TvDspGuard.HasLiveAvocDrift(1, false, 5, 0, false, null, driftOutAiSoundOk, null, TvDspGuard.VocalAiSoundValue), "No drift when AI=1, D3D=off, and numid=172 matches VocalAiSoundValue");
+        var driftOutAiSoundDirty = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false, default, TvDspGuard.VocalAiSoundValue);
+        Assert(TvDspGuard.HasLiveAvocDrift(1, false, 5, 0, false, null, driftOutAiSoundDirty, null, null), "Drift detected when numid=172 is dirty (VocalAiSoundValue) while stock (null) is expected");
+        var driftOutAiSoundStockOk = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false, default, TvDspGuard.StockAiSoundValue);
+        Assert(!TvDspGuard.HasLiveAvocDrift(1, false, 5, 0, false, null, driftOutAiSoundStockOk, null, null), "No drift when AI=1, D3D=off, and numid=172 matches stock 0,0,0,0,0,0,0,0");
+
+        // Verify stale-probe freshness gate prevents redundant AVOC thrashing & false 3D kill before next 1.5s probe
+        var tApply = new DateTime(2026, 6, 1, 12, 0, 10, DateTimeKind.Utc);
+        var staleSameRef = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false, tApply.AddMilliseconds(-500));
+        var staleInFlight = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false, tApply.AddMilliseconds(-100));
+        var freshPostApply = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false, tApply.AddMilliseconds(500));
+        Assert(!TvDspGuard.IsOutputFreshSinceApply(staleSameRef, staleSameRef, tApply), "Same AudioOutputState ref after ApplyGuardLocked must be treated as stale");
+        Assert(!TvDspGuard.IsOutputFreshSinceApply(staleInFlight, staleSameRef, tApply), "In-flight probe started before ApplyGuardLocked must be treated as stale");
+        Assert(TvDspGuard.IsOutputFreshSinceApply(freshPostApply, staleSameRef, tApply), "Fresh probe started after ApplyGuardLocked must be eligible for drift/collision detection");
+        Assert(TvDspGuard.IsOutputFreshSinceApply(staleSameRef, null, DateTime.MinValue), "Before any apply, output is fresh");
+
+        // On non-Linux hosts, also exercise TvDspGuard.Update() Atmos tv3dActive=false (HW) vs true (stale Atmos on SW mmpcmsink) & AutoVolActive snapshot transitions
+        if (!OperatingSystem.IsLinux())
+        {
+            var hwAtmosOut = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", true, 6, false, 0, true);
+            var hwDdOut = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 0, true);
+            var snapAtmos = TvDspGuard.Update(cinemaAmp3dCfg, hwAtmosOut, pCinemaAmp3d, new MuseSinkSnapshot(false, true));
+            Assert(snapAtmos.Engaged && !snapAtmos.ThreeDActive, "Snapshot reports tv3dActive=false when AtmosPresent==true on HW");
+            Assert(!TvDspGuard.GetSnapshot().ThreeDActive, "GetSnapshot() also reports tv3dActive=false when AtmosPresent==true on HW");
+            var snapSwStaleAtmos = TvDspGuard.Update(cinemaAmp3dCfg, hwAtmosOut, pCinemaAmp3d, new MuseSinkSnapshot(true, false), swChannels: 6);
+            Assert(snapSwStaleAtmos.Engaged && snapSwStaleAtmos.ThreeDActive, "SW mmpcmsink ignores stale AtmosPresent==true and reports tv3dActive=true");
+            var snapDd = TvDspGuard.Update(cinemaAmp3dCfg, hwDdOut, pCinemaAmp3d, new MuseSinkSnapshot(false, true));
+            Assert(snapDd.Engaged && snapDd.ThreeDActive, "Snapshot reports tv3dActive=true when AtmosPresent==false");
+            var snapDlgHw = TvDspGuard.Update(dialog6Cfg, hwDdOut, Trampoline.ComputeEffectiveDsp(dialog6Cfg, hwDdOut), new MuseSinkSnapshot(false, true));
+            Assert(snapDlgHw.Engaged && snapDlgHw.AiBoostActive && !snapDlgHw.AutoVolActive && !snapDlgHw.EqActive && !snapDlgHw.ThreeDActive, "Clear Dialog HW sets AiBoostActive=true (numid=172), AutoVolActive=false, EqActive=false, ThreeDActive=false");
+            var snapDlgSw = TvDspGuard.Update(dialog6Cfg, tvSw6ch, Trampoline.ComputeEffectiveDsp(dialog6Cfg, tvSw6ch), new MuseSinkSnapshot(true, false), swChannels: 6);
+            Assert(snapDlgSw.Engaged && !snapDlgSw.AiBoostActive && !snapDlgSw.AutoVolActive && !snapDlgSw.EqActive && !snapDlgSw.ThreeDActive, "Clear Dialog SW 5.1 sets AiBoostActive=false (uses discrete FC), EqActive=false");
+            var snapMaxHw = TvDspGuard.Update(dialog9Cfg, hwDdOut, Trampoline.ComputeEffectiveDsp(dialog9Cfg, hwDdOut), new MuseSinkSnapshot(false, true));
+            Assert(snapMaxHw.Engaged && !snapMaxHw.AutoVolActive && !snapMaxHw.NightActive && snapMaxHw.EqActive && !snapMaxHw.AiBoostActive, "Max Dialog HW sets AutoVolActive=false (no AGC collapse!), NightActive=false, EqActive=true, AiBoostActive=false");
+            var snapMaxSw4 = TvDspGuard.Update(dialog9Cfg, tvSw4ch, Trampoline.ComputeEffectiveDsp(dialog9Cfg, tvSw4ch), new MuseSinkSnapshot(true, false), swChannels: 4);
+            Assert(snapMaxSw4.Engaged && !snapMaxSw4.AutoVolActive && !snapMaxSw4.NightActive && snapMaxSw4.EqActive && !snapMaxSw4.AiBoostActive, "Max Dialog SW 4.0 Quad sets AutoVolActive=false, EqActive=true (C500)");
+            var snapMaxSw = TvDspGuard.Update(dialog9Cfg, tvSw6ch, Trampoline.ComputeEffectiveDsp(dialog9Cfg, tvSw6ch), new MuseSinkSnapshot(true, false), swChannels: 6);
+            Assert(snapMaxSw.Engaged && !snapMaxSw.AutoVolActive && !snapMaxSw.EqActive && !snapMaxSw.AiBoostActive, "Max Dialog SW 5.1 sets AutoVolActive=false, EqActive=false, AiBoostActive=false (SM=5 + AI=1 + FC)");
+            TvDspGuard.RestoreUnconditional();
+        }
+
+        // Verify active-playback gate transitions (SW mmpcmsink, HW mmaudiosink, PlusPlayer, Original, Hysteresis, External, DEC1)
         var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-        var trEngage = TvDspGuard.EvaluateTransition(true, TvDspGuardMode.Full, true, 10, new MuseSinkSnapshot(true, false), false, null, t0);
-        Assert(trEngage == ("engage", "active", "engaged-mmpcmsink"), "Guard engages on TV speakers + mmpcmsink");
-        var trHw = TvDspGuard.EvaluateTransition(true, TvDspGuardMode.Full, true, 10, new MuseSinkSnapshot(false, true), true, null, t0);
-        Assert(trHw == ("restore-now", "standby", "standby-hw-codec"), "Guard disengages immediately on HW mmaudiosink");
-        var trHold = TvDspGuard.EvaluateTransition(true, TvDspGuardMode.Full, true, 12, new MuseSinkSnapshot(false, false), true, t0, t0.AddMilliseconds(1000));
+        var trSw = TvDspGuard.EvaluateTransition(true, "cinema", TvDspGuardMode.Full, true, true, 10, false, new MuseSinkSnapshot(true, false), false, null, t0);
+        Assert(trSw == ("engage", "active", "engaged-mmpcmsink"), "Guard engages on TV speakers + SW mmpcmsink");
+        var trHw = TvDspGuard.EvaluateTransition(true, "cinema", TvDspGuardMode.Full, true, true, 10, true, new MuseSinkSnapshot(false, true), false, null, t0);
+        Assert(trHw == ("engage", "active", "engaged-hw-codec"), "Guard engages on TV speakers + HW mmaudiosink (mainOut=10 & dec0Locked)");
+        var trPp = TvDspGuard.EvaluateTransition(true, "night", TvDspGuardMode.Full, true, true, 10, true, new MuseSinkSnapshot(false, false), false, null, t0);
+        Assert(trPp == ("engage", "active", "engaged-plusplayer"), "Guard engages on TV speakers + PlusPlayer (mainOut=10 & dec0Locked)");
+        var trYtOpus = TvDspGuard.EvaluateTransition(true, "dialog", TvDspGuardMode.Full, true, true, 10, false, new MuseSinkSnapshot(false, false), false, null, t0, mainOutMuted: false);
+        Assert(trYtOpus == ("engage", "active", "engaged-plusplayer"), "Guard engages on YouTube Cobalt OPUS (mainOut=10, dec0Locked=false, mainOutMuted=false)");
+        var trMuted = TvDspGuard.EvaluateTransition(true, "dialog", TvDspGuardMode.Full, true, true, 10, false, new MuseSinkSnapshot(false, false), false, null, t0, mainOutMuted: true);
+        Assert(trMuted == ("noop", "standby", "standby-idle"), "Guard stays standby when mainOut=10, dec0Locked=false and mainOutMuted=true");
+        var trPreRoll = TvDspGuard.EvaluateTransition(true, "dialog", TvDspGuardMode.Full, true, true, 10, false, new MuseSinkSnapshot(false, false), false, null, t0, mainOutMuted: true, preRollActive: true);
+        Assert(trPreRoll == ("engage", "active", "engaged-plusplayer"), "Guard engages during muted DEC0 pre-roll window (preRollActive=true)");
+        var trPreRollOff = TvDspGuard.EvaluateTransition(true, "dialog", TvDspGuardMode.Full, true, true, 10, false, new MuseSinkSnapshot(false, false), false, null, t0, mainOutMuted: true, preRollActive: false);
+        Assert(trPreRollOff == ("noop", "standby", "standby-idle"), "Guard stays standby when muted and preRollActive=false");
+        var trIdle = TvDspGuard.EvaluateTransition(true, "cinema", TvDspGuardMode.Full, true, true, 12, false, new MuseSinkSnapshot(false, false), false, null, t0, mainOutMuted: false);
+        Assert(trIdle == ("noop", "standby", "standby-idle"), "Guard stays standby on idle SRC=12");
+        var trOrig = TvDspGuard.EvaluateTransition(true, "original", TvDspGuardMode.Full, false, true, 10, true, new MuseSinkSnapshot(false, true), true, null, t0);
+        Assert(trOrig == ("restore-now", "bypass", "original-bypass"), "Original mode restores AVOC immediately without disabling Layer 0A");
+        var trHold = TvDspGuard.EvaluateTransition(true, "cinema", TvDspGuardMode.Full, true, true, 12, false, new MuseSinkSnapshot(false, false), true, t0, t0.AddMilliseconds(1000));
         Assert(trHold == ("hold", "active", "hysteresis-hold"), "Guard holds during 1.8s pause/seek hysteresis");
-        var trExpire = TvDspGuard.EvaluateTransition(true, TvDspGuardMode.Full, true, 12, new MuseSinkSnapshot(false, false), true, t0, t0.AddMilliseconds(1850));
+        var trExpire = TvDspGuard.EvaluateTransition(true, "cinema", TvDspGuardMode.Full, true, true, 12, false, new MuseSinkSnapshot(false, false), true, t0, t0.AddMilliseconds(1850));
         Assert(trExpire == ("restore-now", "standby", "standby-idle"), "Guard restores after hysteresis expires");
-        var trExt = TvDspGuard.EvaluateTransition(true, TvDspGuardMode.Full, false, 10, new MuseSinkSnapshot(true, false), true, null, t0);
+        var trExt = TvDspGuard.EvaluateTransition(true, "cinema", TvDspGuardMode.Full, true, false, 10, true, new MuseSinkSnapshot(true, false), true, null, t0);
         Assert(trExt == ("restore-now", "standby", "standby-external"), "Guard restores on external speaker");
-        var trDec1 = TvDspGuard.EvaluateTransition(true, TvDspGuardMode.Full, true, 11, new MuseSinkSnapshot(true, false), true, null, t0);
+        var trDec1 = TvDspGuard.EvaluateTransition(true, "cinema", TvDspGuardMode.Full, true, true, 11, true, new MuseSinkSnapshot(true, false), true, null, t0);
         Assert(trDec1 == ("restore-now", "standby", "standby-dec1"), "Guard yields on DEC1");
 
-        var avocParsed = TvDspGuard.ParseAvocBatch("SM0=ui 1 0\nSM1=ui 5 0\nAV0=ui 2 0\nAV1=ui 0 0\nAI=ii 1 0\nSCN=  : values=0,17830838,543,0");
+        var avocParsed = TvDspGuard.ParseAvocBatch(
+            "SM0=ui 1 0\nSM1=ui 5 0\nAV0=ui 2 0\nAV1=ui 0 0\nAI=ii 1 0\nSCN=  : values=0,17830838,543,0\n" +
+            "AVALSA=  : values=1\nSMALSA=  : values=1\n" +
+            "EQ0_0=ii 45 0\nEQ1_0=ii 50 0\nEQ0_4=ii 60 0\nEQ1_4=ii 50 0");
         Assert(avocParsed.Sm0Ok && avocParsed.LiveSm == 1 && avocParsed.Sm1Ok && avocParsed.DbSm == 5, "ParseAvocBatch SM");
         Assert(avocParsed.Av0Ok && avocParsed.LiveAv == 2 && avocParsed.Av1Ok && avocParsed.DbAv == 0, "ParseAvocBatch AV");
         Assert(avocParsed.AiOk && avocParsed.DbAi == 1 && avocParsed.LiveScene == 0, "ParseAvocBatch AI/SCN");
+        Assert(avocParsed.AlsaAvOk && avocParsed.AlsaAv == 1 && avocParsed.AlsaSmOk && avocParsed.AlsaSm == 1 && avocParsed.ShellOk, "ParseAvocBatch AVALSA/SMALSA/ShellOk");
+        Assert(avocParsed.EqLiveOk[0] && avocParsed.LiveEq[0] == 45 && avocParsed.EqDbOk[0] && avocParsed.DbEq[0] == 50, "ParseAvocBatch EQ band 0");
+        Assert(avocParsed.EqLiveOk[4] && avocParsed.LiveEq[4] == 60 && avocParsed.EqDbOk[4] && avocParsed.DbEq[4] == 50, "ParseAvocBatch EQ band 4");
+
+        // 9. Verify ALSA 'dnse auto vol' & 'sound mode' parsing, desync detection, bounce healing, stream-open settle re-check, RunShell hardening & event ring buffer
+        var parsedAlsa = OutputDetector.Parse(
+            "SPK|file/private/sound/feature/SpeakerSelection, value = 0\n" +
+            "EARC|  : values=off\nARC|  : values=off\nSRC|  : values=10\nLOCK|  : values=1\nCODEC|; Item #2 'EAC3';  : values=2\n" +
+            "SCN|  : values=0,0,0,0\nD3D|  : values=off\nAVALSA|  : values=1\nSMALSA|  : values=1");
+        Assert(parsedAlsa.AlsaAutoVol == 1 && parsedAlsa.AlsaSoundMode == 1, "OutputDetector parses AVALSA & SMALSA");
+        var parsedAlsaDrifted = OutputDetector.Parse(
+            "SPK|file/private/sound/feature/SpeakerSelection, value = 0\n" +
+            "EARC|  : values=off\nARC|  : values=off\nSRC|  : values=10\nLOCK|  : values=1\nCODEC|; Item #2 'EAC3';  : values=2\n" +
+            "SCN|  : values=0,0,0,0\nD3D|  : values=off\nAVALSA|  : values=0\nSMALSA|  : values=5");
+        Assert(parsedAlsaDrifted.AlsaAutoVol == 0 && parsedAlsaDrifted.AlsaSoundMode == 5, "OutputDetector parses drifted AVALSA=0 & SMALSA=5");
+        Assert(parsedAlsa.TelemetryFingerprint() != parsedAlsaDrifted.TelemetryFingerprint(), "TelemetryFingerprint includes AlsaAutoVol & AlsaSoundMode");
+
+        // HasLiveAvocDrift / DescribeLiveAvocDrift detects ALSA vs AVOC desync even when D-Bus SM0/AV0 cache matches target!
+        var liveDriftDesyncAv = TvDspGuard.ParseAvocLiveDrift("SM0=ui 1 0\nSMALSA=  : values=1\nAV0=ui 1 0\nAVALSA=  : values=0\nSCN=  : values=0,0,0,0\nD3D=  : values=off");
+        Assert(liveDriftDesyncAv.AlsaAvOk && liveDriftDesyncAv.AlsaAv == 0 && liveDriftDesyncAv.AlsaSmOk && liveDriftDesyncAv.AlsaSm == 1, "ParseAvocLiveDrift parses AVALSA/SMALSA");
+        Assert(TvDspGuard.DescribeLiveAvocDrift(0, false, 1, 1, false, null, null, liveDriftDesyncAv) == "alsaAv=0!=1", "DescribeLiveAvocDrift catches ALSA AutoVol desync when AV0==1");
+        Assert(TvDspGuard.HasLiveAvocDrift(0, false, 1, 1, false, null, null, liveDriftDesyncAv), "HasLiveAvocDrift catches ALSA AutoVol desync");
+        var liveDriftDesyncSm = TvDspGuard.ParseAvocLiveDrift("SM0=ui 1 0\nSMALSA=  : values=5\nAV0=ui 1 0\nAVALSA=  : values=1");
+        Assert(TvDspGuard.DescribeLiveAvocDrift(0, false, 1, 1, false, null, null, liveDriftDesyncSm) == "alsaSm=5!=1", "DescribeLiveAvocDrift catches ALSA SoundMode desync when SM0==1");
+        Assert(TvDspGuard.DescribeLiveAvocDrift(0, false, 1, 1, false, null, parsedAlsaDrifted, null) == "alsaSm=5!=1", "AudioOutputState probe catches ALSA SM desync");
+        var parsedAlsaAvOnly = parsedAlsa with { AlsaAutoVol = 0 };
+        Assert(TvDspGuard.DescribeLiveAvocDrift(0, false, 1, 1, false, null, parsedAlsaAvOnly, null) == "alsaAv=0!=1", "AudioOutputState probe catches ALSA AV desync");
+        Assert(TvDspGuard.DescribeLiveAvocDrift(0, false, 1, 1, false, null, parsedAlsa, null) == null, "No drift when ALSA SM=1 and AV=1 match Night targets");
+
+        // BuildApplyPlan: bounce healing when D-Bus cache matches target while hardware ALSA drifted
+        var eqFlatOk = new[] { true, true, true, true, true, true, true };
+        var eqFlatVals = new[] { 50, 50, 50, 50, 50, 50, 50 };
+        var batchAvDesync = new AvocBatchState(
+            Sm0Ok: true, LiveSm: 1, Sm1Ok: true, DbSm: 5,
+            Av0Ok: true, LiveAv: 1, Av1Ok: true, DbAv: 0,
+            AiOk: true, DbAi: 1, LiveScene: 0,
+            EqLiveOk: eqFlatOk, LiveEq: eqFlatVals, EqDbOk: eqFlatOk, DbEq: eqFlatVals,
+            D3dOk: true, Live3d: false, AiSoundOk: true, LiveAiSound: TvDspGuard.StockAiSoundValue,
+            AlsaAvOk: true, AlsaAv: 0, AlsaSmOk: true, AlsaSm: 1, ShellOk: true);
+        var planAvBounce = TvDspGuard.BuildApplyPlan(
+            TvDspGuardMode.Full, targetSm: 1, targetAv: 1, target3d: false, targetEqDeltas: null, targetAi: 0, targetAiSound: null,
+            batchAvDesync, soundModeForced: true, autoVolModified: true, aiSceneForced: true, aiSoundForced: false, threeDForced: false, needLiveEq: false);
+        Assert(planAvBounce.BouncedAv && !planAvBounce.BouncedSm, "BuildApplyPlan sets BouncedAv when AV0==1 && AVALSA==0");
+        Assert(planAvBounce.Script.Contains("SetAutoVolume uu 0 0") && planAvBounce.Script.Contains("sleep 0.15;") && planAvBounce.Script.Contains("SetAutoVolume uu 1 0"),
+            $"BuildApplyPlan must bounce SetAutoVolume 0 -> 1: {planAvBounce.Script}");
+        Assert(planAvBounce.Script.IndexOf("SetAutoVolume uu 0 0", StringComparison.Ordinal) < planAvBounce.Script.IndexOf("SetAutoVolume uu 1 0", StringComparison.Ordinal),
+            "AutoVolume bounce must write 0 before 1");
+        Assert(planAvBounce.Script.StartsWith("err=0; ", StringComparison.Ordinal) && planAvBounce.Script.EndsWith("exit $err", StringComparison.Ordinal),
+            "Apply script must propagate errors via err=0 / exit $err");
+        Assert(!planAvBounce.Script.Contains(" 1 >/dev/null"), "Apply script must NEVER use save_type=1");
+
+        var batchAvOffDesync = batchAvDesync with { LiveAv = 0, AlsaAv = 1 };
+        var planAvOffBounce = TvDspGuard.BuildApplyPlan(
+            TvDspGuardMode.Full, targetSm: 1, targetAv: 0, target3d: false, targetEqDeltas: null, targetAi: 0, targetAiSound: null,
+            batchAvOffDesync, soundModeForced: true, autoVolModified: true, aiSceneForced: true, aiSoundForced: false, threeDForced: false, needLiveEq: false);
+        Assert(planAvOffBounce.BouncedAv && planAvOffBounce.Script.IndexOf("SetAutoVolume uu 1 0", StringComparison.Ordinal) < planAvOffBounce.Script.IndexOf("SetAutoVolume uu 0 0", StringComparison.Ordinal),
+            "AutoVolume target=0 desync must bounce 1 -> 0");
+
+        var batchSmDesync = batchAvDesync with { LiveSm = 1, AlsaSm = 5, Live3d = true, AlsaAv = 1 };
+        var planSmBounce = TvDspGuard.BuildApplyPlan(
+            TvDspGuardMode.Full, targetSm: 1, targetAv: 1, target3d: false, targetEqDeltas: null, targetAi: 0, targetAiSound: null,
+            batchSmDesync, soundModeForced: true, autoVolModified: true, aiSceneForced: true, aiSoundForced: false, threeDForced: true, needLiveEq: false);
+        Assert(planSmBounce.BouncedSm && planSmBounce.TouchedSm, "BuildApplyPlan sets BouncedSm when SM0==1 && SMALSA==5");
+        int idxD3dOff = planSmBounce.Script.IndexOf("dnse 3d sound enable' off", StringComparison.Ordinal);
+        int idxSmBounce5 = planSmBounce.Script.IndexOf("SetSoundMode uu 5 0", StringComparison.Ordinal);
+        int idxSmTarget1 = planSmBounce.Script.IndexOf("SetSoundMode uu 1 0", StringComparison.Ordinal);
+        int idxSettle = planSmBounce.Script.IndexOf("sleep 0.35;", StringComparison.Ordinal);
+        int idxAvAfter = planSmBounce.Script.IndexOf("SetAutoVolume uu 1 0", StringComparison.Ordinal);
+        Assert(idxD3dOff >= 0 && idxSmBounce5 > idxD3dOff && idxSmTarget1 > idxSmBounce5 && idxSettle > idxSmTarget1 && idxAvAfter > idxSettle,
+            $"SoundMode bounce ordering invalid: {planSmBounce.Script}");
+
+        // Normal switch (AV0=0 != targetAv=1) writes directly without unnecessary bounce
+        var batchNormal = batchAvDesync with { LiveSm = 5, AlsaSm = 5, LiveAv = 0, AlsaAv = 0 };
+        var planNormal = TvDspGuard.BuildApplyPlan(
+            TvDspGuardMode.Full, targetSm: 1, targetAv: 1, target3d: false, targetEqDeltas: null, targetAi: 0, targetAiSound: null,
+            batchNormal, soundModeForced: false, autoVolModified: false, aiSceneForced: false, aiSoundForced: false, threeDForced: false, needLiveEq: false);
+        Assert(!planNormal.BouncedSm && !planNormal.BouncedAv && planNormal.TouchedSm, "Normal SM/AV switch must not bounce unnecessarily");
+        Assert(!planNormal.Script.Contains("SetAutoVolume uu 0 0"), "Normal Night switch from AV0=0 must not bounce 0 -> 1");
+
+        // Hard interlock AI=1 => 3D=off even if target3d=true
+        var planInterlock = TvDspGuard.BuildApplyPlan(
+            TvDspGuardMode.Full, targetSm: 5, targetAv: 0, target3d: true, targetEqDeltas: null, targetAi: 1, targetAiSound: null,
+            batchNormal with { Live3d = true, LiveScene = 0 }, soundModeForced: false, autoVolModified: false, aiSceneForced: false, aiSoundForced: false, threeDForced: true, needLiveEq: false);
+        Assert(!planInterlock.ThreeDForced && !planInterlock.Script.Contains("dnse 3d sound enable' on") && planInterlock.Script.Contains("dnse 3d sound enable' off"),
+            "Hard Interlock: AI=1 must always force 3D=off");
+
+        // DetectStreamTransition unit tests
+        var stIdleOut = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 12, false, "unknown", false, null, false);
+        var stHwEac3 = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false);
+        var stHwAc3  = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "AC3", false, 6, false);
+        var stSwPcm  = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, false, "IAMF", false, 6, false);
+        Assert(!TvDspGuard.DetectStreamTransition(new MuseSinkSnapshot(false, true), stHwEac3, false, false, false, "idle", "unknown").Opened, "First baseline tick must not fire streamOpened");
+        var dtMmpcm = TvDspGuard.DetectStreamTransition(new MuseSinkSnapshot(true, false), stSwPcm, true, false, true, "hw-mmaudiosink", "EAC3");
+        Assert(dtMmpcm.Opened && dtMmpcm.Reason == "mmpcm-open" && dtMmpcm.ActivePath == "sw-mmpcmsink", "MmpcmOpen false->true fires mmpcm-open");
+        var dtHw = TvDspGuard.DetectStreamTransition(new MuseSinkSnapshot(false, true), stHwEac3, true, false, false, "plusplayer", "unknown");
+        Assert(dtHw.Opened && dtHw.Reason == "hw-open", "HwComprOpen false->true fires hw-open");
+        var dtCodec = TvDspGuard.DetectStreamTransition(new MuseSinkSnapshot(false, true), stHwAc3, true, false, true, "hw-mmaudiosink", "EAC3");
+        Assert(dtCodec.Opened && dtCodec.Reason == "codec:EAC3->AC3", "Codec change on active path fires codec transition");
+        var dtSteady = TvDspGuard.DetectStreamTransition(new MuseSinkSnapshot(true, false), stSwPcm, true, true, false, "sw-mmpcmsink", "IAMF");
+        Assert(!dtSteady.Opened, "Steady stream must not re-trigger transition");
+        var dtIdle = TvDspGuard.DetectStreamTransition(new MuseSinkSnapshot(false, false), stIdleOut, true, true, false, "sw-mmpcmsink", "IAMF");
+        Assert(!dtIdle.Opened, "Transition to idle must not schedule stream-open settle recheck");
+        // PlusPlayer same-codec movie switch (Dec0Locked false -> true) MUST fire dec0-lock
+        var dtDec0Lock = TvDspGuard.DetectStreamTransition(new MuseSinkSnapshot(false, false), stHwEac3, true, false, false, "plusplayer", "EAC3", prevDec0Locked: false);
+        Assert(dtDec0Lock.Opened && dtDec0Lock.Reason == "dec0-lock", "PlusPlayer Dec0Locked false->true must fire dec0-lock");
+        // Sink close falling back to unlocked menu (SRC=10, MUTE=off, Dec0Locked=false) MUST NOT fire spurious transition
+        var stMenuUnlocked = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, false, "EAC3", false, 6, false);
+        var dtSinkClose = TvDspGuard.DetectStreamTransition(new MuseSinkSnapshot(false, false), stMenuUnlocked, true, true, false, "sw-mmpcmsink", "EAC3", prevDec0Locked: false);
+        Assert(!dtSinkClose.Opened, "Closing sw-mmpcmsink to unlocked menu must not fire spurious stream-transition");
+        // Idle -> PlusPlayer (e.g. YouTube OPUS with Dec0Locked=false) MUST fire path transition
+        var dtYtOpen = TvDspGuard.DetectStreamTransition(new MuseSinkSnapshot(false, false), stMenuUnlocked, true, false, false, "idle", "unknown", prevDec0Locked: false);
+        Assert(dtYtOpen.Opened && dtYtOpen.Reason == "path:idle->plusplayer", "Idle -> PlusPlayer must fire path transition");
+
+        // End-to-end TvDspGuard shell-path tests using deterministic ShellRunnerOverride (exact live TV bug reproduction + timeout/retry + backoff + ring buffer!)
+        try
+        {
+            TvDspGuard.ResetForTest();
+            int mockSm0 = 5, mockAv0 = 0, mockScn = 1, mockAlsaSm = 5, mockAlsaAv = 0;
+            bool mock3d = false;
+            string mockAiSound = TvDspGuard.StockAiSoundValue;
+            int[] mockEq0 = { 50, 50, 50, 50, 50, 50, 50 };
+            bool failNextRead = false;
+            bool emptyDbusNextRead = false;
+            bool emptyAllNextRead = false;
+            bool omitAlsaNextRead = false;
+            bool failNextWrite = false;
+            bool timeoutNextWrite = false;
+            bool stickyAlsaAvZero = false;
+            var executedScripts = new List<string>();
+
+            string FormatMockRead(bool includeDb, bool includeDbus = true, bool includeAlsa = true)
+            {
+                var rsb = new StringBuilder();
+                if (includeDbus)
+                {
+                    rsb.Append($"SM0=ui {mockSm0} 0\n");
+                    if (includeDb) rsb.Append("SM1=ui 5 0\n");
+                    rsb.Append($"AV0=ui {mockAv0} 0\n");
+                    if (includeDb) rsb.Append("AV1=ui 0 0\nAI=ii 1 0\n");
+                }
+                else
+                {
+                    rsb.Append("SM0=\n");
+                    if (includeDb) rsb.Append("SM1=\n");
+                    rsb.Append("AV0=\n");
+                    if (includeDb) rsb.Append("AV1=\nAI=\n");
+                }
+                if (includeAlsa)
+                {
+                    rsb.Append($"SCN=  : values={mockScn},0,0,0\n");
+                    rsb.Append($"D3D=  : values={(mock3d ? "on" : "off")}\n");
+                    rsb.Append($"AISOUND=  : values={mockAiSound}\n");
+                    rsb.Append($"AVALSA=  : values={mockAlsaAv}\n");
+                    rsb.Append($"SMALSA=  : values={mockAlsaSm}\n");
+                }
+                else
+                {
+                    rsb.Append("SCN=\nD3D=\nAISOUND=\nAVALSA=\nSMALSA=\n");
+                }
+                for (int b = 0; b < 7; b++)
+                {
+                    rsb.Append(includeDbus ? $"EQ0_{b}=ii {mockEq0[b]} 0\n" : $"EQ0_{b}=\n");
+                    if (includeDb) rsb.Append(includeDbus ? "EQ1_" + b + "=ii 50 0\n" : $"EQ1_{b}=\n");
+                }
+                return rsb.ToString();
+            }
+
+            TvDspGuard.ShellRunnerOverride = (cmd, timeoutMs) =>
+            {
+                executedScripts.Add(cmd);
+                if (cmd.Contains("GetSoundMode") || cmd.Contains("GetAutoVolume"))
+                {
+                    if (failNextRead)
+                    {
+                        failNextRead = false;
+                        return new ShellResult(false, -1, true, "", "", $"timeout({timeoutMs}ms)");
+                    }
+                    if (emptyAllNextRead)
+                    {
+                        emptyAllNextRead = false;
+                        return new ShellResult(true, 0, false, FormatMockRead(cmd.Contains("SM1="), includeDbus: false, includeAlsa: false), "");
+                    }
+                    if (emptyDbusNextRead)
+                    {
+                        emptyDbusNextRead = false;
+                        return new ShellResult(true, 0, false, FormatMockRead(cmd.Contains("SM1="), includeDbus: false, includeAlsa: true), "");
+                    }
+                    if (omitAlsaNextRead)
+                    {
+                        omitAlsaNextRead = false;
+                        return new ShellResult(true, 0, false, FormatMockRead(cmd.Contains("SM1="), includeDbus: true, includeAlsa: false), "");
+                    }
+                    return new ShellResult(true, 0, false, FormatMockRead(cmd.Contains("SM1=")), "");
+                }
+                if (timeoutNextWrite)
+                {
+                    timeoutNextWrite = false;
+                    return new ShellResult(false, -1, true, "", "", $"timeout({timeoutMs}ms)");
+                }
+                if (failNextWrite)
+                {
+                    failNextWrite = false;
+                    return new ShellResult(false, 1, false, "", "busctl err", "exit(1)");
+                }
+                // Simulate Samsung AVOC semantics: SetSoundMode/SetAutoVolume only update ALSA if value differs from D-Bus cache!
+                foreach (var stmt in cmd.Split(';'))
+                {
+                    string s = stmt.Trim();
+                    var mSm = System.Text.RegularExpressions.Regex.Match(s, @"SetSoundMode uu (\d+) 0");
+                    if (mSm.Success)
+                    {
+                        int v = int.Parse(mSm.Groups[1].Value);
+                        if (v != mockSm0) { mockSm0 = v; mockAlsaSm = v; }
+                    }
+                    var mAv = System.Text.RegularExpressions.Regex.Match(s, @"SetAutoVolume uu (\d+) 0");
+                    if (mAv.Success)
+                    {
+                        int v = int.Parse(mAv.Groups[1].Value);
+                        if (v != mockAv0)
+                        {
+                            mockAv0 = v;
+                            if (!stickyAlsaAvZero) mockAlsaAv = v;
+                        }
+                    }
+                    var mAi = System.Text.RegularExpressions.Regex.Match(s, @"SetAiAudioSceneBased ii (\d+) 0");
+                    if (mAi.Success) mockScn = int.Parse(mAi.Groups[1].Value);
+                    var mEq = System.Text.RegularExpressions.Regex.Match(s, @"Set7bandEqualizer iii (\d+) (\d+) 0");
+                    if (mEq.Success) mockEq0[int.Parse(mEq.Groups[1].Value)] = int.Parse(mEq.Groups[2].Value);
+                }
+                return new ShellResult(true, 0, false, "", "");
+            };
+
+            var tSim = new DateTime(2026, 12, 10, 1, 6, 13, DateTimeKind.Utc);
+            var nightPlan = Trampoline.ComputeEffectiveDsp(nightBaseCfg, tvSpk);
+
+            // Scenario C1: Initial read timeout must NOT mark _engaged=true; retries cleanly after 1000ms
+            failNextRead = true;
+            var outM1 = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false, tSim, TvDspGuard.StockAiSoundValue, 0, 5);
+            var snapFailRead = TvDspGuard.Update(nightBaseCfg, outM1, nightPlan, new MuseSinkSnapshot(false, true), tSim);
+            Assert(!snapFailRead.Engaged && snapFailRead.State == "retrying", "Failed read timeout must NOT mark Engaged=true");
+            Assert(snapFailRead.RecentEvents != null && snapFailRead.RecentEvents.Any(e => e.Kind == "apply-fail"), "Failed read must log apply-fail event");
+
+            // Within 1000ms retry throttle -> should NOT re-run shell yet
+            int scriptsBeforeThrottle = executedScripts.Count;
+            var snapThrottled = TvDspGuard.Update(nightBaseCfg, outM1, nightPlan, new MuseSinkSnapshot(false, true), tSim.AddMilliseconds(400));
+            Assert(!snapThrottled.Engaged && executedScripts.Count == scriptsBeforeThrottle, "Apply failure must respect 1000ms retry cooldown");
+
+            // Scenario C2: Write timeout at +1100ms must STILL leave Engaged=false
+            timeoutNextWrite = true;
+            var snapFailWrite = TvDspGuard.Update(nightBaseCfg, outM1, nightPlan, new MuseSinkSnapshot(false, true), tSim.AddMilliseconds(1100));
+            Assert(!snapFailWrite.Engaged && snapFailWrite.State == "retrying", "Write timeout must NOT mark Engaged=true");
+
+            // Scenario A: Movie 1 (HW EAC3) succeeds at +2200ms -> Night engaged (SM=1, AV=1, ALSA AV=1)
+            var tM1Ok = tSim.AddMilliseconds(2200);
+            var snapM1 = TvDspGuard.Update(nightBaseCfg, outM1, nightPlan, new MuseSinkSnapshot(false, true), tM1Ok);
+            Assert(snapM1.Engaged && snapM1.NightActive && snapM1.AutoVolActive && mockSm0 == 1 && mockAv0 == 1 && mockAlsaAv == 1,
+                $"Movie 1 Night engage failed: engaged={snapM1.Engaged} sm0={mockSm0} av0={mockAv0} alsaAv={mockAlsaAv}");
+
+            // Movie 2 starts (TV Lossless sw-mmpcmsink 6ch, MmpcmOpen false->true); EQ changes from SoftNightEq -> SoftNightBassCut
+            var tM2Open = tM1Ok.AddSeconds(60);
+            var outM2Pre = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, false, "IAMF", false, 6, false, 0, false, tM2Open, TvDspGuard.StockAiSoundValue, 1, 1);
+            var snapM2Open = TvDspGuard.Update(nightBaseCfg, outM2Pre, nightPlan, new MuseSinkSnapshot(true, false), tM2Open, swChannels: 6);
+            Assert(snapM2Open.Engaged && TvDspGuard.GetPendingStreamRecheckUtcForTest() == tM2Open.AddMilliseconds(TvDspGuard.StreamSettleDelayMs),
+                "MmpcmOpen false->true must schedule +600ms stream settle recheck");
+            Assert(snapM2Open.RecentEvents!.Any(e => e.Kind == "stream-transition" && e.Detail.Contains("mmpcm-open")),
+                "stream-transition event must be recorded");
+
+            // Simulate avocd finishing Movie 2 stream init at +250ms: ALSA dnse auto vol resets to 0 while D-Bus AV0 stays 1!
+            mockAlsaAv = 0;
+            // At +300ms (before 600ms settle): no premature recheck yet (probe output still stale ref)
+            var snapM2Wait = TvDspGuard.Update(nightBaseCfg, outM2Pre, nightPlan, new MuseSinkSnapshot(true, false), tM2Open.AddMilliseconds(300), swChannels: 6);
+            Assert(mockAlsaAv == 0 && TvDspGuard.GetPendingStreamRecheckUtcForTest().HasValue, "Recheck must wait for 600ms settle");
+
+            // At +650ms: settle timer fires -> reads AV0=1, AVALSA=0 -> detects stream-recheck-drift -> bounces SetAutoVolume 0->1 -> heals ALSA AV back to 1!
+            var snapM2Healed = TvDspGuard.Update(nightBaseCfg, outM2Pre, nightPlan, new MuseSinkSnapshot(true, false), tM2Open.AddMilliseconds(650), swChannels: 6);
+            Assert(mockAlsaAv == 1 && mockAv0 == 1, $"Stream-open settle recheck must bounce-heal ALSA AutoVol back to 1 (got alsaAv={mockAlsaAv}, av0={mockAv0})");
+            Assert(!TvDspGuard.GetPendingStreamRecheckUtcForTest().HasValue, "Pending stream recheck cleared after settle check");
+            Assert(snapM2Healed.RecentEvents!.Any(e => e.Kind == "stream-recheck-drift" && e.Detail.Contains("alsaAv=0!=1")),
+                "stream-recheck-drift event must record alsaAv=0!=1");
+            Assert(snapM2Healed.RecentEvents!.Any(e => e.Kind == "apply" && e.Detail.Contains("bounceAv")),
+                "Apply event must record bounceAv healing");
+
+            // Scenario C3: Write failure (exit 1) during preset switch to Dialog must NOT commit Dialog targets; retries at +1100ms
+            failNextWrite = true;
+            var tDlg = tM2Open.AddSeconds(5);
+            var outDlg = outM2Pre with { ProbedAtUtc = tDlg };
+            var snapDlgFail = TvDspGuard.Update(dialog6Cfg, outDlg, Trampoline.ComputeEffectiveDsp(dialog6Cfg, outDlg), new MuseSinkSnapshot(true, false), tDlg, swChannels: 6);
+            Assert(snapDlgFail.NightActive && snapDlgFail.Detail.EndsWith("-retry", StringComparison.Ordinal),
+                "Failed preset switch must keep prior engaged state and mark -retry");
+            var snapDlgOk = TvDspGuard.Update(dialog6Cfg, outDlg, Trampoline.ComputeEffectiveDsp(dialog6Cfg, outDlg), new MuseSinkSnapshot(true, false), tDlg.AddMilliseconds(1100), swChannels: 6);
+            Assert(!snapDlgOk.NightActive && mockSm0 == 5 && mockAv0 == 0 && mockAlsaSm == 5 && mockAlsaAv == 0,
+                "Retry after 1000ms must complete Clear Dialog transition cleanly");
+
+            // Scenario D: Bounce anti-thrash backoff (3 consecutive failed ALSA-only bounces pause ALSA-only bounces for 30s, reset on new stream)
+            var tBo = tDlg.AddSeconds(10);
+            var outNightBo0 = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, false, "IAMF", false, 6, false, 0, false, tBo, TvDspGuard.StockAiSoundValue, 0, 1);
+            stickyAlsaAvZero = true;
+            TvDspGuard.Update(nightBaseCfg, outNightBo0, nightPlan, new MuseSinkSnapshot(true, false), tBo, swChannels: 6); // initial engage sets AV0=1, ALSA stays 0
+            for (int k = 1; k <= 3; k++)
+            {
+                var tk = tBo.AddSeconds(k * 2);
+                var okProbe = outNightBo0 with { ProbedAtUtc = tk };
+                TvDspGuard.Update(nightBaseCfg, okProbe, nightPlan, new MuseSinkSnapshot(true, false), tk, swChannels: 6);
+            }
+            Assert(TvDspGuard.GetRecentEvents().Any(e => e.Kind == "bounce-backoff"), "3 failed bounces must engage bounce-backoff");
+            int scriptsBeforeBackoff = executedScripts.Count;
+            var tDuringBo = tBo.AddSeconds(8);
+            TvDspGuard.Update(nightBaseCfg, outNightBo0 with { ProbedAtUtc = tDuringBo }, nightPlan, new MuseSinkSnapshot(true, false), tDuringBo, swChannels: 6);
+            Assert(executedScripts.Count == scriptsBeforeBackoff, "ALSA-only bounce must pause during 30s bounce-backoff");
+            stickyAlsaAvZero = false;
+
+            // Scenario F: Restore with ALSA desync bounces cleanly, and failed restore returns false + records restore-fail
+            mockAv0 = 0; mockAlsaAv = 1; // D-Bus says stock 0, ALSA stuck at 1
+            bool restoreOk = TvDspGuard.RestoreUnconditional(tDuringBo.AddSeconds(1));
+            Assert(restoreOk && mockAlsaAv == 0, "RestoreUnconditional must bounce-heal ALSA desync back to DB value");
+            Assert(TvDspGuard.GetRecentEvents().Any(e => e.Kind == "restore" && e.Detail.Contains("bounceAv")), "Restore event must record bounceAv");
+
+            failNextRead = true;
+            bool restoreFail = TvDspGuard.RestoreUnconditional(tDuringBo.AddSeconds(2));
+            Assert(!restoreFail && TvDspGuard.GetRecentEvents().Last().Kind == "restore-fail", "RestoreUnconditional must return false and record restore-fail on read timeout");
+
+            // Scenario F2: echo-exit-0 blindness on dead AVOC D-Bus during RestoreUnconditional MUST fail (avoc-db-unreadable), NEVER fake noop success!
+            emptyDbusNextRead = true;
+            bool restoreDbusDead = TvDspGuard.RestoreUnconditional(tDuringBo.AddSeconds(3));
+            Assert(!restoreDbusDead && TvDspGuard.GetRecentEvents().Last().Kind == "restore-fail" && TvDspGuard.GetRecentEvents().Last().Detail.Contains("avoc-db-unreadable"),
+                "RestoreUnconditional must fail with avoc-db-unreadable when busctl returns empty under exit 0");
+
+            // Scenario G: AVOC D-Bus dead (echo exit 0, ALSA present) during initial Apply MUST fail and NOT mark Engaged=true;
+            //             plus Restore failure retry during Original (Music) switch & _cachedDbState fallback on partial DB read!
+            var tG = tDuringBo.AddSeconds(40);
+            var outG = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false, tG, TvDspGuard.StockAiSoundValue, 0, 5);
+            emptyDbusNextRead = true;
+            var snapGDbusFail = TvDspGuard.Update(nightBaseCfg, outG, nightPlan, new MuseSinkSnapshot(false, true), tG);
+            Assert(!snapGDbusFail.Engaged && snapGDbusFail.State == "retrying", "Dead AVOC D-Bus under shell exit 0 must NOT engage");
+
+            // Engage Night cleanly at +1100ms
+            var snapGOk = TvDspGuard.Update(nightBaseCfg, outG, nightPlan, new MuseSinkSnapshot(false, true), tG.AddMilliseconds(1100));
+            Assert(snapGOk.Engaged && snapGOk.NightActive && mockSm0 == 1 && mockAv0 == 1 && mockAlsaAv == 1, "Scenario G Night engage must succeed after retry");
+
+            // Stream settle recheck with empty output (echo exit 0) -> must detect shell-failed & reschedule retry (not fake stream-recheck-ok!)
+            var tRecheck = tG.AddSeconds(5);
+            var outRecheckSw = outG with { Dec0Locked = false, Dec0Codec = "IAMF", ProbedAtUtc = tRecheck, AlsaAutoVol = 1, AlsaSoundMode = 1 };
+            TvDspGuard.Update(nightBaseCfg, outRecheckSw, nightPlan, new MuseSinkSnapshot(true, false), tRecheck, swChannels: 6);
+            emptyAllNextRead = true;
+            TvDspGuard.Update(nightBaseCfg, outRecheckSw, nightPlan, new MuseSinkSnapshot(true, false), tRecheck.AddMilliseconds(650), swChannels: 6);
+            Assert(TvDspGuard.GetRecentEvents().Last().Kind == "stream-recheck-fail" && TvDspGuard.GetPendingStreamRecheckUtcForTest().HasValue,
+                "Empty output under shell exit 0 during stream recheck must fail and reschedule retry");
+
+            // Missing ALSA controls (AVALSA/SMALSA absent while AV0/SM0 match) -> must log stream-recheck-ok alsa=na without wasted apply noop!
+            int scriptsBeforeAlsaNa = executedScripts.Count;
+            omitAlsaNextRead = true;
+            TvDspGuard.Update(nightBaseCfg, outRecheckSw, nightPlan, new MuseSinkSnapshot(true, false), tRecheck.AddMilliseconds(1700), swChannels: 6);
+            Assert(executedScripts.Count == scriptsBeforeAlsaNa + 1, "Missing ALSA controls must not trigger wasted ApplyGuardLocked noop");
+            Assert(TvDspGuard.GetRecentEvents().Last().Kind == "stream-recheck-ok" && TvDspGuard.GetRecentEvents().Last().Detail.Contains("alsa=na"),
+                "Missing ALSA controls must record stream-recheck-ok alsa=na");
+
+            // Switch to Original (Music) while write times out -> must keep restore pending (retrying), respect 1000ms cooldown, and succeed on retry using _cachedDbState fallback even if DB read is empty!
+            var tOrigFail = tRecheck.AddSeconds(5);
+            var origPlanG = Trampoline.ComputeEffectiveDsp(origCfg, outRecheckSw);
+            timeoutNextWrite = true;
+            var snapOrigFail = TvDspGuard.Update(origCfg, outRecheckSw, origPlanG, new MuseSinkSnapshot(true, false), tOrigFail, swChannels: 6);
+            Assert(snapOrigFail.Engaged && snapOrigFail.State == "retrying" && snapOrigFail.Detail.Contains("restore-retry"),
+                $"Failed restore on Original switch must stay retrying: state={snapOrigFail.State} detail={snapOrigFail.Detail} engaged={snapOrigFail.Engaged}");
+            int scriptsBeforeOrigRetry = executedScripts.Count;
+            TvDspGuard.Update(origCfg, outRecheckSw, origPlanG, new MuseSinkSnapshot(true, false), tOrigFail.AddMilliseconds(400), swChannels: 6);
+            Assert(executedScripts.Count == scriptsBeforeOrigRetry, "Failed restore must respect 1000ms retry cooldown");
+            // Retry at +1100ms with empty D-Bus read -> falls back to _cachedDbState (SM1=5, AV1=0, AI=1) and restores cleanly!
+            emptyDbusNextRead = true;
+            var snapOrigRetryOk = TvDspGuard.Update(origCfg, outRecheckSw, origPlanG, new MuseSinkSnapshot(true, false), tOrigFail.AddMilliseconds(1100), swChannels: 6);
+            Assert(!snapOrigRetryOk.Engaged && snapOrigRetryOk.State == "bypass" && mockSm0 == 5 && mockAv0 == 0 && mockAlsaAv == 0,
+                $"Restore retry with cached DB fallback must restore stock TV DSP: engaged={snapOrigRetryOk.Engaged} sm0={mockSm0} av0={mockAv0} alsaAv={mockAlsaAv}");
+
+            // Scenario H: Partial write failure from standby latches _soundModeForced so switching to KeepTone (targetSm=-1) still restores SoundMode!
+            var tH = tOrigFail.AddSeconds(5);
+            mockSm0 = 1; mockAlsaSm = 1; // pretend previous failed script partially changed live SM from DB=5 to 1
+            failNextWrite = true;
+            var snapHPartial = TvDspGuard.Update(nightBaseCfg, outG with { ProbedAtUtc = tH }, nightPlan, new MuseSinkSnapshot(false, true), tH);
+            Assert(!snapHPartial.Engaged, "Failed initial Night write must not engage");
+            var keepToneNightCfg = new DspConfig { Enabled = true, SoundMode = "night", NightMode = true, TvDspGuardMode = "keep-tone", TvParityGainDb = 6.0, DialogBoostDb = 3.0 };
+            var snapHKeep = TvDspGuard.Update(keepToneNightCfg, outG with { ProbedAtUtc = tH.AddMilliseconds(100) }, nightPlan, new MuseSinkSnapshot(false, true), tH.AddMilliseconds(100));
+            Assert(snapHKeep.Engaged && mockSm0 == 5 && mockAlsaSm == 5,
+                $"Switching to KeepTone after partial write failure must restore SM back to DB=5 (got sm0={mockSm0}, alsaSm={mockAlsaSm})");
+
+            // Scenario F: Full TvDspGuard.Update muted DEC0 pre-roll lifecycle (trailer 12->10 engage, unmute hold, abort-while-muted expiry, YouTube idle SRC=10 stays standby, second trailer 12->10 still triggers)
+            TvDspGuard.RestoreUnconditional(tH.AddSeconds(2));
+            var tPre = tH.AddSeconds(5);
+            var noSinks = new MuseSinkSnapshot(false, false);
+            var outIdle12 = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 12, false, "unknown", false, null, true, ProbedAtUtc: tPre);
+            var outPre10Muted = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, false, "unknown", false, null, true, ProbedAtUtc: tPre);
+            var outPlay10Unmuted = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, ProbedAtUtc: tPre);
+
+            // 1) Baseline SRC=12, MUTE=on -> standby
+            var snapPreBase = TvDspGuard.Update(nightBaseCfg, outIdle12, nightPlan, noSinks, tPre);
+            Assert(!snapPreBase.Engaged && snapPreBase.State == "standby", $"Pre-roll baseline SRC=12 must be standby, got {snapPreBase.State}");
+
+            // 2) SRC=12 -> 10 while MUTE=on, LOCK=0 -> engages immediately with stream-preroll event
+            var snapPreEngage = TvDspGuard.Update(nightBaseCfg, outPre10Muted with { ProbedAtUtc = tPre.AddMilliseconds(50) }, nightPlan, noSinks, tPre.AddMilliseconds(50));
+            Assert(snapPreEngage.Engaged && snapPreEngage.State == "active",
+                $"12->10 muted pre-roll must engage immediately: state={snapPreEngage.State} detail={snapPreEngage.Detail}");
+            Assert(TvDspGuard.GetRecentEvents().Any(e => e.Kind == "stream-preroll" && e.Detail.Contains("12->10")),
+                "12->10 muted pre-roll must record stream-preroll event");
+
+            // 3) Unmutes and locks (MUTE=off, LOCK=1) -> stays engaged
+            var snapPrePlay = TvDspGuard.Update(nightBaseCfg, outPlay10Unmuted with { ProbedAtUtc = tPre.AddMilliseconds(250) }, nightPlan, noSinks, tPre.AddMilliseconds(250));
+            Assert(snapPrePlay.Engaged && snapPrePlay.State == "active", "Unmuted locked playback after pre-roll must stay engaged");
+
+            // 4) Restore to standby via SRC=12 + hysteresis expiry
+            TvDspGuard.Update(nightBaseCfg, outIdle12 with { ProbedAtUtc = tPre.AddSeconds(1) }, nightPlan, noSinks, tPre.AddSeconds(1));
+            var snapAfterFirstRestore = TvDspGuard.Update(nightBaseCfg, outIdle12 with { ProbedAtUtc = tPre.AddSeconds(3) }, nightPlan, noSinks, tPre.AddSeconds(3));
+            Assert(!snapAfterFirstRestore.Engaged && snapAfterFirstRestore.State == "standby",
+                $"Must restore to standby after SRC=12 hysteresis: state={snapAfterFirstRestore.State}");
+
+            // 5) Second trailer after restore (SRC=12 -> 10 muted) MUST STILL trigger stream-preroll (_prevMainOutSource survived ClearEngagedStateLocked)
+            var tPre2 = tPre.AddSeconds(4);
+            var snapPre2 = TvDspGuard.Update(nightBaseCfg, outPre10Muted with { ProbedAtUtc = tPre2 }, nightPlan, noSinks, tPre2);
+            Assert(snapPre2.Engaged && snapPre2.State == "active",
+                $"Second trailer 12->10 after restore must still engage immediately: state={snapPre2.State} detail={snapPre2.Detail}");
+
+            // 6) Abort-while-muted expiry (> PreRollWindowMs + HysteresisMs) restores stock
+            var tPre2ExpireStart = tPre2.AddMilliseconds(TvDspGuard.PreRollWindowMs + 100);
+            var snapPre2Hold = TvDspGuard.Update(nightBaseCfg, outPre10Muted with { ProbedAtUtc = tPre2ExpireStart }, nightPlan, noSinks, tPre2ExpireStart);
+            Assert(snapPre2Hold.Engaged && snapPre2Hold.Detail == "hysteresis-hold",
+                $"Expired pre-roll while still muted should enter hysteresis-hold: state={snapPre2Hold.State} detail={snapPre2Hold.Detail}");
+            var tPre2Restore = tPre2ExpireStart.AddMilliseconds(TvDspGuard.HysteresisMs + 100);
+            var snapPre2Restored = TvDspGuard.Update(nightBaseCfg, outPre10Muted with { ProbedAtUtc = tPre2Restore }, nightPlan, noSinks, tPre2Restore);
+            Assert(!snapPre2Restored.Engaged && snapPre2Restored.State == "standby",
+                $"Aborted muted pre-roll must restore stock after PreRollWindowMs + HysteresisMs: state={snapPre2Restored.State}");
+
+            // 7) YouTube idle (SRC=10 baseline, MUTE=on, LOCK=0) stays standby (no 12->10 transition)
+            var tYtIdle = tPre2Restore.AddSeconds(1);
+            var snapYtIdle = TvDspGuard.Update(nightBaseCfg, outPre10Muted with { ProbedAtUtc = tYtIdle }, nightPlan, noSinks, tYtIdle);
+            Assert(!snapYtIdle.Engaged && snapYtIdle.State == "standby",
+                $"YouTube idle (SRC=10 baseline, MUTE=on, LOCK=0) must stay standby: state={snapYtIdle.State}");
+
+            // Scenario E: Event ring buffer strictly caps at MaxEvents (20) with FIFO eviction
+            for (int eIdx = 0; eIdx < 25; eIdx++)
+            {
+                TvDspGuard.RestoreUnconditional(tH.AddSeconds(10 + eIdx));
+            }
+            var cappedEvents = TvDspGuard.GetRecentEvents();
+            Assert(cappedEvents.Length == TvDspGuard.MaxEvents, $"Ring buffer must cap at {TvDspGuard.MaxEvents}, got {cappedEvents.Length}");
+            Assert(cappedEvents[0].TsUtc == tH.AddSeconds(15).ToString("o") && cappedEvents[^1].TsUtc == tH.AddSeconds(34).ToString("o"),
+                "Ring buffer must retain the 20 newest events in FIFO order");
+        }
+        finally
+        {
+            TvDspGuard.ResetForTest();
+        }
+
+        // Real process RunProcessResult / RunShellResult tests (success, non-zero exit, and real timeout)
+        string? posixSh = File.Exists("/bin/sh")
+            ? "/bin/sh"
+            : (File.Exists(@"C:\Program Files\Git\bin\sh.exe") ? @"C:\Program Files\Git\bin\sh.exe" : null);
+        if (posixSh != null)
+        {
+            var plan3dSyntax = TvDspGuard.BuildApplyPlan(
+                TvDspGuardMode.Full, targetSm: 1, targetAv: 0, target3d: true, targetEqDeltas: new[] { 4, 0, 1, 5, 6, 3, -1 }, targetAi: 0, targetAiSound: null,
+                batchSmDesync with { Live3d = false, AlsaAv = 1, LiveAv = 0 }, soundModeForced: true, autoVolModified: true, aiSceneForced: true, aiSoundForced: true, threeDForced: false, needLiveEq: true);
+            foreach (var scriptToCheck in new[] { planAvBounce.Script, planAvOffBounce.Script, planSmBounce.Script, planNormal.Script, planInterlock.Script, plan3dSyntax.Script })
+            {
+                Assert(!string.IsNullOrWhiteSpace(scriptToCheck), "Generated apply script must be non-empty");
+                var syn = OutputDetector.RunProcessResult(posixSh, new[] { "-n", "-c", scriptToCheck }, 3000);
+                Assert(syn.Ok, $"Generated apply script failed POSIX sh -n syntax check: {syn.Stderr}\nSCRIPT: {scriptToCheck}");
+            }
+            var errPropFail = OutputDetector.RunProcessResult(posixSh, new[] { "-c", "err=0; false || err=1; true || err=1; exit $err" }, 3000);
+            Assert(!errPropFail.Ok && errPropFail.ExitCode == 1, $"POSIX err=0/exit $err propagation failed: {errPropFail}");
+            var errPropOk = OutputDetector.RunProcessResult(posixSh, new[] { "-c", "err=0; true || err=1; exit $err" }, 3000);
+            Assert(errPropOk.Ok && errPropOk.ExitCode == 0, $"POSIX err=0/exit $err ok path failed: {errPropOk}");
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            string cmdExe = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
+            var rOk = OutputDetector.RunProcessResult(cmdExe, new[] { "/c", "echo PROC_OK" }, 3000);
+            Assert(rOk.Ok && rOk.ExitCode == 0 && !rOk.TimedOut && rOk.Stdout.Trim() == "PROC_OK", $"RunProcessResult success failed: {rOk}");
+            var rErr = OutputDetector.RunProcessResult(cmdExe, new[] { "/c", "exit /b 7" }, 3000);
+            Assert(!rErr.Ok && rErr.ExitCode == 7 && !rErr.TimedOut && rErr.Error == "exit(7)", $"RunProcessResult non-zero failed: {rErr}");
+            var rTo = OutputDetector.RunProcessResult(cmdExe, new[] { "/c", "ping -n 6 127.0.0.1 >nul" }, 250);
+            Assert(!rTo.Ok && rTo.TimedOut && rTo.Error == "timeout(250ms)", $"RunProcessResult timeout failed: {rTo}");
+            var rMissing = OutputDetector.RunShellResult("echo SHOULD_FAIL_NO_BIN_SH", 500);
+            Assert(!rMissing.Ok && !rMissing.TimedOut && !string.IsNullOrEmpty(rMissing.Error), "RunShellResult on Windows without /bin/sh must return Ok=false cleanly");
+        }
+
         if (File.Exists("/bin/sh"))
         {
-            string shOut = OutputDetector.RunShell("echo RUNSHELL_OK", 2000).Trim();
-            Assert(shOut == "RUNSHELL_OK", $"OutputDetector.RunShell failed: got '{shOut}'");
+            var shOk = OutputDetector.RunShellResult("echo RUNSHELL_OK", 2000);
+            Assert(shOk.Ok && shOk.ExitCode == 0 && !shOk.TimedOut && shOk.Stdout.Trim() == "RUNSHELL_OK", $"OutputDetector.RunShellResult failed: {shOk}");
+            var shFail = OutputDetector.RunShellResult("exit 3", 2000);
+            Assert(!shFail.Ok && shFail.ExitCode == 3 && !shFail.TimedOut, $"OutputDetector.RunShellResult exit(3) failed: {shFail}");
+            var shTo = OutputDetector.RunShellResult("sleep 3", 200);
+            Assert(!shTo.Ok && shTo.TimedOut, $"OutputDetector.RunShellResult timeout failed: {shTo}");
             using var mon = new MusePatcher.FileOpenMonitor("/bin/sh");
             Assert(mon.IsActive, "FileOpenMonitor inotify must activate on Linux");
             using (File.OpenRead("/bin/sh")) { }
@@ -359,6 +1224,52 @@ public static class Program
         return (fw.Ok && allMatch) ? 0 : 1;
     }
 
+    private static int RunBenchNative()
+    {
+        var swProbe = Stopwatch.StartNew();
+        var output = OutputDetector.Probe();
+        swProbe.Stop();
+        var (avoc, avocMs) = TvDspGuard.BenchmarkReadAvocBatch();
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok = output.Ok,
+            nativeAlsa = NativeAlsa.IsAvailable,
+            nativeAvoc = NativeAvoc.IsAvailable,
+            probeMs = Math.Round(swProbe.Elapsed.TotalMilliseconds, 2),
+            avocBatchMs = Math.Round(avocMs, 2),
+            mainOutSource = output.MainOutSource,
+            mainOutMuted = output.MainOutMuted,
+            dec0Locked = output.Dec0Locked,
+            alsaAutoVol = output.AlsaAutoVol,
+            alsaSoundMode = output.AlsaSoundMode,
+            liveSm = avoc.LiveSm,
+            dbSm = avoc.DbSm,
+            liveAv = avoc.LiveAv,
+            dbAv = avoc.DbAv,
+            dbAi = avoc.DbAi,
+            liveEq = avoc.LiveEq,
+            dbEq = avoc.DbEq
+        }, JsonOpts));
+        NativeAlsa.Close();
+        NativeAvoc.Close();
+        return 0;
+    }
+
+    private static readonly byte[] SmackFloorBytes = { (byte)'_' };
+
+    [DllImport("libc", EntryPoint = "chmod", SetLastError = true)]
+    private static extern int NativeChmod(string path, uint mode);
+
+    [DllImport("libc", EntryPoint = "setxattr", SetLastError = true)]
+    private static extern int NativeSetXattr(string path, string name, byte[] value, IntPtr size, int flags);
+
+    private static void SetWorldReadableSmackFloor(string path)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        try { NativeChmod(path, 0x1A4u); } catch { } // 0644
+        try { NativeSetXattr(path, "security.SMACK64", SmackFloorBytes, (IntPtr)SmackFloorBytes.Length, 0); } catch { }
+    }
+
     private static int RunWatch(string[] args)
     {
         int parentPid = 0;
@@ -395,11 +1306,19 @@ public static class Program
         string lastOutFp = "";
         string lastTelFp = "";
         string lastGuardFp = "";
+        long lastGuardEventSeq = 0;
         bool prevMmpcmOpen = false;
+        bool prevHwComprOpen = false;
+        int? lastSwChannels = null;
+        string activePath = "idle";
         DateTime lastOutputProbeUtc = DateTime.UtcNow;
         AudioOutputState output = OutputDetector.Probe();
+        int? fastPrevSrc = output.MainOutSource;
+        bool? fastPrevLock = output.Dec0Locked;
         TvDspGuardSnapshot guardSnap = TvDspGuard.GetSnapshot();
         Task<AudioOutputState>? probeTask = null;
+        int probeEpoch = 0;
+        int activeProbeEpoch = 0;
         int reapplyCount = 0;
         bool corePatched = false;
         bool mmpcmPatched = false;
@@ -427,6 +1346,14 @@ public static class Program
                     spdifFormat = output.SpdifFormat,
                     passThrough = output.PassThrough,
                     mainOutSource = output.MainOutSource,
+                    dec0Locked = output.Dec0Locked,
+                    dec0Codec = output.Dec0Codec,
+                    atmosPresent = output.AtmosPresent,
+                    dec0Channels = output.Dec0Channels,
+                    swChannels = lastSwChannels,
+                    activePath,
+                    soundMode = cfg.SoundMode,
+                    cinemaStyle = cfg.CinemaStyle,
                     effectiveDsp = plan.EnableDsp,
                     effectiveBaseGainDb = plan.BaseGainDb,
                     effectiveDialogBoostDb = plan.DialogBoostDb,
@@ -434,21 +1361,37 @@ public static class Program
                     effectiveOutputMode = plan.OutputMode,
                     effectiveReason = plan.Reason,
                     nightMode = cfg.NightMode,
+                    nightAutoVolActive = guardSnap.NightActive,
                     extraDialog = cfg.ExtraDialog,
                     tvDspGuardMode = cfg.TvDspGuardMode,
                     tvDspGuardState = guardSnap.State,
                     tvDspGuardDetail = guardSnap.Detail,
+                    tvEqActive = guardSnap.EqActive,
+                    tvEqBands = guardSnap.EqBands,
+                    tv3dActive = guardSnap.ThreeDActive,
+                    tvAutoVolActive = guardSnap.AutoVolActive,
+                    tvAiBoostActive = guardSnap.AiBoostActive,
+                    alsaAutoVol = output.AlsaAutoVol,
+                    alsaSoundMode = output.AlsaSoundMode,
+                    dnseScene = output.DnseScene,
+                    dnse3dOn = output.Dnse3dOn,
+                    tvDspGuardEvents = guardSnap.RecentEvents,
                     mmpcmActive = guardSnap.MmpcmActive,
                     fastRenderingMs = cfg.FastRenderingMs,
                     vodBufferTuning = cfg.VodBufferTuning,
                     httpMaxRingBufferBytes = cfg.HttpMaxRingBufferBytes,
                     httpBufferingTimeSec = cfg.HttpBufferingTimeSec,
+                    ac3DialogBoost = cfg.Ac3DialogBoost,
+                    effectiveForceSwAc3 = plan.ForceSwAc3,
+                    eac3DialogBoost = cfg.Eac3DialogBoost,
+                    effectiveForceSwEac3 = plan.ForceSwEac3,
                     configFingerprint = cfg.Fingerprint().ToLowerInvariant(),
                     liveDspSupported = true,
                     message = lastMsg,
                     updatedAtUtc = DateTime.UtcNow.ToString("o")
                 }, JsonOpts);
                 File.WriteAllText(tmp, json);
+                SetWorldReadableSmackFloor(tmp);
                 File.Move(tmp, statusPath, true);
             }
             catch { }
@@ -460,6 +1403,25 @@ public static class Program
         }
 
         using var cfgWakeEvent = new AutoResetEvent(false);
+        var alsaWakeEvent = new AutoResetEvent(false);
+        var alsaMonitor = new NativeAlsa.AlsaEventMonitor();
+        int alsaWakeFlag = 0;
+        Thread? alsaThread = null;
+        if (alsaMonitor.IsActive)
+        {
+            alsaThread = new Thread(() =>
+            {
+                while (!stopCts.IsCancellationRequested)
+                {
+                    if (alsaMonitor.WaitForRelevantEvent(250))
+                    {
+                        Interlocked.Exchange(ref alsaWakeFlag, 1);
+                        try { alsaWakeEvent.Set(); } catch { }
+                    }
+                }
+            }) { IsBackground = true, Name = "alsa-events", Priority = ThreadPriority.AboveNormal };
+            alsaThread.Start();
+        }
         FileSystemWatcher? cfgWatcher = null;
         try
         {
@@ -586,12 +1548,12 @@ public static class Program
                     }
                 }
 
-                // 3. Probe TV output asynchronously every 2.5 s so RunWatch never stalls on vconftool/amixer
+                // 3. Probe TV output asynchronously every 1.5 s so RunWatch never stalls on vconftool/amixer
                 bool outChanged = false;
                 bool telChanged = false;
                 if (probeTask != null && probeTask.IsCompleted)
                 {
-                    if (probeTask.IsCompletedSuccessfully)
+                    if (probeTask.IsCompletedSuccessfully && activeProbeEpoch == probeEpoch)
                     {
                         var probed = probeTask.Result;
                         lock (stateLock)
@@ -608,9 +1570,10 @@ public static class Program
                     }
                     probeTask = null;
                 }
-                if (probeTask == null && (DateTime.UtcNow - lastOutputProbeUtc).TotalMilliseconds >= 2500)
+                if (probeTask == null && (DateTime.UtcNow - lastOutputProbeUtc).TotalMilliseconds >= 1500)
                 {
                     lastOutputProbeUtc = DateTime.UtcNow;
+                    activeProbeEpoch = probeEpoch;
                     probeTask = Task.Run(OutputDetector.Probe);
                 }
 
@@ -651,13 +1614,38 @@ public static class Program
                     ? OutputDetector.ProbeMuseSinks(curMusePid)
                     : new MuseSinkSnapshot(false, false);
 
-                // Refresh output telemetry immediately on mmpcmsink open/close transitions
-                if (sinkSnap.MmpcmOpen != prevMmpcmOpen)
+                // Refresh output telemetry immediately on ALSA event, fast SRC/LOCK transition, or mmpcmsink/HW sink open/close
+                bool alsaWakeSignaled = Interlocked.Exchange(ref alsaWakeFlag, 0) != 0;
+                bool fastSrcChanged = false;
+                bool fastLockChanged = false;
+                if (NativeAlsa.IsAvailable)
+                {
+                    if (NativeAlsa.TryReadMainOutSource(out int curFastSrc) && curFastSrc != fastPrevSrc)
+                    {
+                        fastPrevSrc = curFastSrc;
+                        fastSrcChanged = true;
+                    }
+                    if (NativeAlsa.TryReadDec0Locked(out bool curFastLock) && curFastLock != fastPrevLock)
+                    {
+                        fastPrevLock = curFastLock;
+                        fastLockChanged = true;
+                    }
+                }
+                bool sinkChanged = sinkSnap.MmpcmOpen != prevMmpcmOpen || sinkSnap.HwComprOpen != prevHwComprOpen;
+                if (sinkChanged)
                 {
                     prevMmpcmOpen = sinkSnap.MmpcmOpen;
+                    prevHwComprOpen = sinkSnap.HwComprOpen;
+                }
+                if (alsaWakeSignaled || fastSrcChanged || fastLockChanged || sinkChanged)
+                {
                     var freshOut = OutputDetector.Probe();
                     if (freshOut.Ok || !outSnap.Ok)
                     {
+                        probeEpoch++;
+                        lastOutputProbeUtc = DateTime.UtcNow;
+                        fastPrevSrc = freshOut.MainOutSource;
+                        fastPrevLock = freshOut.Dec0Locked;
                         lock (stateLock)
                         {
                             output = freshOut;
@@ -671,18 +1659,81 @@ public static class Program
                     }
                 }
 
-                // Update context-aware TV DSP Guard strictly OUTSIDE stateLock
-                var nextGuard = TvDspGuard.Update(cfgSnap, outSnap, plan, sinkSnap);
-                string gfp = $"{nextGuard.State}|{nextGuard.Mode}|{nextGuard.Detail}|{nextGuard.MmpcmActive}|{nextGuard.NightActive}";
-                bool guardChanged = gfp != lastGuardFp;
+                string nextActivePath = OutputDetector.ClassifyActivePath(outSnap, sinkSnap);
+                bool pathChanged = nextActivePath != activePath;
+
+                // Read live SW input channels from writable rw-p scratch cell while mmpcmsink is open (cleared when closed)
+                uint curMmfBase;
+                lock (stateLock) curMmfBase = mmfBase;
+                int? curSwCh = (sinkSnap.MmpcmOpen && curMusePid > 1 && curMmfBase != 0)
+                    ? MusePatcher.ReadSwChannels(curMusePid, curMmfBase)
+                    : null;
+
+                // Push live HDR update BEFORE TvDspGuard.Update() when already patched so SW DSP switches in <2 ms
+                // instead of waiting ~500 ms for synchronous TV D-Bus AVOC calls!
+                bool hdrUpdatedEarly = false;
+                if (cfgEnabled && curMusePid > 1 && curMusePid == trackedPid &&
+                    (trackedStart <= 0 || curMuseStart <= 0 || curMuseStart == trackedStart) &&
+                    (cfgChanged || outChanged))
+                {
+                    bool mmpcmReadySnap;
+                    lock (stateLock) mmpcmReadySnap = mmpcmPatched;
+                    if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap))
+                    {
+                        hdrUpdatedEarly = true;
+                        lock (stateLock)
+                        {
+                            lastMsg = $"hdr-live-updated (output={outSnap.Summary()}, mode={cfgSnap.SoundMode}, dsp={plan.Reason}, outMode={plan.OutputMode})";
+                            Console.WriteLine($"[audio-bridge] {lastMsg}");
+                        }
+                    }
+                }
+
+                // Update context-aware TV DSP Guard + RAM-only 7-band EQ + 3D Interlock strictly OUTSIDE stateLock
+                var nextGuard = TvDspGuard.Update(cfgSnap, outSnap, plan, sinkSnap, swChannels: curSwCh);
+                string eqFp = nextGuard.EqBands != null ? string.Join(",", nextGuard.EqBands) : "";
+                string gfp = $"{nextGuard.State}|{nextGuard.Mode}|{nextGuard.Detail}|{nextGuard.MmpcmActive}|{nextGuard.NightActive}|{nextGuard.EqActive}|{nextGuard.ThreeDActive}|{nextGuard.AutoVolActive}|{nextGuard.AiBoostActive}|{eqFp}|{nextActivePath}|{curSwCh}|{nextGuard.EventSeq}";
+                bool guardChanged = gfp != lastGuardFp || pathChanged;
                 if (guardChanged) lastGuardFp = gfp;
-                lock (stateLock) guardSnap = nextGuard;
+                if (nextGuard.EventSeq != lastGuardEventSeq)
+                {
+                    long deltaEvents = nextGuard.EventSeq - lastGuardEventSeq;
+                    lastGuardEventSeq = nextGuard.EventSeq;
+                    var evs = nextGuard.RecentEvents;
+                    if (evs != null && evs.Length > 0)
+                    {
+                        int newCount = (int)Math.Min(evs.Length, Math.Max(1L, deltaEvents));
+                        bool guardMutated = false;
+                        for (int ei = evs.Length - newCount; ei < evs.Length; ei++)
+                        {
+                            string k = evs[ei].Kind;
+                            bool isNoop = evs[ei].Detail.EndsWith(" noop", StringComparison.Ordinal);
+                            if (k == "interlock" || ((k == "apply" || k == "restore") && !isNoop))
+                            {
+                                guardMutated = true;
+                                break;
+                            }
+                        }
+                        if (guardMutated)
+                        {
+                            // Invalidate any stale in-flight pre-apply probe and promptly refresh live ALSA telemetry
+                            probeEpoch++;
+                            lastOutputProbeUtc = DateTime.MinValue;
+                        }
+                    }
+                }
+                lock (stateLock)
+                {
+                    activePath = nextActivePath;
+                    lastSwChannels = curSwCh;
+                    guardSnap = nextGuard;
+                }
 
                 if (curMusePid <= 1)
                 {
                     lock (stateLock)
                     {
-                        if (patchedPid != 0 || state != "waiting-muse-server" || guardChanged || telChanged)
+                        if (patchedPid != 0 || state != "waiting-muse-server" || guardChanged || telChanged || cfgChanged)
                         {
                             patchedPid = 0; patchedMuseStart = -1; mmfBase = 0; hdrAddr = 0; syms = null; mmpcmPatched = false; corePatched = false;
                             state = "waiting-muse-server";
@@ -696,7 +1747,7 @@ public static class Program
                     bool needBypass;
                     lock (stateLock)
                     {
-                        needBypass = patchedPid != 0 || state != "bypassed-stock" || guardChanged || telChanged;
+                        needBypass = patchedPid != 0 || state != "bypassed-stock" || guardChanged || telChanged || cfgChanged;
                     }
                     if (needBypass)
                     {
@@ -755,7 +1806,8 @@ public static class Program
                 }
                 else
                 {
-                    if (cfgChanged || outChanged)
+                    bool wroteStatus = false;
+                    if (!hdrUpdatedEarly && (cfgChanged || outChanged))
                     {
                         bool mmpcmReadySnap;
                         lock (stateLock) mmpcmReadySnap = mmpcmPatched;
@@ -763,25 +1815,33 @@ public static class Program
                         {
                             lock (stateLock)
                             {
-                                lastMsg = $"hdr-live-updated (output={outSnap.Summary()}, dsp={plan.Reason}, outMode={plan.OutputMode})";
+                                lastMsg = $"hdr-live-updated (output={outSnap.Summary()}, mode={cfgSnap.SoundMode}, dsp={plan.Reason}, outMode={plan.OutputMode})";
                                 Console.WriteLine($"[audio-bridge] {lastMsg}");
                                 WriteStatusUnlocked();
+                                wroteStatus = true;
                             }
                         }
                     }
-                    else if (guardChanged || telChanged)
+                    if (!wroteStatus && (hdrUpdatedEarly || guardChanged || telChanged || cfgChanged || outChanged))
                     {
                         WriteStatus();
                     }
                 }
 
-                WaitMsOrEvent(250, cfgWakeEvent, stopCts.Token);
+                try
+                {
+                    WaitHandle.WaitAny(new[] { stopCts.Token.WaitHandle, cfgWakeEvent, alsaWakeEvent }, 120);
+                }
+                catch { }
             }
         }
         finally
         {
             try { cfgWatcher?.Dispose(); } catch { }
             try { stopCts.Cancel(); } catch { }
+            try { alsaThread?.Join(1000); } catch { }
+            try { alsaMonitor.Dispose(); } catch { }
+            try { alsaWakeEvent.Dispose(); } catch { }
             try { mmpcmThread.Join(500); } catch { }
             int targetPid;
             bool shouldRestore;
@@ -805,6 +1865,8 @@ public static class Program
                 lock (stateLock) { state = "stopped"; }
             }
             TvDspGuard.RestoreUnconditional();
+            NativeAlsa.Close();
+            NativeAvoc.Close();
             var finalGuard = TvDspGuard.GetSnapshot();
             lock (stateLock)
             {

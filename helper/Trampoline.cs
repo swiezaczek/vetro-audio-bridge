@@ -22,11 +22,13 @@ public sealed record MuseSymbols(
 public sealed class DspConfig
 {
     public bool Enabled { get; set; } = true;
-    public double TvParityGainDb { get; set; } = 6.0;    // 0.0 .. 9.0 dB (TV Speakers default +6 dB to match HW AC-3 RF)
-    public double DialogBoostDb { get; set; } = 0.0;     // 0.0 .. 9.0 dB (discrete FC via channel-aware mix-matrix on 5.1/7.1)
+    public string SoundMode { get; set; } = "cinema";       // "cinema" | "dialog" | "night" | "original"
+    public string CinemaStyle { get; set; } = "spatial-ai"; // "spatial-ai" | "spatial-smooth" | "amplify-3d" | "living-room" | "3d-surround" | "pure"
+    public double TvParityGainDb { get; set; } = 6.0;    // 0.0 .. 9.0 dB (exclusively for SW mmpcmsink on TV Speakers)
+    public double DialogBoostDb { get; set; } = 0.0;     // 0.0 .. 9.0 dB (discrete FC via mix-matrix on SW 5.1/7.1; AI vocal filter / C500 EQ on TV HW/PP/2.0)
     public bool ExtraDialog { get; set; } = false;       // +3.0 dB extra dialog boost toggle (clamped to 9.0 dB total)
     public bool LimiterEnabled { get; set; } = true;     // rglimiter (0.000% THD below -6.02 dBFS)
-    public bool NightMode { get; set; } = false;         // DNSE AutoVolume Night (when TV DSP Guard active) + gentle Night DSP
+    public bool NightMode { get; set; } = false;         // DNSE AutoVolume Night (RAM-only save_type=0) + SW limiter/+3 dB FC
     public string EarcDspMode { get; set; } = "bit-exact"; // "bit-exact" | "keep-dsp" | "force-dsp"
     public string OutputMode { get; set; } = "auto-mch";   // "auto-mch" | "stereo-downmix"
     public string TvDspGuardMode { get; set; } = "full";   // "full" | "keep-tone" | "off"
@@ -34,9 +36,26 @@ public sealed class DspConfig
     public bool VodBufferTuning { get; set; } = true;    // 32 MB ring buffer + 3.0 s buffering time via in-RAM code_ini
     public uint HttpMaxRingBufferBytes { get; set; } = 33554432; // 32 MB
     public double HttpBufferingTimeSec { get; set; } = 3.0;      // 3.0 s -> 3000.0 ms
+    public bool Ac3DialogBoost { get; set; } = true;             // Route plain audio/x-ac3 to ffdec_ac3 -> mmpcmsink on TV speakers for discrete FC boost
+    public bool Eac3DialogBoost { get; set; } = false;           // Opt-in (TV speakers only): route audio/x-eac3 to ffdec_eac3 -> mmpcmsink for discrete FC boost
 
     public void Clamp()
     {
+        if (SoundMode != "cinema" && SoundMode != "dialog" && SoundMode != "night" && SoundMode != "original")
+            SoundMode = NightMode ? "night" : "cinema";
+
+        // Keep NightMode & SoundMode consistent (also supports legacy configs setting nightMode=true without soundMode)
+        if (SoundMode == "night")
+            NightMode = true;
+        else if (SoundMode == "original")
+            NightMode = false;
+        else if (NightMode)
+            SoundMode = "night";
+
+        if (CinemaStyle != "spatial-ai" && CinemaStyle != "spatial-smooth" &&
+            CinemaStyle != "living-room" && CinemaStyle != "3d-surround" && CinemaStyle != "amplify-3d" && CinemaStyle != "pure")
+            CinemaStyle = "spatial-ai";
+
         if (double.IsNaN(TvParityGainDb) || double.IsInfinity(TvParityGainDb)) TvParityGainDb = 6.0;
         TvParityGainDb = Math.Clamp(TvParityGainDb, 0.0, 9.0);
 
@@ -66,8 +85,18 @@ public sealed class DspConfig
     public double TotalDialogBoostDb() =>
         Math.Clamp(DialogBoostDb + (ExtraDialog ? 3.0 : 0.0), 0.0, 9.0);
 
+    public double EffectiveSwDialogBoostDb()
+    {
+        if (SoundMode == "original") return 0.0;
+        double baseDialog = DialogBoostDb;
+        if (SoundMode == "night")
+            baseDialog = Math.Max(baseDialog, 3.0);
+        return Math.Clamp(baseDialog + (ExtraDialog ? 3.0 : 0.0), 0.0, 9.0);
+    }
+
     public string Fingerprint() =>
-        $"{Enabled}|{TvParityGainDb:F2}|{DialogBoostDb:F2}|{ExtraDialog}|{LimiterEnabled}|{NightMode}|{EarcDspMode}|{OutputMode}|{TvDspGuardMode}|{FastRenderingMs}|{VodBufferTuning}|{HttpMaxRingBufferBytes}|{HttpBufferingTimeSec:F2}";
+        string.Create(CultureInfo.InvariantCulture,
+            $"{Enabled}|{SoundMode}|{CinemaStyle}|{TvParityGainDb:F2}|{DialogBoostDb:F2}|{ExtraDialog}|{LimiterEnabled}|{NightMode}|{EarcDspMode}|{OutputMode}|{TvDspGuardMode}|{FastRenderingMs}|{VodBufferTuning}|{HttpMaxRingBufferBytes}|{HttpBufferingTimeSec:F2}|{Ac3DialogBoost}|{Eac3DialogBoost}");
 }
 
 public sealed record EffectiveDspPlan(
@@ -76,7 +105,9 @@ public sealed record EffectiveDspPlan(
     double DialogBoostDb,
     bool LimiterEnabled,
     string OutputMode,
-    string Reason);
+    string Reason,
+    bool ForceSwAc3 = false,
+    bool ForceSwEac3 = false);
 
 public static class Trampoline
 {
@@ -106,42 +137,69 @@ public static class Trampoline
     public const uint OFF_MMPCM_CAVE_END = 0xbdc4;
 
     // Layout inside verified 0-xref zero-padding of libmmfplayer.so.0.0.0:
-    // file+0x1393e0..0x139da7 (r-xp offset 0x001393e0..0x00139da7, 2504 B)
-    // Entire region [0x1393e0 .. 0x139da4) sits within a SINGLE 4 KiB page (0x139000..0x139fff)!
-    public const uint OFF_3B_CODE           = 0x1393e0; // 252 B (max 256 B -> 0x1394e0)
+    // file+0x1393e0..0x139d8a (r-xp offset 0x001393e0..0x00139d8a, 2474 B < 0x139da8)
+    // Entire region [0x1393e0 .. 0x139d8a) sits within a SINGLE 4 KiB page (0x139000..0x139fff)!
+    public const uint OFF_3B_CODE           = 0x1393e0; // 186 B (-> 0x13949a)
+    public const uint OFF_AUTOPLUG_AC3_CODE = 0x13949c; //  68 B (Option A/B AC-3 & E-AC-3 OMX skip helper -> 0x1394e0)
     public const uint OFF_3A_CODE           = 0x1394e0; //  56 B (-> 0x139518)
     public const uint OFF_WAIT_MMPCM_CODE   = 0x139518; //  38 B (relocated into 0x139518..0x139540 slack)
     public const uint OFF_INI_CODE          = 0x139540; //  60 B (-> 0x13957c)
     public const uint OFF_TRACKCAP_CODE     = 0x13957c; //  18 B (max  20 B -> 0x139590)
     public const uint OFF_TRACKINFOCAP_CODE = 0x139590; //  12 B (max  16 B -> 0x1395a0)
-    public const uint OFF_HDR               = 0x1395a0; // 1612 B (0x64c -> ends at 0x139bec)
-    public const int  HDR_LEN               = 1612;
-    public const uint OFF_SETARGDUP_CODE    = 0x139bec; //  34 B (g_strdup/gst_util_set_object_arg/g_free wrapper)
-    public const uint OFF_ATTACH_PROBE_CODE = 0x139c10; // 102 B (-> 0x139c76)
-    public const uint OFF_PROBE_CODE        = 0x139c78; // 304 B (-> 0x139da8, same 4 KiB page)
-    public const int  REGION_LEN            = (int)(OFF_PROBE_CODE - OFF_3B_CODE) + 304; // 2504 B
+    public const uint OFF_HDR               = 0x1395a0; // 1312 B (0x520 -> ends at 0x139ac0; HDR+0x104 @ 0x1396a4 preserved!)
+    public const int  HDR_LEN               = 1312;
+    public const uint OFF_SETARGDUP_CODE    = 0x139ac0; //  34 B (g_strdup/gst_util_set_object_arg/g_free wrapper)
+    public const uint OFF_3B_HELPER_CODE    = 0x139ae4; // 180 B (dynamic ch 1/2/3/4/5/6/8 + swChPtr + explicit 6x3/6x4/6x5 + slot9 override)
+    public const uint OFF_ATTACH_PROBE_CODE = 0x139b9c; // 112 B (-> 0x139c0c)
+    public const uint OFF_PROBE_CODE        = 0x139c10; // 378 B (-> 0x139d8a, same 4 KiB page < 0x139da8)
+    public const int  REGION_LEN            = (int)(OFF_PROBE_CODE - OFF_3B_CODE) + 378; // 2474 B
 
-    // Capstone-verified Thumb-2 machine code (Tier 1 + Option 2a live DSP + 3-step hdrSeq seqlock + CodeSetArgDup)
+    // Verified 4-byte writable rw-p cell immediately past .bss end (0x14c430; on-disk ELF shdr table offset 0x13c430,
+    // strictly before glibc dl-minimal-malloc @ 0x14c778; restored byte-for-byte to disk bytes on RestoreToStock!)
+    public const uint OFF_SW_CHANNELS_RW    = 0x14c430;
+    public const uint OFF_SW_CHANNELS_DISK  = 0x13c430;
+    public static readonly byte[] EXPECTED_SW_CHANNELS_STOCK = Convert.FromHexString("44D50100");
+
+    // Capstone-verified Thumb-2 machine code (Tier 1 + Option 2a live DSP + 3-step hdrSeq seqlock + 3.0/4.0/5.0->5.1 + swChPtr)
     public static readonly byte[] Code3B = Convert.FromHexString(
         "2DE9F04F85B004460D4616462AF79AFC03900FF2AC1732208046D7F88CA0BFF3" +
         "5B8F1AF0010F09D0D7F8883033B164209847A8F20108B8F1000FEED178680028" +
-        "00F05880D7F8088007F25809B8F1000F10D0D9F80020D9F80430D9F808000090" +
+        "00F03780D7F8088007F25809B8F1000F10D0D9F80020D9F80430D9F808000090" +
         "019620462946A3F7BBFB09F20C09A8F20108EBE7D7F80C8007F29009B8F1000F" +
-        "11D0D9F80000C0000430285830B1D9F80410D9F808203B4600F0B8FB09F20C09" +
-        "A8F20108EAE70398062803D13A6AD7F8288009E0082803D17A6AD7F8288003E0" +
-        "D7F80021D7F82C802AB1686A18B1396B3B4600F09BFBB8F1000F06D0686C20B1" +
-        "796B42463B4600F091FB28463946524600F09EFB002005B0BDE8F08F");
+        "11D0D9F80000C0000430285830B1D9F80410D9F808203B4600F022FB09F20C09" +
+        "A8F20108EAE728463946039A534600F029FB002005B0BDE8F08F");
 
-    // Capstone-verified Thumb-2 wrapper @ 0x139bec (34 B):
+    // Capstone-verified Thumb-2 wrapper @ 0x139ac0 (34 B):
     // void CodeSetArgDup(GObject *obj, const char *prop, const char *val, uint32 *hdr)
     // Always g_strdup's val into writable heap before gst_util_set_object_arg (because libgstreamer 1.22
     // gst_value_deserialize temporarily writes NUL over ')' in-place when parsing "(float)..."!).
     public static readonly byte[] CodeSetArgDup = Convert.FromHexString(
         "F8B504460D461E461046336998470746204629463A4633689847384673699847F8BD");
 
+    // Capstone-verified Thumb-2 helper @ 0x139ae4 (180 B):
+    // Writes live in_ch into *swChPtr (rw-p), dispatches ch 6/8/5/3/4/other to explicit (mx, vol, slot9Pad6),
+    // sets slot 9 override for 3/4/5ch (3.0/4.0/5.0 -> 5.1 zero-LFE pad), sets slot 4 & slot 8, then calls AttachProbe.
+    public static readonly byte[] Code3BHelper = Convert.FromHexString(
+        "2DE9F04704460D4616469A46D5F8083103B11E6000208146062E03D12F6AD5F8" +
+        "288020E0082E03D16F6AD5F828801AE0052E02D1D5F80C7103E0032E06D1D5F8" +
+        "1871D5F82880D5F814910CE0042E06D1D5F81C71D5F81081D5F8149103E0D5F8" +
+        "0071D5F82C80B9F1000F07D0E06C28B1D5F8E8104A462B46FFF7B0FF37B1606A" +
+        "20B1296B3A462B46FFF7A8FFB8F1000F06D0606C20B1696B42462B46FFF79EFF" +
+        "204629465246002E00D1002200F004F8BDE8F087");
+
     public static readonly byte[] Code3A = Convert.FromHexString(
         "0CF40F8E99F8020070284CF42E8999F8030063284CF429892DE9905028A7BA69" +
         "002A05D0686E002802D0F9693B68984700F002B88CF749BE");
+
+    // Capstone-verified Thumb-2 helper @ 0x13949c (68 B), entered via b.w from mmf_autoplug_truehd_noini:
+    // Checks HDR+0x104 bitmask (r3 -> callee-saved r7):
+    //   bit 0 (0x1): match "x-ac3"  with [r0+5] != '_' (rejects DRM audio/x-ac3_tz)
+    //   bit 1 (0x2): match "x-eac3" with [r0+6] != '_' (rejects DRM audio/x-eac3_tz)
+    // Exits via b.w 0xb85b8 (r7=2, skip OMX -> ffdec_ac3/ffdec_eac3) or b.w 0xb860c (allow OMX).
+    public static readonly byte[] CodeAutoplugAc3 = Convert.FromHexString(
+        "1F46FA0707D530460AA1E9F610EA10B141795F2909D1BA070AD5304607A1E9F6" +
+        "06EA28B181795F2902D002277FF776B87FF79EB8782D616333000000782D6561" +
+        "63330000");
 
     // Capstone-verified Thumb-2 stub @ 0x139518 (38 B), entered from Code3A right after mmpcmsink is created:
     // If HDR+0x54 (mmpcmReady) == 0 on cold boot, yields in 1 ms steps via g_usleep (HDR+0x88) up to 150 ms
@@ -159,29 +217,33 @@ public static class Trampoline
     public static readonly byte[] CodeTrackInfoCap = Convert.FromHexString(
         "D8F8D03D202BC8BF20237047");
 
-    // Capstone-verified Thumb-2 helper @ 0x139c10 (102 B): allocates ProbeState via g_malloc0(0x20)
+    // Capstone-verified Thumb-2 helper @ 0x139b9c (112 B): allocates ProbeState via g_malloc0(0x20)
     // and attaches GST_PAD_PROBE_TYPE_BUFFER (4) on slot 4 ("audioconvert") "sink" pad with GDestroyNotify = g_free.
     public static readonly byte[] AttachProbe = Convert.FromHexString(
-        "2DE9F04182B004460D461646C035606A30B3296A2B68984707460FB32020EB69" +
-        "98478046C8B10660A5F2C0014160616A8160616CC160E16C0161D4F88C104161" +
-        "A96B8161A5F2C0014969009138460421EA6B4346D5F804C0E0473846AB689847" +
-        "02B0BDE8F081");
+        "2DE9F04182B004460D461646606A60B3D5F8E010D5F8C0309847074628B32020" +
+        "D5F8DC3098478046D8B106604560616A8160616CC160E16C0161D4F88C104161" +
+        "D5F8F810002E01D14FF0FF3181616969009138460421D5F8FC204346D5F8C4C0" +
+        "E0473846D5F8C830984702B0BDE8F081");
 
-    // Capstone-verified Thumb-2 GST_PAD_PROBE_TYPE_BUFFER callback @ 0x139c78 (304 B):
+    // Capstone-verified Thumb-2 GST_PAD_PROBE_TYPE_BUFFER callback @ 0x139c10 (378 B, 8-byte AAPCS aligned):
     // Fast-path: exits in 5 instructions when hdrSeq == state->lastGen.
     // Slow-path: seqlock read (dmb ish, skip on odd or s1 != s2), reads channel count on slot 4 sinkpad,
-    // updates slot 8 ("volume"), slot 17 ("enabled"), slot 4 ("mix-matrix") via CodeSetArgDup + direct klass->set_caps (or slot 9 "caps" on outputMode switch).
+    // writes live in_ch into *swChPtr (rw-p), dispatches ch 6/8/5/3/4/other (explicit 6x3/6x4/6x5/6x6/8x8),
+    // updates slot 8 ("volume"), slot 17 ("enabled"), slot 4 ("mix-matrix") via CodeSetArgDup + direct klass->set_caps
+    // (or slot 9 "caps" on outputMode switch).
     public static readonly byte[] CodeProbe = Convert.FromHexString(
-        "5368D3F88C10D2F800C0614501D1012070472DE9F04F87B0044615460E461F46" +
-        "16F0010F40F08080BFF35B8F386A0290786A0390B86A0490F86A0590D7F8F480" +
-        "D7F8EC90D7F8F8A0BFF35B8FD7F88C00B04269D12046D7F8CC30984783460028" +
-        "62D02E600020019058460021D7F8D030984728B1D7F8E41001AAD7F8D4309847" +
-        "0198062802D1029A049907E0082802D1039A049902E0D7F8002105990092E868" +
-        "28B121B10A46796B3B46FFF763FF686940B1B8F1000F05D0D7F8F01042463B46" +
-        "FFF758FFA86858B3009A1AB1396B3B46FFF750FFA86982450DD0C5F818A02869" +
-        "F0B1B9F1000F1BD0D7F8E8104A463B46FFF740FF14E0A868D0F8BC0080B1D7F8" +
-        "CC309847804658B1A8680368D3F80C3113B15946424698474046D7F8D8309847" +
-        "5846D7F8D8309847012007B0BDE8F08F");
+        "5368D3F88C10D2F800C0614501D1012070472DE9F04F8DB0044615460E461F46" +
+        "16F0010F40F0A580BFF35B8F386A0290786A0390D7F80C010490B86A0590F86A" +
+        "0690D7F810010790D7F814010890D7F818010A90D7F81C010B90D7F8F480D7F8" +
+        "EC90D7F8F8A0BFF35B8FD7F88C00B04240F07F802046D7F8CC30984783460028" +
+        "00F077802E600020019058460021D7F8D030984728B1D7F8E41001AAD7F8D430" +
+        "98470198D7F8083103B118604B46062802D1029A059917E0082802D1039A0599" +
+        "12E0052801D1049A02E0032803D10A9A0599089B08E0042803D10B9A0799089B" +
+        "02E0D7F80021069900920993E86828B121B10A46796B3B46FFF7DAFE686940B1" +
+        "B8F1000F05D0D7F8F01042463B46FFF7CFFEA86848B3009A1AB1396B3B46FFF7" +
+        "C7FEA86982450BD0C5F818A02869E0B1099AD2B1D7F8E8103B46FFF7B9FE14E0" +
+        "A868D0F8BC0080B1D7F8CC309847804658B1A8680368D3F80C3113B159464246" +
+        "98474046D7F8D83098475846D7F8D830984701200DB0BDE8F08F");
 
     public static readonly byte[] MmpcmCave = Convert.FromHexString(
         "06EB46094FEA092970470000" +
@@ -211,8 +273,8 @@ public static class Trampoline
             new("mmf_sync_audio",             LIB_MMF, 0x0c5808, H("4EB9"),     H("09E0")),
             new("mmf_setvol_devvol",          LIB_MMF, 0x09f136, H("D4EDB77A"), H("3AE000BF")),
             new("mmf_autoplug_truehd_noini",  LIB_MMF, 0x0b8564,
-                H("42F6D453E718E35623B94DE017F9643F002B49D0394628466AF7A4E90028F5D0236844F6C22203930220DFF8503C0321"),
-                H("28786F280FD168786D280CD1A878782809D1002E07D0304603A16AF7A4E9002801D0022716E03FE0747275652D686400")),
+                H("42F6D453E718E35623B94DE017F9643F002B49D0394628466AF7A4E90028F5D0236844F6C22203930220DFF8503C032102927B440193DFF8483CDFF8482C7B440093DFF8443C7A44059707467B4404956AF726E9"),
+                H("28786F2813D168786D2810D1A87878280DD166B1304607A16AF7A4E928B9044B7B441B681BB180F087BF022712E03BE01C110800747275652D686400000000000000000000000000000000000000000000000000")),
 
             // Trampoline hooks (installed AFTER 0-xref code+HDR region is populated!)
             new("mmf_hook_3b",                LIB_MMF, 0x0c5eee, H("9DF719FF"), H("73F077FA")),
@@ -237,6 +299,7 @@ public static class Trampoline
             throw new ArgumentException($"HDR must be {HDR_LEN} bytes, got {initialHdr.Length}");
         byte[] region = new byte[REGION_LEN];
         Array.Copy(Code3B,           0, region, 0,                                           Code3B.Length);
+        Array.Copy(CodeAutoplugAc3,  0, region, (int)(OFF_AUTOPLUG_AC3_CODE - OFF_3B_CODE),  CodeAutoplugAc3.Length);
         Array.Copy(Code3A,           0, region, (int)(OFF_3A_CODE - OFF_3B_CODE),            Code3A.Length);
         Array.Copy(CodeWaitMmpcm,    0, region, (int)(OFF_WAIT_MMPCM_CODE - OFF_3B_CODE),    CodeWaitMmpcm.Length);
         Array.Copy(CodeIni,          0, region, (int)(OFF_INI_CODE - OFF_3B_CODE),           CodeIni.Length);
@@ -244,9 +307,30 @@ public static class Trampoline
         Array.Copy(CodeTrackInfoCap, 0, region, (int)(OFF_TRACKINFOCAP_CODE - OFF_3B_CODE),  CodeTrackInfoCap.Length);
         Array.Copy(initialHdr,       0, region, (int)(OFF_HDR - OFF_3B_CODE),                HDR_LEN);
         Array.Copy(CodeSetArgDup,    0, region, (int)(OFF_SETARGDUP_CODE - OFF_3B_CODE),     CodeSetArgDup.Length);
+        Array.Copy(Code3BHelper,     0, region, (int)(OFF_3B_HELPER_CODE - OFF_3B_CODE),     Code3BHelper.Length);
         Array.Copy(AttachProbe,      0, region, (int)(OFF_ATTACH_PROBE_CODE - OFF_3B_CODE),  AttachProbe.Length);
         Array.Copy(CodeProbe,        0, region, (int)(OFF_PROBE_CODE - OFF_3B_CODE),         CodeProbe.Length);
         return region;
+    }
+
+    public static bool ComputeForceSwAc3(DspConfig cfg, AudioOutputState output)
+    {
+        if (!cfg.Enabled || !cfg.Ac3DialogBoost || !output.Ok) return false;
+        if (cfg.SoundMode == "original") return false;
+        if (output.IsEffectivePassThrough) return false;
+        if (output.SpeakerSelection == 1 || (output.ArcOn && !output.EarcOn)) return false;
+        if (output.IsStandaloneTvSpeakers) return true;
+        if (output.EarcOn && cfg.EarcDspMode != "bit-exact") return true;
+        return false;
+    }
+
+    // Option B (opt-in): strictly standalone TV speakers ONLY (and never in Original mode) — NEVER engaged on eARC/ARC/Optical/Pass-Through/BT!
+    public static bool ComputeForceSwEac3(DspConfig cfg, AudioOutputState output)
+    {
+        if (!cfg.Enabled || !cfg.Eac3DialogBoost || !output.Ok) return false;
+        if (cfg.SoundMode == "original") return false;
+        if (output.IsEffectivePassThrough) return false;
+        return output.IsStandaloneTvSpeakers;
     }
 
     public static EffectiveDspPlan ComputeEffectiveDsp(DspConfig cfg, AudioOutputState output)
@@ -254,45 +338,147 @@ public static class Trampoline
         cfg.Clamp();
         string outMode = cfg.OutputMode;
         if (!cfg.Enabled)
-            return new EffectiveDspPlan(false, 0.0, 0.0, false, "auto-mch", "disabled");
+            return new EffectiveDspPlan(false, 0.0, 0.0, false, "auto-mch", "disabled", false, false);
+
+        bool forceSwAc3 = ComputeForceSwAc3(cfg, output);
+        bool forceSwEac3 = ComputeForceSwEac3(cfg, output);
+
+        // Original (Music) mode: keep Layer 0A active (DTS/TrueHD/FLAC continue playing in 24-bit bypass),
+        // while keeping AC-3/E-AC-3 on 100% stock HW OMX (full loudness & native Dolby Atmos JOC).
+        if (cfg.SoundMode == "original")
+            return new EffectiveDspPlan(false, 0.0, 0.0, false, outMode, "original-bypass", false, false);
 
         // Fail-safe: when output detection has never succeeded (output.Ok == false),
-        // treat as external unless EarcDspMode == "force-dsp" so an eARC AVR never gets unexpected +6 dB gain.
+        // treat as external so an eARC AVR never gets unexpected TV parity gain.
         bool isUnknown = !output.Ok;
         bool isExternal = output.EarcOn || output.ArcOn || output.ExternalSpeaker || isUnknown;
-        double baseGainDb = cfg.TvParityGainDb;
-        double dialogDb = cfg.TotalDialogBoostDb();
+        double baseGainDb = isExternal ? 0.0 : cfg.TvParityGainDb;
+        double dialogDb = cfg.EffectiveSwDialogBoostDb();
         bool limiter = cfg.LimiterEnabled;
+
+        // When DNSE 3D sound is active on Standard SM=1 (Cinema 3D Surround), 3D=on lifts SW 5.1/7.1 by +3 dB;
+        // apply automatic -3 dB parity compensation so loudness matches cleanly without clipping.
+        // Spatial Cinema (spatial-ai / spatial-smooth) and Cinema Loud (amplify-3d) keep full tvParityGainDb (+6 dB).
+        // Note: Samsung bypasses DNSE 3D on 2.0 stereo output, so do NOT apply -3 dB compensation in stereo-downmix mode!
+        bool cinema3dComp = !isExternal &&
+            !string.Equals(outMode, "stereo-downmix", StringComparison.Ordinal) &&
+            cfg.SoundMode == "cinema" &&
+            cfg.CinemaStyle == "3d-surround" &&
+            TvDspGuard.ParseMode(cfg.TvDspGuardMode) != TvDspGuardMode.Off;
+        if (cinema3dComp)
+        {
+            baseGainDb = Math.Max(0.0, baseGainDb - 3.0);
+        }
 
         if (isExternal)
         {
+            if (output.IsEffectivePassThrough)
+                return new EffectiveDspPlan(false, 0.0, 0.0, false, outMode, "earc-passthrough-bypass", forceSwAc3, forceSwEac3);
             if (cfg.EarcDspMode == "bit-exact")
                 return new EffectiveDspPlan(false, 0.0, 0.0, false, outMode,
-                    isUnknown ? "unknown-output-bit-exact" : (output.EarcOn ? "earc-bit-exact" : "external-bit-exact"));
-            if (cfg.EarcDspMode == "keep-dsp")
-                baseGainDb = 0.0; // Bypass TV-speaker calibration, preserve Dialog Boost / Limiter
+                    isUnknown ? "unknown-output-bit-exact" : (output.EarcOn ? "earc-bit-exact" : "external-bit-exact"), forceSwAc3, forceSwEac3);
+            // TvParityGainDb is exclusively for SW mmpcmsink on standalone TV speakers — never external outputs
+            baseGainDb = 0.0;
         }
 
         // Preserve bit-exact S24LE fast path when DSP is effectively identity (0 dB gain, 0 dB dialog, limiter off)
         bool needsDsp = baseGainDb > 0.05 || dialogDb > 0.05 || limiter;
         if (!needsDsp)
-            return new EffectiveDspPlan(false, 0.0, 0.0, false, outMode, "identity-bit-exact");
+            return new EffectiveDspPlan(false, 0.0, 0.0, false, outMode, "identity-bit-exact", forceSwAc3, forceSwEac3);
 
         string reason = isExternal
             ? $"external-{cfg.EarcDspMode}"
-            : (cfg.NightMode ? "tv-speakers-night-dsp" : "tv-speakers-cinema-dsp");
-        return new EffectiveDspPlan(true, baseGainDb, dialogDb, limiter, outMode, reason);
+            : cfg.SoundMode switch
+            {
+                "night" => "tv-speakers-night-dsp",
+                "dialog" => "tv-speakers-dialog-dsp",
+                _ => cfg.CinemaStyle switch
+                {
+                    "spatial-ai" => "tv-speakers-cinema-spatial",
+                    "spatial-smooth" => "tv-speakers-cinema-spatial-smooth",
+                    "3d-surround" => "tv-speakers-cinema-3d",
+                    "amplify-3d" => "tv-speakers-cinema-amplify-3d",
+                    "pure" => "tv-speakers-cinema-pure",
+                    _ => "tv-speakers-cinema-dsp"
+                }
+            };
+        return new EffectiveDspPlan(true, baseGainDb, dialogDb, limiter, outMode, reason, forceSwAc3, forceSwEac3);
     }
+
+    // Compact bit-exact float serializer for GStreamer 1.22 audioconvert mix-matrix (verified bit-identical SHA-256
+    // to "(float)X.XXXX" on Samsung Tizen 9 GStreamer 1.22; saves >140 B so 3/4/5/6/8ch matrices all fit inside single-page HDR).
+    private static string FmtMx(float v) =>
+        Math.Abs(v - 1.0f) < 1e-6f ? "1" :
+        (Math.Abs(v) < 1e-6f ? "0" : string.Format(CultureInfo.InvariantCulture, "{0:F4}", v));
 
     public static string BuildMixMatrix(int channels, double dialogBoostDb)
     {
-        if (channels != 6 && channels != 8)
-            throw new ArgumentOutOfRangeException(nameof(channels), "mix-matrix only supported for 6 or 8 channels");
+        if (channels != 3 && channels != 4 && channels != 5 && channels != 6 && channels != 8)
+            throw new ArgumentOutOfRangeException(nameof(channels), "mix-matrix only supported for 3, 4, 5, 6, or 8 channels");
         double d = Math.Clamp(dialogBoostDb, 0.0, 9.0);
         // GStreamer audioconvert enforces strict [-1.0, 1.0]: set FC=1.0, other=10^(-D/20),
         // then compensate downstream volume by *10^(+D/20) for bit-equivalent +D dB on FC!
         float otherGain = (float)Math.Pow(10.0, -d / 20.0);
         if (otherGain > 1.0f) otherGain = 1.0f;
+
+        if (channels == 3)
+        {
+            // 6x3 matrix: pads 3.0 (FL, FR, FC) -> 5.1 (FL, FR, FC, LFE=0, SL=0, SR=0)
+            // Fixes -80 dB silent FC on mmpcmsink/GStreamer default <> upmixer AND enables discrete FC dialog boost!
+            var rows3 = new List<string>(6);
+            for (int r = 0; r < 6; r++)
+            {
+                var cols3 = new List<string>(3);
+                for (int c = 0; c < 3; c++)
+                {
+                    if (r < 3 && c == r)
+                        cols3.Add(FmtMx(r == 2 ? 1.0f : otherGain));
+                    else
+                        cols3.Add("0");
+                }
+                rows3.Add("<" + string.Join(",", cols3) + ">");
+            }
+            return "<" + string.Join(",", rows3) + ">";
+        }
+
+        if (channels == 4)
+        {
+            // 6x4 matrix: pads 4.0 quad (FL, FR, SL, SR) -> 5.1 (FL, FR, FC=0, LFE=0, SL, SR) at exact unity
+            // Fixes -12 dB surround attenuation on GStreamer default <> upmixer!
+            var rows4 = new List<string>(6);
+            for (int r = 0; r < 6; r++)
+            {
+                var cols4 = new List<string>(4);
+                for (int c = 0; c < 4; c++)
+                {
+                    bool match = (r < 2 && c == r) || (r >= 4 && c == r - 2);
+                    cols4.Add(match ? "1" : "0");
+                }
+                rows4.Add("<" + string.Join(",", cols4) + ">");
+            }
+            return "<" + string.Join(",", rows4) + ">";
+        }
+
+        if (channels == 5)
+        {
+            // 6x5 matrix: pads 5.0 (FL, FR, FC, SL/RL, SR/RR) -> 5.1 (FL, FR, FC, LFE=0, SL, SR)
+            // so mmpcmsink receives standard 6ch PCM without silent FC/SL/SR, with full discrete FC boost!
+            var rows5 = new List<string>(6);
+            for (int r = 0; r < 6; r++)
+            {
+                var cols5 = new List<string>(5);
+                for (int c = 0; c < 5; c++)
+                {
+                    bool match = (r < 3 && c == r) || (r >= 4 && c == r - 1);
+                    if (match)
+                        cols5.Add(FmtMx(r == 2 ? 1.0f : otherGain));
+                    else
+                        cols5.Add("0");
+                }
+                rows5.Add("<" + string.Join(",", cols5) + ">");
+            }
+            return "<" + string.Join(",", rows5) + ">";
+        }
 
         var rows = new List<string>(channels);
         for (int r = 0; r < channels; r++)
@@ -301,14 +487,9 @@ public static class Trampoline
             for (int c = 0; c < channels; c++)
             {
                 if (r == c)
-                {
-                    float g = (r == 2) ? 1.0f : otherGain; // channel 2 = Front Center (FC) in 5.1 & 7.1
-                    cols.Add(string.Format(CultureInfo.InvariantCulture, "(float){0:F4}", g));
-                }
+                    cols.Add(FmtMx(r == 2 ? 1.0f : otherGain)); // channel 2 = Front Center (FC) in 5.1 & 7.1
                 else
-                {
-                    cols.Add("(float)0");
-                }
+                    cols.Add("0");
             }
             rows.Add("<" + string.Join(",", cols) + ">");
         }
@@ -317,29 +498,39 @@ public static class Trampoline
 
     public static string BuildDownmixMatrix(int channels, double dialogBoostDb)
     {
-        if (channels != 6 && channels != 8)
-            throw new ArgumentOutOfRangeException(nameof(channels), "downmix matrix only supported for 6 or 8 channels");
+        if (channels != 3 && channels != 4 && channels != 5 && channels != 6 && channels != 8)
+            throw new ArgumentOutOfRangeException(nameof(channels), "downmix matrix only supported for 3, 4, 5, 6, or 8 channels");
         double d = Math.Clamp(dialogBoostDb, 0.0, 9.0);
         const double invSqrt2 = 0.7071067811865475;
-        double fcBoost = Math.Pow(10.0, d / 20.0);
-        int surPairs = channels == 8 ? 2 : 1; // 5.1: SL/SR (ch 4,5); 7.1: RL/RR (ch 4,5) + SL/SR (ch 6,7)
-        double norm = (1.0 + invSqrt2 * fcBoost + surPairs * invSqrt2) * 1.0002; // 1.0002 guard ensures F4-rounded row sum <= 1.0000
+        bool hasCenter = channels != 4;
+        double fcBoost = hasCenter ? Math.Pow(10.0, d / 20.0) : 0.0;
+        int surPairs = channels == 8 ? 2 : (channels == 3 ? 0 : 1); // 3.0: 0; 4.0/5.0/5.1: 1; 7.1: 2
+        double norm = (1.0 + (hasCenter ? invSqrt2 * fcBoost : 0.0) + surPairs * invSqrt2) * 1.0002; // 1.0002 guard ensures F4-rounded row sum <= 1.0000
 
         float gFront  = (float)(1.0 / norm);
         float gCenter = (float)((invSqrt2 * fcBoost) / norm);
         float gSur    = (float)(invSqrt2 / norm);
 
-        string F(float v) => string.Format(CultureInfo.InvariantCulture, "(float){0:F4}", v);
         var rowL = new List<string>(channels);
         var rowR = new List<string>(channels);
         for (int c = 0; c < channels; c++)
         {
-            if (c == 0) { rowL.Add(F(gFront));  rowR.Add("(float)0"); }
-            else if (c == 1) { rowL.Add("(float)0"); rowR.Add(F(gFront)); }
-            else if (c == 2) { rowL.Add(F(gCenter)); rowR.Add(F(gCenter)); }
-            else if (c == 3) { rowL.Add("(float)0"); rowR.Add("(float)0"); } // LFE omitted in standard Lo/Ro downmix
-            else if (c % 2 == 0) { rowL.Add(F(gSur)); rowR.Add("(float)0"); } // RL (4), SL (6)
-            else { rowL.Add("(float)0"); rowR.Add(F(gSur)); }                 // RR (5), SR (7)
+            if (c == 0) { rowL.Add(FmtMx(gFront));  rowR.Add("0"); }
+            else if (c == 1) { rowL.Add("0"); rowR.Add(FmtMx(gFront)); }
+            else if (channels == 4)
+            {
+                if (c == 2) { rowL.Add(FmtMx(gSur)); rowR.Add("0"); }  // SL/RL (2)
+                else { rowL.Add("0"); rowR.Add(FmtMx(gSur)); }         // SR/RR (3)
+            }
+            else if (c == 2) { rowL.Add(FmtMx(gCenter)); rowR.Add(FmtMx(gCenter)); }
+            else if (channels == 5)
+            {
+                if (c == 3) { rowL.Add(FmtMx(gSur)); rowR.Add("0"); }  // SL/RL (3)
+                else { rowL.Add("0"); rowR.Add(FmtMx(gSur)); }         // SR/RR (4)
+            }
+            else if (c == 3) { rowL.Add("0"); rowR.Add("0"); } // LFE omitted in standard Lo/Ro downmix
+            else if (c % 2 == 0) { rowL.Add(FmtMx(gSur)); rowR.Add("0"); } // RL (4), SL (6)
+            else { rowL.Add("0"); rowR.Add(FmtMx(gSur)); }                 // RR (5), SR (7)
         }
         return "<<" + string.Join(",", rowL) + ">,<" + string.Join(",", rowR) + ">>";
     }
@@ -351,17 +542,18 @@ public static class Trampoline
         DspConfig cfg,
         EffectiveDspPlan plan,
         bool mmpcmReady = true,
-        uint hdrSeq = 2u)
+        uint hdrSeq = 2u,
+        bool swChCellAvailable = true)
     {
         cfg.Clamp();
         byte[] buf = new byte[HDR_LEN];
         using var ms = new MemoryStream(buf);
         using var bw = new BinaryWriter(ms);
 
-        // StringPool starts at +0x108 (immediately after 72-byte Live Probe Table @ +0xc0..+0x107).
+        // StringPool starts at +0x120 (immediately after 96-byte Live Probe & Extended Table @ +0xc0..+0x11f).
         // Add ALL fixed/constant strings FIRST in deterministic order so CreateTable & PropTable string addresses
         // remain 100% immutable across UpdateLiveHdr calls!
-        int strCursor = 0x108;
+        int strCursor = 0x120;
         var strCache = new Dictionary<string, uint>(StringComparer.Ordinal);
         uint AddStr(string s)
         {
@@ -393,6 +585,7 @@ public static class Trampoline
         uint capsS24Ptr       = AddStr("audio/x-raw,format=S24LE,layout=interleaved");
         uint capsF32AutoPtr   = AddStr("audio/x-raw,format=F32LE,layout=interleaved");
         uint capsF32DownPtr   = AddStr("audio/x-raw,format=F32LE,layout=interleaved,channels=2");
+        uint capsF32Ch6Ptr    = AddStr("audio/x-raw,format=F32LE,layout=interleaved,channels=6");
 
         // Pre-populate CreateTable factory/name strings so their addresses never move
         AddStr("vab-vol");
@@ -407,7 +600,7 @@ public static class Trampoline
 
         // Option 2a: When enabled, ALWAYS instantiate all 4 DSP slots so Bit-Exact (volume=1.0, rglimiter.enabled=false,
         // mix-matrix=<>, vab-conv2 dithering=0) is mathematically 24-bit exact (S24LE -> F32LE -> S24LE) and ALL presets,
-        // Extra Dialog +3 dB, Gain, Limiter, and Auto MCH <-> Stereo Downmix switch live in 0 ms via Tier 1 probe!
+        // Dialog Boost, Gain, Limiter, and Auto MCH <-> Stereo Downmix switch live in 0 ms via Tier 1 probe!
         bool runCode3B = cfg.Enabled;
         var creates = runCode3B
             ? new (uint slot, string factory, string name)[]
@@ -419,7 +612,8 @@ public static class Trampoline
             }
             : Array.Empty<(uint slot, string factory, string name)>();
 
-        uint slot9CapsPtr = isStereoDownmix ? capsF32DownPtr : capsF32AutoPtr;
+        uint slot9CapsPtr     = isStereoDownmix ? capsF32DownPtr : capsF32AutoPtr;
+        uint slot9Pad6CapsPtr = isStereoDownmix ? capsF32DownPtr : capsF32Ch6Ptr;
         bool limActive = plan.EnableDsp && plan.LimiterEnabled;
         uint limValPtr = limActive ? truePtr : falsePtr;
 
@@ -432,51 +626,83 @@ public static class Trampoline
             staticProps.Add((16, capsPropPtr,      capsS24Ptr));
         }
 
-        // Variable strings follow fixed strings in StringPool
+        // Variable strings follow fixed strings in single-page HDR StringPool
+        uint mx3Ptr = emptyMxPtr;
+        uint mx4Ptr = emptyMxPtr;
+        uint mx5Ptr = emptyMxPtr;
         uint mx6Ptr = emptyMxPtr;
         uint mx8Ptr = emptyMxPtr;
-        uint volBasePtr;
+        // Bug Fix #1: volBasePtr (HDR+0x2c, used for SW 1.0/2.0 streams) MUST ALWAYS be 0 dB unity ("1.000000")
+        // so stereo/mono SW streams NEVER get slammed with +6 dB MCH TV parity gain!
+        uint volBasePtr = AddStr("1.000000");
+        uint volMchParityPtr;
         uint volDialogPtr;
 
         if (plan.EnableDsp)
         {
             double baseLinear = Math.Clamp(Math.Pow(10.0, plan.BaseGainDb / 20.0), 0.0, 10.0);
-            volBasePtr = AddStr(baseLinear.ToString("F6", CultureInfo.InvariantCulture));
 
             if (isStereoDownmix)
             {
+                mx3Ptr = AddStr(BuildDownmixMatrix(3, plan.DialogBoostDb));
+                mx4Ptr = AddStr(BuildDownmixMatrix(4, 0.0));
+                mx5Ptr = AddStr(BuildDownmixMatrix(5, plan.DialogBoostDb));
                 mx6Ptr = AddStr(BuildDownmixMatrix(6, plan.DialogBoostDb));
                 mx8Ptr = AddStr(BuildDownmixMatrix(8, plan.DialogBoostDb));
-                // Clean channel-aware parity: +6 dB stereo / +8 dB MCH when TV parity is active, safe under -6.02 dBFS rglimiter
+                // Clean channel-aware parity: +8 dB MCH downmix when TV parity is active, safe under -6.02 dBFS rglimiter
                 double mchParityDb = plan.BaseGainDb > 0.05 ? (plan.BaseGainDb + 2.0) : 0.0;
+                double mchParityLinear = Math.Clamp(Math.Pow(10.0, mchParityDb / 20.0), 0.0, 10.0);
+                volMchParityPtr = AddStr(mchParityLinear.ToString("F6", CultureInfo.InvariantCulture));
                 const double invSqrt2 = 0.7071067811865475;
                 double normRatio = plan.DialogBoostDb > 0.05
                     ? (1.0 + invSqrt2 * Math.Pow(10.0, plan.DialogBoostDb / 20.0) + invSqrt2) / (1.0 + 2.0 * invSqrt2)
                     : 1.0;
-                double dialogLinear = Math.Clamp(Math.Pow(10.0, mchParityDb / 20.0) * normRatio, 0.0, 10.0);
-                volDialogPtr = AddStr(dialogLinear.ToString("F6", CultureInfo.InvariantCulture));
-            }
-            else if (plan.DialogBoostDb > 0.05)
-            {
-                mx6Ptr = AddStr(BuildMixMatrix(6, plan.DialogBoostDb));
-                mx8Ptr = AddStr(BuildMixMatrix(8, plan.DialogBoostDb));
-                double dialogLinear = Math.Clamp(Math.Pow(10.0, (plan.BaseGainDb + plan.DialogBoostDb) / 20.0), 0.0, 10.0);
+                double dialogLinear = Math.Clamp(mchParityLinear * normRatio, 0.0, 10.0);
                 volDialogPtr = AddStr(dialogLinear.ToString("F6", CultureInfo.InvariantCulture));
             }
             else
             {
-                volDialogPtr = volBasePtr;
+                volMchParityPtr = AddStr(baseLinear.ToString("F6", CultureInfo.InvariantCulture));
+                mx4Ptr = AddStr(BuildMixMatrix(4, 0.0));
+                if (plan.DialogBoostDb > 0.05)
+                {
+                    mx3Ptr = AddStr(BuildMixMatrix(3, plan.DialogBoostDb));
+                    mx5Ptr = AddStr(BuildMixMatrix(5, plan.DialogBoostDb));
+                    mx6Ptr = AddStr(BuildMixMatrix(6, plan.DialogBoostDb));
+                    mx8Ptr = AddStr(BuildMixMatrix(8, plan.DialogBoostDb));
+                    double dialogLinear = Math.Clamp(Math.Pow(10.0, (plan.BaseGainDb + plan.DialogBoostDb) / 20.0), 0.0, 10.0);
+                    volDialogPtr = AddStr(dialogLinear.ToString("F6", CultureInfo.InvariantCulture));
+                }
+                else
+                {
+                    // Always use explicit 6x3 / 6x4 / 6x5 zero-LFE pads even when DialogBoostDb == 0:
+                    // GStreamer's default mix-matrix "<>" mutes 3.0 FC (-80 dB), attenuates 4.0 surrounds (-12 dB),
+                    // and dumps 5.0 into LFE!
+                    mx3Ptr = AddStr(BuildMixMatrix(3, 0.0));
+                    mx5Ptr = AddStr(BuildMixMatrix(5, 0.0));
+                    volDialogPtr = volMchParityPtr;
+                }
             }
         }
         else
         {
             // Bit-Exact 24-bit identity (or Bit-Exact Stereo 2.0 Downmix)
-            volBasePtr = AddStr("1.000000");
+            volMchParityPtr = volBasePtr;
             volDialogPtr = volBasePtr;
             if (isStereoDownmix)
             {
+                mx3Ptr = AddStr(BuildDownmixMatrix(3, 0.0));
+                mx4Ptr = AddStr(BuildDownmixMatrix(4, 0.0));
+                mx5Ptr = AddStr(BuildDownmixMatrix(5, 0.0));
                 mx6Ptr = AddStr(BuildDownmixMatrix(6, 0.0));
                 mx8Ptr = AddStr(BuildDownmixMatrix(8, 0.0));
+            }
+            else
+            {
+                // Bit-exact 1.0 6x3 / 6x4 / 6x5 zero-LFE pads even in Original (Music) bypass
+                mx3Ptr = AddStr(BuildMixMatrix(3, 0.0));
+                mx4Ptr = AddStr(BuildMixMatrix(4, 0.0));
+                mx5Ptr = AddStr(BuildMixMatrix(5, 0.0));
             }
         }
 
@@ -496,7 +722,7 @@ public static class Trampoline
         bw.Write(mx6Ptr);                           // +0x20
         bw.Write(mx8Ptr);                           // +0x24
         bw.Write(volDialogPtr);                     // +0x28
-        bw.Write(volBasePtr);                       // +0x2c
+        bw.Write(volBasePtr);                       // +0x2c (always "1.000000" for SW 1.0/2.0!)
         bw.Write(mixMatrixPropPtr);                 // +0x30
         bw.Write(volumePropPtr);                    // +0x34
 
@@ -536,7 +762,7 @@ public static class Trampoline
             bw.Write(p.valPtr);
         }
 
-        // Live Probe Table @ +0xc0..+0x107 (18 * 4 B = 72 B)
+        // Live Probe & Extended Table @ +0xc0..+0x117 (22 * 4 B = 88 B)
         ms.Position = 0xc0;
         bw.Write(syms.FnGetStaticPad);              // +0xc0
         bw.Write(syms.FnAddProbe);                  // +0xc4
@@ -555,7 +781,14 @@ public static class Trampoline
         bw.Write(isStereoDownmix ? 1u : 0u);        // +0xf8 outputModeId (0 = auto-mch, 1 = stereo-downmix)
         bw.Write((mmfBase + OFF_PROBE_CODE) | 1u);  // +0xfc probeFnAddr (Thumb bit 0 set!)
         bw.Write(emptyMxPtr);                       // +0x100 emptyMxPtr ("<>")
-        bw.Write(0u);                               // +0x104 reserved
+        uint forceSwMask = (plan.ForceSwAc3 ? 1u : 0u) | (plan.ForceSwEac3 ? 2u : 0u);
+        bw.Write(forceSwMask);                      // +0x104 forceSwMask (bit0=AC3, bit1=EAC3; @ 0x1396a4!)
+        bw.Write(swChCellAvailable ? (mmfBase + OFF_SW_CHANNELS_RW) : 0u); // +0x108 swChPtr (writable rw-p 4-byte cell @ 0x14c430!)
+        bw.Write(mx5Ptr);                           // +0x10c mx5Ptr (6x5 5.0->5.1 or 2x5 downmix)
+        bw.Write(volMchParityPtr);                  // +0x110 volMchParityPtr (base parity for 4.0 quad without FC attenuation)
+        bw.Write(slot9Pad6CapsPtr);                 // +0x114 slot9Pad6CapsPtr (channels=6 for 3/4/5ch auto-mch, channels=2 for downmix)
+        bw.Write(mx3Ptr);                           // +0x118 mx3Ptr (6x3 3.0->5.1 with discrete FC boost, or 2x3 downmix)
+        bw.Write(mx4Ptr);                           // +0x11c mx4Ptr (6x4 4.0->5.1 unity quad pad, or 2x4 downmix)
 
         return buf;
     }
