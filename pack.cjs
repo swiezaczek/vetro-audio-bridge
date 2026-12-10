@@ -21,6 +21,7 @@ var PLUGIN_FILES = [
     'helper-manager.js',
     'pp-whitelist.js',
     'wrt-profile.js',
+    'diagnostics.js',
     'ui.js',
     'audio-bridge.dll.gz.b64'
 ];

@@ -104,7 +104,7 @@ function runAll() {
 
     chain = chain.then(function () {
         return test('ES5 Node 4.4.3 syntax & lint check on all Shard JS files', function () {
-            var jsFiles = ['index.js', 'config.js', 'helper-manager.js', 'pp-whitelist.js', 'wrt-profile.js', 'ui.js'];
+            var jsFiles = ['index.js', 'config.js', 'helper-manager.js', 'pp-whitelist.js', 'wrt-profile.js', 'diagnostics.js', 'ui.js'];
             var forbidden = [
                 { re: /\bconst\s+/, name: 'const' },
                 { re: /\blet\s+/, name: 'let' },
@@ -1616,6 +1616,189 @@ function runAll() {
                 return plugin4.stop().then(function () {
                     var elapsed = Date.now() - t0;
                     assert(elapsed >= 3500 && elapsed < 4000, 'stop() must resolve within < 4000 ms budget (got ' + elapsed + ' ms)');
+                });
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('diagnostics.js commands, routes (POST/GET report & bundle, 404, Content-Disposition) & UI wiring', function () {
+            var diag = require('./diagnostics.js');
+            var sysCmd = diag.buildSystemProbeCommand();
+            var audCmd = diag.buildAudioProbeCommand();
+            var arcDefault = diag.buildArchiveCommand({});
+            var arcSdp = diag.buildArchiveCommand({ includeSdpAlsa: true });
+            var cleanCmd = diag.buildCleanupCommand();
+
+            assert(Buffer.byteLength(sysCmd, 'utf8') < 1500, 'system probe command must be < 1500 B: ' + Buffer.byteLength(sysCmd, 'utf8'));
+            assert(Buffer.byteLength(audCmd, 'utf8') < 1500, 'audio probe command must be < 1500 B: ' + Buffer.byteLength(audCmd, 'utf8'));
+            assert(Buffer.byteLength(arcDefault, 'utf8') < 1500, 'archive command must be < 1500 B: ' + Buffer.byteLength(arcDefault, 'utf8'));
+            assert(Buffer.byteLength(arcSdp, 'utf8') < 1500, 'archive+sdp command must be < 1500 B: ' + Buffer.byteLength(arcSdp, 'utf8'));
+            assert(arcDefault.indexOf('tar -h') < 0 && arcDefault.indexOf('tar -ch') < 0, 'archive must not use tar -h');
+            assert(arcSdp.indexOf('tar -h') < 0 && arcSdp.indexOf('tar -ch') < 0, 'archive+sdp must not use tar -h');
+            assert(arcSdp.indexOf('head') < 0, 'archive+sdp must not pipe to head (SIGPIPE risk)');
+            assert(arcDefault.indexOf('sdp_alsa.ko') < 0, 'default archive must not include sdp_alsa.ko');
+            assert(arcSdp.indexOf('sdp_alsa.ko') >= 0 && arcSdp.indexOf("awk 'NR==1") >= 0, 'sdp archive must use awk NR==1');
+            assert(cleanCmd.indexOf(diag.BUNDLE_PATH) >= 0, 'cleanup must remove BUNDLE_PATH');
+
+            var parsed = diag.parseArchiveOutput('BYTES=12345\nSHA256=abcdef0123\nFILES= /usr/lib/libmmfplayer.so.0.1 /etc/mmfw_player.ini\n');
+            assert.strictEqual(parsed.bytes, 12345);
+            assert.strictEqual(parsed.sha256, 'abcdef0123');
+            assert.strictEqual(parsed.files.length, 2);
+
+            var tmpDirDiag = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-diag-'));
+            var fakeBundlePath = path.join(tmpDirDiag, 'tizen-audio-bins.tar.gz');
+            var diagCmds = [];
+            var pluginDiag = pluginFactory({
+                id: 'audio-bridge',
+                name: 'Lossless Audio Bridge',
+                dataDir: tmpDirDiag,
+                bundlePath: fakeBundlePath,
+                agentConnected: true,
+                log: function () {},
+                execute: function (cmd) {
+                    diagCmds.push(cmd);
+                    if (cmd.indexOf('ARCH & TIZEN') >= 0) {
+                        return Promise.resolve({ stdout: 'armv7l\nTizen 9.0\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('GSTREAMER') >= 0) {
+                        return Promise.resolve({ stdout: 'ffdec_truehd\nc0: Main Out\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('tar -czf') >= 0) {
+                        fs.writeFileSync(fakeBundlePath, Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02, 0x03, 0x04]));
+                        var hasSdp = cmd.indexOf('sdp_alsa.ko') >= 0;
+                        return Promise.resolve({
+                            stdout: 'BYTES=8\nSHA256=deadbeef\nFILES= /etc/mmfw_player.ini' + (hasSdp ? ' /lib/modules/sdp_alsa.ko' : '') + '\n',
+                            exit_code: 0
+                        });
+                    }
+                    return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                }
+            });
+
+            function callRoute(method, sub, bodyObj) {
+                return new Promise(function (resolve) {
+                    var EventEmitter = require('events');
+                    var req = new EventEmitter();
+                    req.method = method;
+                    var res = new EventEmitter();
+                    res.statusCode = 0;
+                    res.headers = {};
+                    res.chunks = [];
+                    res.writableEnded = false;
+                    res.finished = false;
+                    res.writeHead = function (code, headers) {
+                        res.statusCode = code;
+                        res.headers = headers || {};
+                    };
+                    res.write = function (chunk) {
+                        res.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'));
+                        return true;
+                    };
+                    res.end = function (chunk) {
+                        if (chunk !== undefined) res.write(chunk);
+                        res.writableEnded = true;
+                        res.finished = true;
+                        resolve({
+                            status: res.statusCode,
+                            headers: res.headers,
+                            body: Buffer.concat(res.chunks)
+                        });
+                    };
+                    var handled = pluginDiag.route(req, res, sub);
+                    assert.strictEqual(handled, true, 'route not handled: ' + method + ' ' + sub);
+                    setImmediate(function () {
+                        if (bodyObj !== undefined) {
+                            req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'));
+                        }
+                        req.emit('end');
+                    });
+                });
+            }
+
+            return callRoute('GET', 'diagnostics/report.txt').then(function (r404) {
+                assert.strictEqual(r404.status, 404, 'GET diagnostics/report.txt must 404 before generation');
+                return callRoute('GET', 'diagnostics/bundle');
+            }).then(function (b404) {
+                assert.strictEqual(b404.status, 404, 'GET diagnostics/bundle must 404 before generation');
+                return callRoute('POST', 'diagnostics/report');
+            }).then(function (rPost) {
+                assert.strictEqual(rPost.status, 200);
+                var j = JSON.parse(rPost.body.toString('utf8'));
+                assert.strictEqual(j.ok, true);
+                assert(j.report.indexOf('armv7l') >= 0 && j.report.indexOf('ffdec_truehd') >= 0, 'report must contain probe outputs');
+                return callRoute('GET', 'diagnostics/report.txt');
+            }).then(function (rGet) {
+                assert.strictEqual(rGet.status, 200);
+                assert.strictEqual(rGet.headers['Content-Disposition'], 'attachment; filename="audio-bridge-diagnostics.txt"');
+                assert(rGet.body.toString('utf8').indexOf('Lossless Audio Bridge Diagnostics') >= 0);
+                return callRoute('POST', 'diagnostics/bundle', { includeSdpAlsa: true });
+            }).then(function (bPost) {
+                assert.strictEqual(bPost.status, 200);
+                var j = JSON.parse(bPost.body.toString('utf8'));
+                assert.strictEqual(j.ok, true);
+                assert.strictEqual(j.includeSdpAlsa, true);
+                assert.strictEqual(j.files.length, 2);
+                return callRoute('GET', 'diagnostics/bundle');
+            }).then(function (bGet) {
+                assert.strictEqual(bGet.status, 200);
+                assert.strictEqual(bGet.headers['Content-Type'], 'application/gzip');
+                assert.strictEqual(bGet.headers['Content-Disposition'], 'attachment; filename="tizen-audio-bins.tar.gz"');
+                assert.strictEqual(bGet.body.length, 8);
+
+                // Mock DOM UI verification for Cross-Tizen Support buttons & tokenized URLs
+                var html = ui.renderPage('1.5.0-beta.1');
+                assert(html.indexOf('id="btnDiagReport"') >= 0, 'UI missing btnDiagReport');
+                assert(html.indexOf('id="btnDiagBundle"') >= 0, 'UI missing btnDiagBundle');
+                assert(html.indexOf('id="cfgIncludeSdpAlsa"') >= 0, 'UI missing cfgIncludeSdpAlsa');
+                assert(html.indexOf('id="diagBox"') >= 0, 'UI missing diagBox');
+                assert(html.indexOf('id="bundleUrl"') >= 0, 'UI missing bundleUrl');
+                assert(html.indexOf('id="bundleCurl"') >= 0, 'UI missing bundleCurl');
+                var scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+                assert(scriptMatch, 'UI inline script missing');
+                var els = {};
+                function mkEl(id) {
+                    if (!els[id]) {
+                        els[id] = {
+                            id: id, value: '', textContent: '', checked: false, disabled: false,
+                            className: '', style: { display: '' }, listeners: {},
+                            addEventListener: function (ev, fn) { this.listeners[ev] = fn; },
+                            focus: function () {}, select: function () {}
+                        };
+                    }
+                    return els[id];
+                }
+                var fetches = [];
+                var sandbox = {
+                    document: {
+                        getElementById: function (id) { return mkEl(id); },
+                        execCommand: function () { return true; }
+                    },
+                    window: { location: { href: 'http://192.168.1.10:8080/p/audio-bridge/ui?token=abc123' } },
+                    fetch: function (url, opts) {
+                        fetches.push({ url: url, opts: opts || {} });
+                        if (url === 'diagnostics/report') {
+                            return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify({ ok: true, report: 'DIAG_OK', bytes: 7 })); } });
+                        }
+                        if (url === 'diagnostics/bundle') {
+                            return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify({ ok: true, bytes: 1024, sha256: 'abc', files: ['/etc/mmfw_player.ini'] })); } });
+                        }
+                        return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify({ helper: { state: 'tv-dsp-only', fingerprint: 'arch=aarch64' }, config: {} })); } });
+                    },
+                    setInterval: null, clearInterval: null, Promise: Promise
+                };
+                vm.runInNewContext(scriptMatch[1], sandbox);
+                return new Promise(function (resolve) { setTimeout(resolve, 20); }).then(function () {
+                    assert.strictEqual(els.cardSupport.className, 'card highlight', 'cardSupport must highlight in tv-dsp-only');
+                    els.btnDiagReport.listeners.click();
+                    els.cfgIncludeSdpAlsa.checked = true;
+                    els.btnDiagBundle.listeners.click();
+                    return new Promise(function (resolve) { setTimeout(resolve, 20); });
+                }).then(function () {
+                    assert.strictEqual(els.diagBox.value, 'DIAG_OK');
+                    assert.strictEqual(els.diagUrl.value, 'http://192.168.1.10:8080/p/audio-bridge/diagnostics/report.txt');
+                    assert.strictEqual(els.bundleUrl.value, 'http://192.168.1.10:8080/p/audio-bridge/diagnostics/bundle');
+                    assert(els.bundleCurl.value.indexOf('curl -fLo tizen-audio-bins.tar.gz "http://192.168.1.10:8080/p/audio-bridge/diagnostics/bundle"') >= 0);
                 });
             });
         });

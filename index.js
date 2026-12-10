@@ -7,6 +7,7 @@ var configLib = require('./config.js');
 var helperLib = require('./helper-manager.js');
 var ppWhitelist = require('./pp-whitelist.js');
 var wrtProfile = require('./wrt-profile.js');
+var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
 var VERSION = '1.5.0-beta.1';
@@ -97,6 +98,7 @@ module.exports = function (ctx) {
     var lastHelperStatus = { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: null };
     var lastHttpStatus = { mounted: false, isStock: true, ppAllowAllHttpApps: null };
     var lastWrtStatus = { mounted: false, currentSha256: '', isStock: true };
+    var lastDiagnosticReport = '';
     var queue = Promise.resolve();
 
     function noop() {}
@@ -512,12 +514,17 @@ module.exports = function (ctx) {
         running = false;
         var cleanup = serial(function () {
             log('stopping Lossless Audio Bridge — restoring stock (budget ' + STOP_BUDGET_MS + 'ms)...');
+            lastDiagnosticReport = '';
             return syncWrtProfile(false).catch(function (e) {
                 log('wrt unmount error: ' + (e && e.message || e));
             }).then(function () {
                 return syncHttpRouting(false).catch(function (e) {
                     log('http routing unmount error: ' + (e && e.message || e));
                 });
+            }).then(function () {
+                if (typeof ctx.execute === 'function') {
+                    return ctx.execute(diagnostics.buildCleanupCommand(), 1500).catch(function () {});
+                }
             }).then(function () {
                 return helper.stopAndCleanup();
             }).then(function (rr) {
@@ -808,12 +815,17 @@ module.exports = function (ctx) {
         }
         if (method === 'POST' && cleanSub === 'restore') {
             serial(function () {
+                lastDiagnosticReport = '';
                 saveConfig({ enabled: false, wrtDeviceProfile: false });
                 // Stop watcher FIRST so --restore-only never races with the running watcher on /proc/<pid>/mem!
                 return helper.stopUnitOnly().catch(function () {}).then(function () {
                     return syncWrtProfile(false).catch(function () {});
                 }).then(function () {
                     return syncHttpRouting(false).catch(function () {});
+                }).then(function () {
+                    if (typeof ctx.execute === 'function') {
+                        return ctx.execute(diagnostics.buildCleanupCommand(), 2000).catch(function () {});
+                    }
                 }).then(function () {
                     return helper.restoreNow();
                 }).then(function (rr) {
@@ -830,6 +842,110 @@ module.exports = function (ctx) {
             }, function (err) {
                 sendJson(res, 500, { error: String(err && err.message || err) });
             });
+            return true;
+        }
+        if (method === 'POST' && cleanSub === 'diagnostics/report') {
+            serial(function () {
+                var sysOut = '';
+                return execChecked(diagnostics.buildSystemProbeCommand(), 12000, 'diagnostics system probe').then(function (r1) {
+                    sysOut = String(r1 && r1.stdout || '');
+                    return execChecked(diagnostics.buildAudioProbeCommand(), 12000, 'diagnostics audio probe');
+                }).then(function (r2) {
+                    var audioOut = String(r2 && r2.stdout || '');
+                    var h = readFreshHelper();
+                    var report = diagnostics.formatFullReport({
+                        version: VERSION,
+                        timestamp: new Date().toISOString(),
+                        fingerprint: h.fingerprint || '',
+                        state: h.state || lastHelperStatus.unitState || 'unknown',
+                        output: h.output || 'unknown',
+                        activePath: h.activePath || 'idle',
+                        systemProbe: sysOut,
+                        audioProbe: audioOut
+                    });
+                    lastDiagnosticReport = report;
+                    log('diagnostics report collected (' + Buffer.byteLength(report, 'utf8') + ' B)');
+                    return {
+                        ok: true,
+                        report: report,
+                        bytes: Buffer.byteLength(report, 'utf8'),
+                        filename: 'audio-bridge-diagnostics.txt'
+                    };
+                });
+            }).then(function (r) {
+                sendJson(res, 200, r);
+            }, function (err) {
+                sendJson(res, 500, { error: String(err && err.message || err) });
+            });
+            return true;
+        }
+        if (method === 'GET' && cleanSub === 'diagnostics/report.txt') {
+            if (!lastDiagnosticReport) {
+                sendJson(res, 404, { error: 'No diagnostic report generated yet' });
+                return true;
+            }
+            if (!res.writableEnded && !res.finished) {
+                res.writeHead(200, {
+                    'Content-Type': 'text/plain; charset=utf-8',
+                    'Content-Disposition': 'attachment; filename="audio-bridge-diagnostics.txt"',
+                    'Cache-Control': 'no-store'
+                });
+                res.end(lastDiagnosticReport);
+            }
+            return true;
+        }
+        if (method === 'POST' && cleanSub === 'diagnostics/bundle') {
+            readJsonBody(req, MAX_BODY).then(function (body) {
+                var includeSdp = Boolean(body && body.includeSdpAlsa === true);
+                return serial(function () {
+                    return execChecked(diagnostics.buildArchiveCommand({ includeSdpAlsa: includeSdp }), 30000, 'diagnostics bundle').then(function (r) {
+                        var parsed = diagnostics.parseArchiveOutput(r && r.stdout);
+                        log('diagnostics bundle built (' + parsed.bytes + ' B, ' + parsed.files.length + ' files' + (includeSdp ? ', +sdp_alsa.ko' : '') + ')');
+                        return {
+                            ok: true,
+                            bytes: parsed.bytes,
+                            sha256: parsed.sha256,
+                            files: parsed.files,
+                            includeSdpAlsa: includeSdp,
+                            filename: 'tizen-audio-bins.tar.gz'
+                        };
+                    });
+                });
+            }).then(function (r) {
+                sendJson(res, 200, r);
+            }, function (err) {
+                sendJson(res, 500, { error: String(err && err.message || err) });
+            });
+            return true;
+        }
+        if (method === 'GET' && cleanSub === 'diagnostics/bundle') {
+            var bundlePath = ctx.bundlePath || diagnostics.BUNDLE_PATH;
+            var st;
+            try {
+                st = fs.statSync(bundlePath);
+            } catch (e) {
+                sendJson(res, 404, { error: 'Diagnostics bundle not found. Generate it first.' });
+                return true;
+            }
+            if (!st || !st.isFile() || st.size <= 0 || st.size > diagnostics.MAX_BUNDLE_BYTES) {
+                sendJson(res, 404, { error: 'Diagnostics bundle invalid or exceeds size limit.' });
+                return true;
+            }
+            if (!res.writableEnded && !res.finished) {
+                res.writeHead(200, {
+                    'Content-Type': 'application/gzip',
+                    'Content-Disposition': 'attachment; filename="tizen-audio-bins.tar.gz"',
+                    'Content-Length': String(st.size),
+                    'Cache-Control': 'no-store'
+                });
+                var stream = fs.createReadStream(bundlePath);
+                stream.on('error', function () {
+                    if (!res.writableEnded && !res.finished) {
+                        try { res.end(); } catch (e) {}
+                    }
+                });
+                stream.pipe(res);
+            }
             return true;
         }
         return false;

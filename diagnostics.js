@@ -1,0 +1,131 @@
+'use strict';
+
+var BUNDLE_DIR = '/tmp/vetro-audio-bridge';
+var BUNDLE_PATH = BUNDLE_DIR + '/tizen-audio-bins.tar.gz';
+var BUNDLE_TMP_PATH = BUNDLE_PATH + '.tmp';
+var MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
+var MAX_REPORT_BYTES = 256 * 1024;
+
+function buildSystemProbeCommand() {
+    return [
+        'echo "=== ARCH & TIZEN ==="',
+        'uname -m 2>/dev/null || true',
+        'cat /etc/tizen-release 2>/dev/null || true',
+        'grep "^MemTotal:" /proc/meminfo 2>/dev/null || true',
+        'echo "=== MUSE SERVICE ==="',
+        'systemctl cat muse-server.service 2>/dev/null | grep -iE "ExecStart|Memory|User|Smack" || true',
+        'echo "=== MUSE MAPS ==="',
+        'MPID=$(pidof muse-server 2>/dev/null | awk \'{print $1}\'); [ -n "$MPID" ] && grep -E "libmmfplayer|libgstffmpeg|libgstmmpcmsink|libavcodec|libgstreamer" /proc/$MPID/maps 2>/dev/null || true',
+        'echo "=== PATHS ==="',
+        'ls -la /usr/share/dotnet/shared/Microsoft.NETCore.App/ /etc/mmfw_player.ini /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini /etc/plusplayer_whitelist_conf.ini /usr/etc/plusplayer_whitelist_conf.ini /etc/multimedia/plusplayer_whitelist_conf.ini /hal/etc/multimedia/plusplayer_whitelist_conf.ini /usr/share/wrt/app/src/runtime.js 2>/dev/null || true',
+        'echo "=== LIB SHA256 ==="',
+        'sha256sum /usr/lib*/libmmfplayer.so.0.* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so 2>/dev/null || true'
+    ].join('; ');
+}
+
+function buildAudioProbeCommand() {
+    return [
+        'echo "=== GSTREAMER ==="',
+        'gst-inspect-1.0 2>/dev/null | grep -iE "ffdec_(truehd|dca|ac3|eac3)|avdec_(truehd|dca|ac3|eac3)|mmpcm|mmpure|alsasink|rglimiter|audioconvert" || true',
+        'echo "=== ALSA CARDS ==="',
+        'cat /proc/asound/cards 2>/dev/null || true',
+        'echo "=== ALSA CONTROLS ==="',
+        'for c in 0 1 2 3; do amixer -c $c controls 2>/dev/null | grep -iE "main out|earc|arc|spdif|pass through|dnse|dec0|dec1|speaker|symphony|atmos|sound mode" | sed "s/^/c$c: /"; done',
+        'echo "=== SPEAKER SELECTION ==="',
+        'vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null || buxton2ctl get system file/private/sound/feature/SpeakerSelection 2>/dev/null || true',
+        'echo "=== AVOC ==="',
+        'busctl introspect org.tizen.tv.avoc /org/tizen/tv/avoc 2>/dev/null | grep -E "SoundMode|AutoVolume|AiAudio|7band|Earc|GameMode|Nordig" || true'
+    ].join('; ');
+}
+
+function buildArchiveCommand(opts) {
+    var includeSdp = Boolean(opts && opts.includeSdpAlsa === true);
+    var parts = [
+        'mkdir -p ' + BUNDLE_DIR,
+        'rm -f ' + BUNDLE_TMP_PATH,
+        'FILES=""',
+        'for f in /usr/lib*/libmmfplayer.so.0.* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so /etc/mmfw_player.ini /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini /etc/plusplayer_whitelist_conf.ini /usr/etc/plusplayer_whitelist_conf.ini /etc/multimedia/plusplayer_whitelist_conf.ini /hal/etc/multimedia/plusplayer_whitelist_conf.ini /usr/share/wrt/app/src/runtime.js; do [ -f "$f" ] && FILES="$FILES $f"; done'
+    ];
+    if (includeSdp) {
+        parts.push('SDP=$(find /lib/modules /usr/lib/modules -name "sdp_alsa.ko" -type f 2>/dev/null | awk \'NR==1{print}\')');
+        parts.push('[ -n "$SDP" ] && [ -f "$SDP" ] && FILES="$FILES $SDP"');
+    }
+    parts.push('[ -n "$FILES" ] || { echo "ERR=no-files"; exit 1; }');
+    parts.push('tar -czf ' + BUNDLE_TMP_PATH + ' $FILES');
+    parts.push('chmod 0644 ' + BUNDLE_TMP_PATH);
+    parts.push('chsmack -a _ ' + BUNDLE_TMP_PATH + ' 2>/dev/null || true');
+    parts.push('mv -f ' + BUNDLE_TMP_PATH + ' ' + BUNDLE_PATH);
+    parts.push('BYTES=$(wc -c < ' + BUNDLE_PATH + ' | tr -d " ")');
+    parts.push('SHA256=$(sha256sum ' + BUNDLE_PATH + ' 2>/dev/null | awk \'{print $1}\')');
+    parts.push('echo "BYTES=$BYTES"');
+    parts.push('echo "SHA256=$SHA256"');
+    parts.push('echo "FILES=$FILES"');
+    return parts.join('; ');
+}
+
+function buildCleanupCommand() {
+    return 'rm -f ' + BUNDLE_PATH + ' ' + BUNDLE_TMP_PATH;
+}
+
+function parseArchiveOutput(stdout) {
+    var text = String(stdout || '');
+    var lines = text.split(/\r?\n/);
+    var bytes = 0;
+    var sha256 = '';
+    var files = [];
+    for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        if (line.indexOf('BYTES=') === 0) {
+            var n = parseInt(line.slice(6).replace(/^\s+|\s+$/g, ''), 10);
+            if (!isNaN(n) && n >= 0) bytes = n;
+        } else if (line.indexOf('SHA256=') === 0) {
+            sha256 = line.slice(7).replace(/^\s+|\s+$/g, '');
+        } else if (line.indexOf('FILES=') === 0) {
+            var rawFiles = line.slice(6).replace(/^\s+|\s+$/g, '');
+            if (rawFiles) {
+                files = rawFiles.split(/\s+/);
+            }
+        }
+    }
+    return {
+        bytes: bytes,
+        sha256: sha256,
+        files: files
+    };
+}
+
+function formatFullReport(info) {
+    info = info || {};
+    var out = [
+        '=== Lossless Audio Bridge Diagnostics ===',
+        'Version: ' + String(info.version || 'unknown'),
+        'Timestamp: ' + String(info.timestamp || new Date().toISOString()),
+        'Fingerprint: ' + String(info.fingerprint || '(unavailable)'),
+        'State: ' + String(info.state || 'unknown') + ' | Output: ' + String(info.output || 'unknown') + ' | Path: ' + String(info.activePath || 'idle'),
+        '',
+        '--- System Probe ---',
+        String(info.systemProbe || '(empty)').replace(/\s+$/, ''),
+        '',
+        '--- Audio Probe ---',
+        String(info.audioProbe || '(empty)').replace(/\s+$/, ''),
+        ''
+    ].join('\n');
+    if (Buffer.byteLength(out, 'utf8') > MAX_REPORT_BYTES) {
+        out = out.slice(0, MAX_REPORT_BYTES - 48) + '\n[... truncated to 256 KB ...]\n';
+    }
+    return out;
+}
+
+module.exports = {
+    BUNDLE_DIR: BUNDLE_DIR,
+    BUNDLE_PATH: BUNDLE_PATH,
+    BUNDLE_TMP_PATH: BUNDLE_TMP_PATH,
+    MAX_BUNDLE_BYTES: MAX_BUNDLE_BYTES,
+    MAX_REPORT_BYTES: MAX_REPORT_BYTES,
+    buildSystemProbeCommand: buildSystemProbeCommand,
+    buildAudioProbeCommand: buildAudioProbeCommand,
+    buildArchiveCommand: buildArchiveCommand,
+    buildCleanupCommand: buildCleanupCommand,
+    parseArchiveOutput: parseArchiveOutput,
+    formatFullReport: formatFullReport
+};

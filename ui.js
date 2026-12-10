@@ -16,7 +16,12 @@ function renderPage(version) {
         'h1{margin:0 0 4px;font-size:20px}p.sub{margin:0 0 16px;color:var(--muted)}\n' +
         '.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px;margin-bottom:14px}\n' +
         '.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px}\n' +
+        '.card.highlight{border-color:var(--warn);box-shadow:0 0 0 1px var(--warn)}\n' +
         '.card h2{margin:0 0 10px;font-size:15px}\n' +
+        '.diag-box{display:none;width:100%;margin-top:8px;min-height:96px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;font:12px/1.4 ui-monospace,Consolas,monospace}\n' +
+        '.url-row{display:none;align-items:center;gap:6px;margin-top:6px}\n' +
+        '.url-row.show{display:flex}\n' +
+        '.url-row input{flex:1;min-width:0;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 8px;font:12px/1.3 ui-monospace,Consolas,monospace}\n' +
         '.sep{margin:12px 0 4px;padding-top:10px;border-top:2px solid var(--border);font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}\n' +
         '.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 0;border-top:1px solid var(--border)}\n' +
         '.row:first-of-type{border-top:0}.lbl{font-weight:500}.hint{font-size:12px;color:var(--muted)}\n' +
@@ -62,9 +67,7 @@ function renderPage(version) {
         '      <button id="btnRefresh">Refresh</button>\n' +
         '      <button id="btnVerify">Verify Integrity</button>\n' +
         '      <button id="btnRestore">Restore Stock Now</button>\n' +
-        '      <button id="btnFingerprint">Export Fingerprint</button>\n' +
         '    </div>\n' +
-        '    <textarea id="fpBox" readonly style="display:none;width:100%;margin-top:8px;min-height:96px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;font:12px/1.4 ui-monospace,Consolas,monospace"></textarea>\n' +
         '    <div id="msg"></div>\n' +
         '  </div>\n' +
         '  <div class="card">\n' +
@@ -98,6 +101,24 @@ function renderPage(version) {
         '    <div id="hdrNote" class="hint" style="margin-top:8px">Live vs Next Stream: Sound modes, Cinema Style, Dialog Boost, Limiter, Samsung Amplify handling, 7-Band EQ, and SW Output Mode apply live mid-stream (0 ms); VOD HTTP buffer and Fast Rendering apply on next stream start.</div>\n' +
         '    <div class="actions"><button id="btnSave" class="primary">Apply Settings</button></div>\n' +
         '  </div>\n' +
+        '</div>\n' +
+        '<div id="cardSupport" class="card" style="margin-bottom:14px">\n' +
+        '  <h2>Cross-Tizen Support &amp; Diagnostics</h2>\n' +
+        '  <div id="supportHint" class="hint" style="margin-bottom:8px">Testing on another Samsung TV model or Tizen version? Use these 1-click read-only tools (zero personal data) to attach diagnostics to a GitHub Issue.</div>\n' +
+        '  <div class="actions">\n' +
+        '    <button id="btnFingerprint">Export Fingerprint</button>\n' +
+        '    <button id="btnCopyFp" style="display:none">Copy</button>\n' +
+        '    <button id="btnDiagReport">Collect Diagnostics</button>\n' +
+        '    <button id="btnCopyDiag" style="display:none">Copy</button>\n' +
+        '    <button id="btnDiagBundle">Package Firmware Libraries (.tar.gz)</button>\n' +
+        '  </div>\n' +
+        '  <div class="row" style="margin-top:8px"><div><div class="lbl">Include sdp_alsa.ko (eARC R&amp;D, +3&#8211;5 MB)</div><div class="hint">Opt-in: includes read-only ALSA kernel module for future eARC bitstream research</div></div><input type="checkbox" id="cfgIncludeSdpAlsa"></div>\n' +
+        '  <textarea id="fpBox" class="diag-box" readonly></textarea>\n' +
+        '  <textarea id="diagBox" class="diag-box" readonly></textarea>\n' +
+        '  <div id="diagUrlRow" class="url-row"><input id="diagUrl" type="text" readonly><button id="btnCopyDiagUrl">Copy URL</button></div>\n' +
+        '  <div id="bundleMeta" class="hint" style="display:none;margin-top:8px"></div>\n' +
+        '  <div id="bundleUrlRow" class="url-row"><input id="bundleUrl" type="text" readonly><button id="btnCopyBundleUrl">Copy URL</button></div>\n' +
+        '  <div id="bundleCurlRow" class="url-row"><input id="bundleCurl" type="text" readonly><button id="btnCopyBundleCurl">Copy curl</button></div>\n' +
         '</div>\n' +
         '<div class="card"><h2>Recent Events</h2><pre id="logs">Loading...</pre></div>\n' +
         '<script>\n' +
@@ -196,6 +217,8 @@ function renderPage(version) {
         '      }\n' +
         '    }\n' +
         '    lastFingerprint=h.fingerprint||(caps?JSON.stringify(caps,null,2):"");\n' +
+        '    var cs=$("cardSupport");\n' +
+        '    if(cs){cs.className=(st==="tv-dsp-only"||st==="ota-blocked"||h.otaBlocked===true)?"card highlight":"card";}\n' +
         '    $("stOut").textContent=h.output||"-";\n' +
         '    $("stPath").textContent=d.helper?formatPath(h):"-";\n' +
         '    var spFmt=h.spdifFormat&&h.spdifFormat!=="unknown"?h.spdifFormat:"-";\n' +
@@ -368,18 +391,71 @@ function renderPage(version) {
         '    setMsg("Restoring stock...");\n' +
         '    req("restore",{method:"POST"}).then(function(r){dirty=false;setMsg("Restored: "+(r.message||r.ok));return refresh(true,false);}).catch(function(e){setMsg("Restore error: "+e.message);});\n' +
         '  });\n' +
+        '  function diagUrlFor(suffix){\n' +
+        '    var href=(typeof window!=="undefined"&&window.location&&window.location.href)?String(window.location.href):"";\n' +
+        '    if(!href)return suffix;\n' +
+        '    return href.replace(/\\/ui(?:\\?.*)?$/,"/"+suffix);\n' +
+        '  }\n' +
+        '  function copyBox(el,label){\n' +
+        '    if(!el)return;\n' +
+        '    try{\n' +
+        '      if(typeof el.focus==="function")el.focus();\n' +
+        '      if(typeof el.select==="function")el.select();\n' +
+        '      var ok=(typeof document.execCommand==="function")&&document.execCommand("copy");\n' +
+        '      setMsg(ok?(label+" copied."):("Selected "+label+" — press Ctrl+C to copy."));\n' +
+        '    }catch(_){setMsg("Selected "+label+" — press Ctrl+C to copy.");}\n' +
+        '  }\n' +
         '  if($("btnFingerprint")){\n' +
         '    $("btnFingerprint").addEventListener("click",function(){\n' +
-        '      var box=$("fpBox");\n' +
+        '      var box=$("fpBox"),cp=$("btnCopyFp");\n' +
         '      if(!box)return;\n' +
         '      if(box.style.display==="none"||!box.style.display){\n' +
-        '        box.value=lastFingerprint||"No device fingerprint available yet.";\n' +
+        '        var fp=lastFingerprint||"(no fingerprint yet)";\n' +
+        '        box.value=fp+"\\n\\n--- GitHub Issue Template ---\\nTV Model & Year: \\nAudio Setup: (TV speakers / eARC / ARC / Optical / BT)\\nResult: (DTS/TrueHD played / tv-dsp-only / ota-blocked)\\nFingerprint: "+fp;\n' +
         '        box.style.display="block";\n' +
+        '        if(cp)cp.style.display="inline-block";\n' +
         '      }else{\n' +
         '        box.style.display="none";\n' +
+        '        if(cp)cp.style.display="none";\n' +
         '      }\n' +
         '    });\n' +
         '  }\n' +
+        '  if($("btnCopyFp")){$("btnCopyFp").addEventListener("click",function(){copyBox($("fpBox"),"Fingerprint");});}\n' +
+        '  if($("btnDiagReport")){\n' +
+        '    $("btnDiagReport").addEventListener("click",function(){\n' +
+        '      setMsg("Collecting read-only TV diagnostics...");\n' +
+        '      req("diagnostics/report",{method:"POST"}).then(function(r){\n' +
+        '        var box=$("diagBox"),cp=$("btnCopyDiag"),uRow=$("diagUrlRow"),uIn=$("diagUrl");\n' +
+        '        if(box){box.value=(r&&r.report)||"";box.style.display="block";}\n' +
+        '        if(cp)cp.style.display="inline-block";\n' +
+        '        if(uIn){uIn.value=diagUrlFor("diagnostics/report.txt");}\n' +
+        '        if(uRow)uRow.className="url-row show";\n' +
+        '        setMsg("Diagnostics collected ("+((r&&r.bytes)||0)+" B). Open URL in a new tab to download.");\n' +
+        '      }).catch(function(e){setMsg("Diagnostics error: "+e.message);});\n' +
+        '    });\n' +
+        '  }\n' +
+        '  if($("btnCopyDiag")){$("btnCopyDiag").addEventListener("click",function(){copyBox($("diagBox"),"Diagnostics report");});}\n' +
+        '  if($("btnCopyDiagUrl")){$("btnCopyDiagUrl").addEventListener("click",function(){copyBox($("diagUrl"),"Report download URL");});}\n' +
+        '  if($("btnDiagBundle")){\n' +
+        '    $("btnDiagBundle").addEventListener("click",function(){\n' +
+        '      var inc=Boolean($("cfgIncludeSdpAlsa")&&$("cfgIncludeSdpAlsa").checked);\n' +
+        '      setMsg("Packaging stock firmware libraries (.tar.gz)...");\n' +
+        '      req("diagnostics/bundle",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({includeSdpAlsa:inc})}).then(function(r){\n' +
+        '        var meta=$("bundleMeta"),uRow=$("bundleUrlRow"),uIn=$("bundleUrl"),cRow=$("bundleCurlRow"),cIn=$("bundleCurl");\n' +
+        '        var url=diagUrlFor("diagnostics/bundle");\n' +
+        '        var sz=r&&r.bytes?((r.bytes/1048576).toFixed(2)+" MB ("+r.bytes+" B)"):"0 B";\n' +
+        '        var files=(r&&r.files&&r.files.length)?r.files.join(", "):"(none)";\n' +
+        '        if(meta){meta.textContent="Archive ready: "+sz+" | SHA-256: "+((r&&r.sha256)||"-")+" | Files ("+((r&&r.files&&r.files.length)||0)+"): "+files;meta.style.display="block";}\n' +
+        '        if(uIn)uIn.value=url;\n' +
+        '        if(uRow)uRow.className="url-row show";\n' +
+        '        if(cIn)cIn.value="curl -fLo tizen-audio-bins.tar.gz \\""+url+"\\"";\n' +
+        '        if(cRow)cRow.className="url-row show";\n' +
+        '        setMsg("Firmware library archive ready ("+sz+"). Open URL in a new tab or run curl.");\n' +
+        '      }).catch(function(e){setMsg("Bundle error: "+e.message);});\n' +
+        '    });\n' +
+        '  }\n' +
+        '  if($("btnCopyBundleUrl")){$("btnCopyBundleUrl").addEventListener("click",function(){copyBox($("bundleUrl"),"Bundle download URL");});}\n' +
+        '  if($("btnCopyBundleCurl")){$("btnCopyBundleCurl").addEventListener("click",function(){copyBox($("bundleCurl"),"curl command");});}\n' +
         '  if(typeof setInterval==="function"){pollTimer=setInterval(function(){refresh(true,true);},3000);}\n' +
         '  refresh(false,false);\n' +
         '})();\n' +

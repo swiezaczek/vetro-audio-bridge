@@ -6,7 +6,7 @@ All notable changes to `vetro-audio-bridge` are documented in this file.
 
 ### Added
 - **Cross-Tizen `.NET Core 3.1+` Runtime & Dynamic Inspection**: Single helper binary with automatic major-version roll-forward (`.NET Core 3.1` through `.NET 6+`), dynamic `ELF32`/`ELF64` & memory map inspection, and live `libavcodec` decoder probing (`TrueHD`, `DCA`, `DCA-XLL`, `AC-3`, `E-AC-3`) across `armv7l` and `aarch64`.
-- **Automatic Capability Detection & Export Fingerprint UI**: Automatically selects the safest supported mode (with fail-closed TV DSP-only fallback on unsupported firmware), adds an **Export Fingerprint** diagnostics button to the UI, and caps HTTP ring buffers to `32 MiB` on memory-constrained TVs.
+- **Automatic Capability Detection & 1-Click Cross-Tizen Diagnostics Web UI**: Automatically selects the safest supported mode (with fail-closed TV DSP-only fallback on unsupported firmware), caps HTTP ring buffers to `32 MiB` on memory-constrained TVs, and adds a **Cross-Tizen Support & Diagnostics** Web UI card (auto-highlighted in `tv-dsp-only`/`ota-blocked`) with 1-click **`Export Fingerprint`** (+ GitHub Issue template), **`Collect Diagnostics`** (`POST/GET diagnostics/report.txt`), and **`Package Firmware Libraries (.tar.gz)`** (`POST/GET diagnostics/bundle`, with opt-in **`Include sdp_alsa.ko (eARC R&D, +3–5 MB)`** checkbox, direct download URL, and ready-to-paste `curl` command).
 - **Atomic Patching & Lifecycle Hardening**: Pause-and-patch memory updates with persistent 1:1 rollback on stop/crash/restart, strict `<4 s` shutdown budget, clean restart/PID adoption handling, and reliable mount-namespace HTTP routing.
 
 ### Fixed

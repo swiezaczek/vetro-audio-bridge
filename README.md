@@ -84,8 +84,8 @@ Additional live controls in the Web UI:
 If you test `v1.5.0-beta.1` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
 
 ### Step 1 (10 seconds — needed from EVERY tester)
-1. Open **Vetro Dashboard → Vetro Shards → Audio Bridge**.
-2. Click **`Export Fingerprint`** and copy the single-line string (for example: `arch=armv7l;muse=armv7l;mode=...;tizen=...;alsa=hw:0;avoc=1;earc=1;...;codecs=thd:1,dca:1,ac3:1,eac3:1`).
+1. Open **Vetro Dashboard → Vetro Shards → Audio Bridge** and scroll to **Cross-Tizen Support & Diagnostics**.
+2. Click **`Export Fingerprint`** → **`Copy`** (includes a ready-to-paste GitHub Issue template with your single-line fingerprint, e.g. `arch=armv7l;muse=armv7l;mode=...;tizen=...;alsa=hw:0;avoc=1;earc=1;...;codecs=thd:1,dca:1,ac3:1,eac3:1`).
 3. Open a [GitHub Issue](https://github.com/swiezaczek/vetro-audio-bridge/issues) with:
    - **Your Exported Fingerprint**
    - **TV Model & Year** (e.g., `QN90B 2022`, `S95D 2024`, `CU8000 2023`, `M8 Smart Monitor`)
@@ -93,10 +93,14 @@ If you test `v1.5.0-beta.1` on **any other Tizen version, firmware build, or TV 
    - **What happened**: Did `TrueHD` / `DTS-HD MA` / `DTS:X` play? Did live preset switching & Control Center work? Or did the Shard enter `tv-dsp-only` / `ota-blocked`?
    - **If using an eARC soundbar / AVR**: Please also report whether lossless `5.1 / 7.1 MCH PCM` plays cleanly with Samsung TV's *Digital Output Audio Format* set to **`Pass-Through`** vs **`Auto`** (our test TV uses built-in speakers only, so physical eARC/AVR feedback is especially valuable!).
 
-### Step 2 (Optional — ONLY if your TV enters `tv-dsp-only` or `ota-blocked`)
-If your TV runs an unrecognized firmware build, older Tizen (`6.0/6.5/7.0/8.0`), **Tizen 10**, or **`aarch64` (64-bit)**, the Shard intentionally stays in safe **`tv-dsp-only`** mode rather than guessing memory addresses.
+### Step 2 (1-Click — ONLY if your TV enters `tv-dsp-only` or `ota-blocked`)
+If your TV runs an unrecognized firmware build, older Tizen (`6.0/6.5/7.0/8.0`), **Tizen 10**, or **`aarch64` (64-bit)**, the Shard intentionally stays in safe **`tv-dsp-only`** mode rather than guessing memory addresses (and highlights the **Cross-Tizen Support & Diagnostics** card in the Web UI).
 
-To help us add verified native support for your firmware/model, please also include the output of this **100% read-only** diagnostic command (BusyBox-safe, contains no personal data):
+1. Click **`Collect Diagnostics`** in the **Cross-Tizen Support & Diagnostics** card (100% read-only, zero personal data).
+2. Click **`Copy`** (or open the shown `diagnostics/report.txt` URL in a new browser tab to download `audio-bridge-diagnostics.txt`) and attach it to your GitHub Issue.
+
+<details>
+<summary>Manual SSH fallback (if you prefer running the read-only probe over SSH)</summary>
 
 ```sh
 uname -m
@@ -113,10 +117,19 @@ vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null || buxton2
 busctl introspect org.tizen.tv.avoc /org/tizen/tv/avoc 2>/dev/null | grep -E 'SoundMode|AutoVolume|AiAudio|7band|Earc|GameMode|Nordig'
 ```
 
-*(For `aarch64` models, sharing the fingerprint + the output above tells us which codecs, GStreamer plugins, ALSA controls, and AVOC APIs your model ships with so we can build verified 64-bit support.)*
+</details>
 
-### Step 3 (Optional — Fast-Track Native Unlock for Your Firmware / Model)
-If your TV entered **`tv-dsp-only`** or **`ota-blocked`** (for example, newer SoCs like **RoseM / S95H**, older Tizen `6.0–8.0`, **Tizen 10**, or **`aarch64`**) and you want us to add verified native lossless unlock for your exact firmware without guessing memory offsets, you can package the stock read-only media libraries + tiny config files (~1–15 MB depending on Tizen version, zero personal data, BusyBox-safe):
+*(For `aarch64` models, sharing the fingerprint + diagnostics report tells us which codecs, GStreamer plugins, ALSA controls, and AVOC APIs your model ships with so we can build verified 64-bit support.)*
+
+### Step 3 (1-Click Optional — Fast-Track Native Unlock for Your Firmware / Model)
+If your TV entered **`tv-dsp-only`** or **`ota-blocked`** (for example, newer SoCs like **RoseM / S95H**, older Tizen `6.0–8.0`, **Tizen 10**, or **`aarch64`**) and you want us to add verified native lossless unlock for your exact firmware without guessing memory offsets:
+
+1. In the **Cross-Tizen Support & Diagnostics** card, click **`Package Firmware Libraries (.tar.gz)`** (optionally check **`Include sdp_alsa.ko (eARC R&D, +3–5 MB)`** if you want to help with future Dolby TrueHD Atmos `MAT 2.0` eARC bitstream research).
+2. Open the shown download URL in a new browser tab (or paste the ready-to-run `curl` command on your PC) to download `tizen-audio-bins.tar.gz` (~1–15 MB of stock read-only libraries + config files, zero personal data).
+3. Attach `tizen-audio-bins.tar.gz` (or a download link) to your GitHub Issue alongside your **`Export Fingerprint`**.
+
+<details>
+<summary>Manual SSH fallback (if you prefer packaging via SSH)</summary>
 
 ```sh
 FILES=""
@@ -137,7 +150,7 @@ tar -czf /tmp/tizen-audio-bins.tar.gz $FILES
 ls -lh /tmp/tizen-audio-bins.tar.gz
 ```
 
-Attach `/tmp/tizen-audio-bins.tar.gz` (or a download link) to your GitHub Issue alongside your **`Export Fingerprint`** — those files give us everything needed to verify and unlock your TV family safely. *(eARC AVR/soundbar owners interested in helping with future Dolby TrueHD Atmos `MAT 2.0` bitstream research can also optionally mention their `sdp_alsa.ko` path.)*
+</details>
 
 ---
 
