@@ -32,7 +32,7 @@ public sealed class DspConfig
     public string EarcDspMode { get; set; } = "bit-exact"; // "bit-exact" | "keep-dsp" | "force-dsp"
     public string OutputMode { get; set; } = "auto-mch";   // "auto-mch" | "stereo-downmix"
     public string TvDspGuardMode { get; set; } = "full";   // "full" | "keep-tone" | "off"
-    public int FastRenderingMs { get; set; } = 0;        // 0 (stock unlimited max-lateness) | 40 | 80 (strictly <= 80 ms per libgstmmpcmsink)
+    public int FastRenderingMs { get; set; } = 60;        // 0 | 40 | 60 | 80 (strictly <= 80 ms per libgstmmpcmsink; max-lateness calls NOPped so 60 ms pre-buffers DEC0 with unlimited max-lateness)
     public bool VodBufferTuning { get; set; } = true;    // 64 MB ring buffer + 5.0 s buffering time via in-RAM code_ini
     public uint HttpMaxRingBufferBytes { get; set; } = 67108864; // 64 MB
     public double HttpBufferingTimeSec { get; set; } = 5.0;      // 5.0 s -> 5000.0 ms
@@ -180,7 +180,7 @@ public static class Trampoline
     // Writes live in_ch into *swChPtr (rw-p), dispatches ch 6/8/5/3/4/other to explicit (mx, vol, slot9Pad6),
     // sets slot 9 override for 3/4/5ch (3.0/4.0/5.0 -> 5.1 zero-LFE pad), sets slot 4 & slot 8, then calls AttachProbe.
     public static readonly byte[] Code3BHelper = Convert.FromHexString(
-        "2DE9F04704460D4616469A46D5F8083103B11E6000208146062E03D12F6AD5F8" +
+        "2DE9F04704460D4616469A46D5F8083103B100BF00208146062E03D12F6AD5F8" +
         "288020E0082E03D16F6AD5F828801AE0052E02D1D5F80C7103E0032E06D1D5F8" +
         "1871D5F82880D5F814910CE0042E06D1D5F81C71D5F81081D5F8149103E0D5F8" +
         "0071D5F82C80B9F1000F07D0E06C28B1D5F8E8104A462B46FFF7B0FF37B1606A" +
@@ -208,8 +208,8 @@ public static class Trampoline
         "786D60B960B4D7F888503DB19626786D20B94FF47A70A847013EF8D160BCBDE890508CF736BE");
 
     public static readonly byte[] CodeIni = Convert.FromHexString(
-        "17A18A6B002A16D004F628238A6C1A60CA6C5A600A6D9A60CA6B002A02D042F2" +
-        "6863E2504A6C002A05D042F280632344086C18605A600020BDE8F08F");
+        "17A18A6B002A15D004F628238A6C1A60CA6C5A600A6D9A6042F268632344CA6B" +
+        "002A01D01A601A614A6C002A02D0086C9861DA610020BDE8F08F00BF");
 
     public static readonly byte[] CodeTrackCap = Convert.FromHexString(
         "034620B92A68202A01DD20222A60206D7047");
@@ -276,6 +276,15 @@ public static class Trampoline
                 H("42F6D453E718E35623B94DE017F9643F002B49D0394628466AF7A4E90028F5D0236844F6C22203930220DFF8503C032102927B440193DFF8483CDFF8482C7B440093DFF8443C7A44059707467B4404956AF726E9"),
                 H("28786F2813D168786D2810D1A87878280DD166B1304607A16AF7A4E928B9044B7B441B681BB180F087BF022712E03BE01C110800747275652D686400000000000000000000000000000000000000000000000000")),
 
+            // Unlock true 64 MB forward read-ahead in gstqueue2 (bypass 5 MB caller immediates & 15 MB adaptive ceiling;
+            // skip 0x043754 to avoid signed int32 overflow with movt r7, #0xa980 — streaming_update_buffer_setting never shrinks)
+            new("mmf_q2_5m_1",                LIB_MMF, 0x094a5e, H("4FF4A003"), H("4FF08063")),
+            new("mmf_q2_5m_2",                LIB_MMF, 0x0957c8, H("4FF4A007"), H("4FF08067")),
+            new("mmf_q2_5m_3",                LIB_MMF, 0x095b70, H("4FF4A007"), H("4FF08067")),
+            new("mmf_q2_5m_4",                LIB_MMF, 0x0bd8e2, H("4FF4A007"), H("4FF08067")),
+            new("mmf_q2_cap_2",               LIB_MMF, 0x04397c, H("4FF47003"), H("4FF08063")),
+            new("mmf_q2_cap_3",               LIB_MMF, 0x0449ce, H("4FF47006"), H("4FF08066")),
+
             // Trampoline hooks (installed AFTER 0-xref code+HDR region is populated!)
             new("mmf_hook_3b",                LIB_MMF, 0x0c5eee, H("9DF719FF"), H("73F077FA")),
             new("mmf_hook_3a",                LIB_MMF, 0x0c5746, H("00F0DC84"), H("73F0CBBE")),
@@ -290,6 +299,11 @@ public static class Trampoline
             new("mmpcm_adj_dur_2",            LIB_MMPCM, 0x002dc6, H("7F0007EE907A"),         H("08F027FE00BF")),
             new("mmpcm_bpm_1",                LIB_MMPCM, 0x005c08, H("602303FB02F3"),         H("05F012FF00BF")),
             new("mmpcm_bpm_2",                LIB_MMPCM, 0x00605e, H("03FB02F3"),             H("05F0E7FC")),
+            // NOP all 3 gst_base_sink_set_max_lateness (blx #0x25c0) calls so fastRenderingMs=60 pre-buffers DEC0
+            // via ts-offset = -60 ms while preserving stock unlimited max-lateness = -1 (no late-frame drops on recovery)
+            new("mmpcm_no_maxlat_1",          LIB_MMPCM, 0x004b30, H("FDF746ED"),             H("00BF00BF")),
+            new("mmpcm_no_maxlat_2",          LIB_MMPCM, 0x0064be, H("FCF780E8"),             H("00BF00BF")),
+            new("mmpcm_no_maxlat_3",          LIB_MMPCM, 0x007b14, H("FAF754ED"),             H("00BF00BF")),
         };
     }
 

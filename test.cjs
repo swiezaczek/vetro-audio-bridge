@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.1.0-beta.1 identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.1.0-beta.2 identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.1.0-beta.1');
+            assert.strictEqual(m.version, '1.1.0-beta.2');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
         });
@@ -141,7 +141,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.1.0-beta.1.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.1.0-beta.2.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
             assert(res.helperInfo && res.helperInfo.dllBytes > 8000, 'helper DLL too small');
@@ -158,7 +158,7 @@ function runAll() {
             assert.strictEqual(r.status, 0, 'self-test failed: ' + r.stdout + '\n' + r.stderr);
             var parsed = helperLib.parseJsonLine(r.stdout);
             assert(parsed && parsed.ok === true && parsed.selfTest === 'PASS', 'unexpected self-test JSON: ' + r.stdout);
-            assert.strictEqual(parsed.patches, 27);
+            assert.strictEqual(parsed.patches, 36);
             assert.strictEqual(parsed.regionBytes, 2474);
             assert.strictEqual(parsed.hdrBytes, 1312);
             assert.strictEqual(parsed.singlePageHdr, true);
@@ -218,6 +218,10 @@ function runAll() {
                 '        assert txt.count("dmb") >= 2, "CodeProbe must contain >= 2 dmb ish barriers for 3-step seqlock"',
                 '        assert "#0x10c" in txt, "CodeProbe must call klass->set_caps at +0x10c"',
                 '        assert "pop.w" in txt and "pc" in txt, "CodeProbe must return GST_PAD_PROBE_OK via pop.w {.., pc}"',
+                '    if name == "CodeIni":',
+                '        assert "str r2, [r3, #0x10]" in txt, "CodeIni must also write http_max_size_bytes at +0x2678 ([r3, #0x10])"',
+                '    if name == "Code3BHelper":',
+                '        assert "str r6, [r3]" not in txt, "Code3BHelper must not overwrite *swChPtr (leave active-track CodeProbe as sole writer)"',
                 '    if name == "AttachProbe":',
                 '        assert "movs r1, #4" in txt, "AttachProbe must pass GST_PAD_PROBE_TYPE_BUFFER == 4"',
                 'm_ap = re.search(r"new\\(\\"mmf_autoplug_truehd_noini\\"[^;]*?H\\(\\"([0-9A-Fa-f]+)\\"\\)\\s*,\\s*H\\(\\"([0-9A-Fa-f]+)\\"\\)\\s*\\)", src, re.S)',
@@ -275,7 +279,7 @@ function runAll() {
             assert.strictEqual(configLib.DEFAULTS.cinemaStyle, 'spatial-ai');
             assert.strictEqual(configLib.DEFAULTS.ac3DialogBoost, true);
             assert.strictEqual(configLib.DEFAULTS.eac3DialogBoost, false);
-            assert.strictEqual(configLib.DEFAULTS.fastRenderingMs, 0, 'fastRenderingMs default must be 0 ms (stock unlimited max-lateness)');
+            assert.strictEqual(configLib.DEFAULTS.fastRenderingMs, 60, 'fastRenderingMs default must be 60 ms (DEC0 pre-buffer with unlimited max-lateness)');
             assert.strictEqual(configLib.DEFAULTS.httpMaxRingBufferBytes, 67108864, 'httpMaxRingBufferBytes default must be 64 MB');
             assert.strictEqual(configLib.DEFAULTS.httpBufferingTimeSec, 5.0, 'httpBufferingTimeSec default must be 5.0 s');
             assert.strictEqual(c.tvParityGainDb, 9);
@@ -396,7 +400,7 @@ function runAll() {
             assert(naSrcCheck.indexOf('snd_ctl_elem_value_set_numid') >= 0 && naSrcCheck.indexOf('_elemCache') >= 0, 'NativeAlsa must cache ALSA numids for O(1) zero-malloc reads');
             assert(naSrcCheck.indexOf('enum AlsaWakeKind') >= 0 && naSrcCheck.indexOf('class AlsaWakeCoalescer') >= 0 && naSrcCheck.indexOf('ClassifyControl(') >= 0 && naSrcCheck.indexOf('probeStartedUtc') >= 0, 'NativeAlsa must classify, coalesce, and stale-probe-guard ALSA wake events');
             assert(odSrcCheck.indexOf('NativeReadlink') >= 0 && odSrcCheck.indexOf('FastSpeakerSelectionCacheMs') >= 0, 'OutputDetector must use cached speaker selection and direct libc readlink');
-            assert(odSrcCheck.indexOf('BoostHttpStreamingThreads') >= 0 && odSrcCheck.indexOf('NativeSetPriority') >= 0, 'OutputDetector must boost mmhttpsrc/http_streaming thread nice priority');
+            assert(odSrcCheck.indexOf('BoostHttpStreamingThreads') >= 0 && odSrcCheck.indexOf('NativeSetPriority') >= 0 && odSrcCheck.indexOf('NativeSchedSetScheduler') >= 0 && odSrcCheck.indexOf('SCHED_RR') >= 0, 'OutputDetector must boost mmhttpsrc/http_streaming threads to SCHED_RR with nice fallback');
             assert(tvGuardSrc.indexOf('NativeDriftCheckIntervalMs = 15000') >= 0, 'TvDspGuard must throttle native drift checks to 15s');
             assert(tvGuardSrc.indexOf('if (standalone)\r\n            {\r\n                int? fastSpk = OutputDetector.TryGetFastSpeakerSelection();') >= 0 ||
                    tvGuardSrc.indexOf('if (standalone)\n            {\n                int? fastSpk = OutputDetector.TryGetFastSpeakerSelection();') >= 0,
@@ -548,7 +552,7 @@ function runAll() {
 
     chain = chain.then(function () {
         return test('ui.js inline script executes cleanly in mock DOM (live vs next-stream labels, VOD fields, dirty-guard, 403 expiry)', function () {
-            var html = ui.renderPage('1.1.0-beta.1');
+            var html = ui.renderPage('1.1.0-beta.2');
             var mScript = /<script>([\s\S]*?)<\/script>/.exec(html);
             assert(mScript && mScript[1], 'inline <script> missing from ui.renderPage()');
             var scriptSrc = mScript[1];
@@ -1469,7 +1473,7 @@ function runAll() {
         return test('index.js POST /config waits for helper configFingerprint sync (prevents stale UI telemetry)', function () {
             var savedCfg3 = {};
             var pollCount = 0;
-            var currentFp = 'true|cinema|spatial-ai|6.00|0.00|false|true|false|bit-exact|auto-mch|full|0|true|67108864|5.00|true|false';
+            var currentFp = 'true|cinema|spatial-ai|6.00|0.00|false|true|false|bit-exact|auto-mch|full|60|true|67108864|5.00|true|false';
             var plugin3 = pluginFactory({
                 id: 'audio-bridge',
                 dir: __dirname,
@@ -1482,7 +1486,7 @@ function runAll() {
                         pollCount++;
                         var synced = pollCount >= 3;
                         var effDsp = !synced;
-                        var fp = synced ? 'true|original|spatial-ai|6.00|0.00|false|false|false|bit-exact|auto-mch|full|0|true|67108864|5.00|true|false' : currentFp;
+                        var fp = synced ? 'true|original|spatial-ai|6.00|0.00|false|false|false|bit-exact|auto-mch|full|60|true|67108864|5.00|true|false' : currentFp;
                         return Promise.resolve({
                             stdout: 'UNIT=active\nNATIVE=inactive\n' + JSON.stringify({
                                 state: 'active',
