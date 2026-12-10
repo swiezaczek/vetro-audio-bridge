@@ -3,6 +3,11 @@
 var crypto = require('crypto');
 
 var STOCK_WHITELIST_PATH = '/opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini';
+var WHITELIST_CANDIDATE_PATHS = [
+    '/opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini',
+    '/etc/plusplayer_whitelist_conf.ini',
+    '/usr/etc/plusplayer_whitelist_conf.ini'
+];
 var STOCK_WHITELIST_GREP_RE = '[[:space:]]/opt/usr/apps/multimedia/models/plusplayer_whitelist_conf[.]ini[[:space:]]';
 var STAGE_WHITELIST_PATH = '/tmp/vetro-audio-bridge-pp-whitelist.ini';
 
@@ -63,6 +68,19 @@ function transformWhitelistJson(stockText) {
     };
 }
 
+function tryTransformWhitelistJson(stockText) {
+    try {
+        var res = transformWhitelistJson(stockText);
+        res.supported = true;
+        return res;
+    } catch (e) {
+        return {
+            supported: false,
+            reason: (e && e.message) ? String(e.message) : 'unsupported-schema'
+        };
+    }
+}
+
 function buildStatusCommand() {
     return 'MOUNTED=$(grep -c " ' + STOCK_WHITELIST_PATH + ' " /proc/1/mountinfo 2>/dev/null || true); ' +
         'echo "PP_MOUNTED=${MOUNTED:-0}"; ' +
@@ -108,11 +126,8 @@ function buildInstallFromFileCommand(stagedInputPath) {
     return 'set -e; ' +
         'i=0; while [ $i -lt 5 ] && grep -q " ' + STOCK_WHITELIST_PATH + ' " /proc/1/mountinfo 2>/dev/null; do ' +
         'nsenter -t 1 -m -- umount ' + STOCK_WHITELIST_PATH + ' >/dev/null 2>&1 || break; i=$((i+1)); done; ' +
-        'cp ' + qIn + ' ' + STAGE_WHITELIST_PATH + '.tmp; ' +
+        'nsenter -t 1 -m -- sh -c "cat > ' + STAGE_WHITELIST_PATH + '.tmp && chmod 0644 ' + STAGE_WHITELIST_PATH + '.tmp && (chsmack -a _ ' + STAGE_WHITELIST_PATH + '.tmp >/dev/null 2>&1 || true) && mv -f ' + STAGE_WHITELIST_PATH + '.tmp ' + STAGE_WHITELIST_PATH + '" < ' + qIn + '; ' +
         'rm -f ' + qIn + '; ' +
-        'chmod 0644 ' + STAGE_WHITELIST_PATH + '.tmp; ' +
-        'chsmack -a "_" ' + STAGE_WHITELIST_PATH + '.tmp >/dev/null 2>&1 || true; ' +
-        'mv -f ' + STAGE_WHITELIST_PATH + '.tmp ' + STAGE_WHITELIST_PATH + '; ' +
         'nsenter -t 1 -m -- mount --bind ' + STAGE_WHITELIST_PATH + ' ' + STOCK_WHITELIST_PATH + '; ' +
         'echo "PP_MOUNTED_OK=1"';
 }
@@ -134,9 +149,11 @@ function buildExecStopPostSnippet() {
 
 module.exports = {
     STOCK_WHITELIST_PATH: STOCK_WHITELIST_PATH,
+    WHITELIST_CANDIDATE_PATHS: WHITELIST_CANDIDATE_PATHS,
     STAGE_WHITELIST_PATH: STAGE_WHITELIST_PATH,
     extractMarkedJson: extractMarkedJson,
     transformWhitelistJson: transformWhitelistJson,
+    tryTransformWhitelistJson: tryTransformWhitelistJson,
     buildStatusCommand: buildStatusCommand,
     parseStatusOutput: parseStatusOutput,
     buildReadStockCommand: buildReadStockCommand,

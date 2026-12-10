@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '1.1.0-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '1.5.0-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -49,6 +49,7 @@ function renderPage(version) {
         '  <div class="card">\n' +
         '    <h2>Engine &amp; Live Telemetry</h2>\n' +
         '    <div class="row"><span class="lbl">Layer 0A Engine</span><span id="stState" class="chip">Loading...</span></div>\n' +
+        '    <div class="row"><span class="lbl">Device Capabilities</span><span id="stCaps" class="chip">-</span></div>\n' +
         '    <div class="row"><span class="lbl">muse-server PID</span><span id="stPid">-</span></div>\n' +
         '    <div class="row"><span class="lbl">Detected Output</span><span id="stOut">-</span></div>\n' +
         '    <div class="row"><span class="lbl">Active Path &amp; Codec</span><span id="stPath">-</span></div>\n' +
@@ -61,7 +62,9 @@ function renderPage(version) {
         '      <button id="btnRefresh">Refresh</button>\n' +
         '      <button id="btnVerify">Verify Integrity</button>\n' +
         '      <button id="btnRestore">Restore Stock Now</button>\n' +
+        '      <button id="btnFingerprint">Export Fingerprint</button>\n' +
         '    </div>\n' +
+        '    <textarea id="fpBox" readonly style="display:none;width:100%;margin-top:8px;min-height:96px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;font:12px/1.4 ui-monospace,Consolas,monospace"></textarea>\n' +
         '    <div id="msg"></div>\n' +
         '  </div>\n' +
         '  <div class="card">\n' +
@@ -104,6 +107,7 @@ function renderPage(version) {
         '  var pendingRefresh=false;\n' +
         '  var lastOutput="unknown";\n' +
         '  var lastSoundMode="cinema";\n' +
+        '  var lastFingerprint="";\n' +
         '  var pollTimer=null;\n' +
         '  function setMsg(t){$("msg").textContent=t||"";}\n' +
         '  function showSessionExpired(code){\n' +
@@ -178,6 +182,19 @@ function renderPage(version) {
         '    var wl=$("warnLegacy");\n' +
         '    if(wl){wl.className=d.nativeAudioConflict?"banner show":"banner";}\n' +
         '    $("stPid").textContent=h.musePid?String(h.musePid)+(h.reapplyCount?" (reapplied "+h.reapplyCount+"x)":""):"-";\n' +
+        '    var caps=h.capabilities||null;\n' +
+        '    var capsEl=$("stCaps");\n' +
+        '    if(capsEl){\n' +
+        '      if(caps){\n' +
+        '        var pm=caps.patchMode||"unknown";\n' +
+        '        capsEl.textContent=(caps.arch||"?")+" · "+pm;\n' +
+        '        capsEl.className="chip "+(pm==="tv-dsp-only"?"warn":"ok");\n' +
+        '      }else{\n' +
+        '        capsEl.textContent=h.state==="tv-dsp-only"?"tv-dsp-only":"-";\n' +
+        '        capsEl.className="chip"+(h.state==="tv-dsp-only"?" warn":"");\n' +
+        '      }\n' +
+        '    }\n' +
+        '    lastFingerprint=h.fingerprint||(caps?JSON.stringify(caps,null,2):"");\n' +
         '    $("stOut").textContent=h.output||"-";\n' +
         '    $("stPath").textContent=d.helper?formatPath(h):"-";\n' +
         '    var spFmt=h.spdifFormat&&h.spdifFormat!=="unknown"?h.spdifFormat:"-";\n' +
@@ -343,6 +360,18 @@ function renderPage(version) {
         '    setMsg("Restoring stock...");\n' +
         '    req("restore",{method:"POST"}).then(function(r){dirty=false;setMsg("Restored: "+(r.message||r.ok));return refresh(true,false);}).catch(function(e){setMsg("Restore error: "+e.message);});\n' +
         '  });\n' +
+        '  if($("btnFingerprint")){\n' +
+        '    $("btnFingerprint").addEventListener("click",function(){\n' +
+        '      var box=$("fpBox");\n' +
+        '      if(!box)return;\n' +
+        '      if(box.style.display==="none"||!box.style.display){\n' +
+        '        box.value=lastFingerprint||"No device fingerprint available yet.";\n' +
+        '        box.style.display="block";\n' +
+        '      }else{\n' +
+        '        box.style.display="none";\n' +
+        '      }\n' +
+        '    });\n' +
+        '  }\n' +
         '  if(typeof setInterval==="function"){pollTimer=setInterval(function(){refresh(true,true);},3000);}\n' +
         '  refresh(false,false);\n' +
         '})();\n' +

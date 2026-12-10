@@ -1028,7 +1028,7 @@ function runAll() {
                         });
                     }
                     if (cmd.indexOf(ppWhitelist.STAGE_WHITELIST_PATH) >= 0 && cmd.indexOf('mount --bind') >= 0) {
-                        var mCp = /cp '([^']+)'/.exec(cmd);
+                        var mCp = /(?:cp|<) '([^']+)'/.exec(cmd);
                         assert(mCp && mCp[1]);
                         ppMountedJson = fs.readFileSync(mCp[1], 'utf8');
                         assert.strictEqual(JSON.parse(ppMountedJson).pp_allow_all_HTTP_apps, false);

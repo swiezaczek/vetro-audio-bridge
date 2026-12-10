@@ -1728,6 +1728,7 @@ public static class Program
         bool otaBlocked = false;
         string state = "starting";
         string lastMsg = "";
+        DeviceCapabilities? deviceCaps = null;
 
         void WriteStatusUnlocked()
         {
@@ -1789,7 +1790,9 @@ public static class Program
                     eac3DialogBoost = cfg.Eac3DialogBoost,
                     effectiveForceSwEac3 = plan.ForceSwEac3,
                     configFingerprint = cfg.Fingerprint().ToLowerInvariant(),
-                    liveDspSupported = true,
+                    liveDspSupported = deviceCaps == null || deviceCaps.PatchMode != "tv-dsp-only",
+                    capabilities = deviceCaps,
+                    fingerprint = deviceCaps?.BuildFingerprintSummary(),
                     message = lastMsg,
                     updatedAtUtc = DateTime.UtcNow.ToString("o")
                 }, JsonOpts);
@@ -2276,6 +2279,28 @@ public static class Program
                     // New muse-server PID or recycled PID after respawn
                     bool wasPreviouslyPatched = trackedPid != 0;
                     lock (stateLock) { mmpcmPatched = false; }
+                    var probedCaps = MusePatcher.ProbeDeviceCapabilities(curMusePid);
+                    lock (stateLock) { deviceCaps = probedCaps; }
+                    if (probedCaps.PatchMode == "tv-dsp-only")
+                    {
+                        lock (stateLock)
+                        {
+                            patchedPid = curMusePid;
+                            patchedMuseStart = curMuseStart;
+                            corePatched = false;
+                            mmpcmPatched = false;
+                            otaBlocked = false;
+                            state = "tv-dsp-only";
+                            lastMsg = $"tv-dsp-only ({probedCaps.Arch}: {probedCaps.FailClosedReason})";
+                            lastCfgFp = cfgSnap.Fingerprint();
+                            lastOutFp = outSnap.Fingerprint();
+                            lastTelFp = outSnap.TelemetryFingerprint();
+                            Console.WriteLine($"[audio-bridge] fail-closed tv-dsp-only pid={curMusePid}: {lastMsg}");
+                            WriteStatusUnlocked();
+                        }
+                    }
+                    else
+                    {
                     var ar = MusePatcher.ApplyAll(curMusePid, cfgSnap, plan, out mmfBase, out hdrAddr, out syms);
                     if (ar.Ok)
                     {
@@ -2312,6 +2337,7 @@ public static class Program
                             WaitMs(5000, stopCts.Token);
                             continue;
                         }
+                    }
                     }
                 }
                 else
