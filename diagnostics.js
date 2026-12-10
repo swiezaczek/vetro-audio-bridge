@@ -51,7 +51,7 @@ function buildArchiveCommand(opts) {
         parts.push('[ -n "$SDP" ] && [ -f "$SDP" ] && FILES="$FILES $SDP"');
     }
     parts.push('[ -n "$FILES" ] || { echo "ERR=no-files"; exit 1; }');
-    parts.push('tar -czf ' + BUNDLE_TMP_PATH + ' $FILES');
+    parts.push('tar -czf ' + BUNDLE_TMP_PATH + ' $FILES || { rm -f ' + BUNDLE_TMP_PATH + '; exit 1; }');
     parts.push('chmod 0644 ' + BUNDLE_TMP_PATH);
     parts.push('chsmack -a _ ' + BUNDLE_TMP_PATH + ' 2>/dev/null || true');
     parts.push('mv -f ' + BUNDLE_TMP_PATH + ' ' + BUNDLE_PATH);
@@ -111,7 +111,9 @@ function formatFullReport(info) {
         ''
     ].join('\n');
     if (Buffer.byteLength(out, 'utf8') > MAX_REPORT_BYTES) {
-        out = out.slice(0, MAX_REPORT_BYTES - 48) + '\n[... truncated to 256 KB ...]\n';
+        var suffix = '\n[... truncated to 256 KB ...]\n';
+        var maxPrefixBytes = MAX_REPORT_BYTES - Buffer.byteLength(suffix, 'utf8');
+        out = new Buffer(out, 'utf8').slice(0, maxPrefixBytes).toString('utf8') + suffix;
     }
     return out;
 }

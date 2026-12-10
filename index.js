@@ -900,6 +900,9 @@ module.exports = function (ctx) {
                 return serial(function () {
                     return execChecked(diagnostics.buildArchiveCommand({ includeSdpAlsa: includeSdp }), 30000, 'diagnostics bundle').then(function (r) {
                         var parsed = diagnostics.parseArchiveOutput(r && r.stdout);
+                        if (!parsed.bytes || !parsed.files.length) {
+                            throw new Error('Diagnostics archive was empty');
+                        }
                         log('diagnostics bundle built (' + parsed.bytes + ' B, ' + parsed.files.length + ' files' + (includeSdp ? ', +sdp_alsa.ko' : '') + ')');
                         return {
                             ok: true,

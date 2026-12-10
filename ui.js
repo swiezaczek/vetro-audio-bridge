@@ -394,7 +394,7 @@ function renderPage(version) {
         '  function diagUrlFor(suffix){\n' +
         '    var href=(typeof window!=="undefined"&&window.location&&window.location.href)?String(window.location.href):"";\n' +
         '    if(!href)return suffix;\n' +
-        '    return href.replace(/\\/ui(?:\\?.*)?$/,"/"+suffix);\n' +
+        '    return href.replace(/\\/ui(\\?[^#]*)?(?:#.*)?$/,"/"+suffix+"$1");\n' +
         '  }\n' +
         '  function copyBox(el,label){\n' +
         '    if(!el)return;\n' +

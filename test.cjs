@@ -1639,7 +1639,12 @@ function runAll() {
             assert(arcSdp.indexOf('head') < 0, 'archive+sdp must not pipe to head (SIGPIPE risk)');
             assert(arcDefault.indexOf('sdp_alsa.ko') < 0, 'default archive must not include sdp_alsa.ko');
             assert(arcSdp.indexOf('sdp_alsa.ko') >= 0 && arcSdp.indexOf("awk 'NR==1") >= 0, 'sdp archive must use awk NR==1');
+            assert(arcDefault.indexOf('tar -czf') >= 0 && arcDefault.indexOf('|| { rm -f') >= 0, 'archive must fail-closed on tar error');
             assert(cleanCmd.indexOf(diag.BUNDLE_PATH) >= 0, 'cleanup must remove BUNDLE_PATH');
+
+            var hugeUtf8 = new Array(100000).join('ąęćłńóśźż');
+            var capped = diag.formatFullReport({ version: '1.5.0-beta.1', systemProbe: hugeUtf8 });
+            assert(Buffer.byteLength(capped, 'utf8') <= diag.MAX_REPORT_BYTES, 'formatFullReport must strictly cap UTF-8 byte length <= 256 KB');
 
             var parsed = diag.parseArchiveOutput('BYTES=12345\nSHA256=abcdef0123\nFILES= /usr/lib/libmmfplayer.so.0.1 /etc/mmfw_player.ini\n');
             assert.strictEqual(parsed.bytes, 12345);
@@ -1774,7 +1779,7 @@ function runAll() {
                         getElementById: function (id) { return mkEl(id); },
                         execCommand: function () { return true; }
                     },
-                    window: { location: { href: 'http://192.168.1.10:8080/p/audio-bridge/ui?token=abc123' } },
+                    window: { location: { href: 'http://192.168.1.10:8080/p/audio-bridge/ui?token=abc123#top' } },
                     fetch: function (url, opts) {
                         fetches.push({ url: url, opts: opts || {} });
                         if (url === 'diagnostics/report') {
@@ -1796,9 +1801,9 @@ function runAll() {
                     return new Promise(function (resolve) { setTimeout(resolve, 20); });
                 }).then(function () {
                     assert.strictEqual(els.diagBox.value, 'DIAG_OK');
-                    assert.strictEqual(els.diagUrl.value, 'http://192.168.1.10:8080/p/audio-bridge/diagnostics/report.txt');
-                    assert.strictEqual(els.bundleUrl.value, 'http://192.168.1.10:8080/p/audio-bridge/diagnostics/bundle');
-                    assert(els.bundleCurl.value.indexOf('curl -fLo tizen-audio-bins.tar.gz "http://192.168.1.10:8080/p/audio-bridge/diagnostics/bundle"') >= 0);
+                    assert.strictEqual(els.diagUrl.value, 'http://192.168.1.10:8080/p/audio-bridge/diagnostics/report.txt?token=abc123');
+                    assert.strictEqual(els.bundleUrl.value, 'http://192.168.1.10:8080/p/audio-bridge/diagnostics/bundle?token=abc123');
+                    assert(els.bundleCurl.value.indexOf('curl -fLo tizen-audio-bins.tar.gz "http://192.168.1.10:8080/p/audio-bridge/diagnostics/bundle?token=abc123"') >= 0);
                 });
             });
         });
