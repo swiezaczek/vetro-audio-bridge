@@ -1505,7 +1505,7 @@ public static class Program
         {
             ok = true,
             selfTest = "PASS",
-            version = "1.5.0-beta.1",
+            version = "1.5.0-beta.2",
             patches = patches.Count,
             regionBytes = Trampoline.REGION_LEN,
             hdrBytes = Trampoline.HDR_LEN,

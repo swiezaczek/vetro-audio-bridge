@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.5.0-beta.1 identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.5.0-beta.2 identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.5.0-beta.1');
+            assert.strictEqual(m.version, '1.5.0-beta.2');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
         });
@@ -141,7 +141,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.5.0-beta.1.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.5.0-beta.2.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
             assert(res.helperInfo && res.helperInfo.dllBytes > 8000, 'helper DLL too small');
@@ -1583,10 +1583,11 @@ function runAll() {
     });
 
     chain = chain.then(function () {
-        return test('Phase 5: stop() enforces < 4000 ms budget under stalled ctx.execute & helper writes parent.pid with >= 45 s grace', function () {
+        return test('Phase 5: stop() enforces 9000 ms budget under stalled ctx.execute & helper writes parent.pid with >= 45 s grace', function () {
             var tmpDir4 = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-phase5-'));
             var cmds = [];
             var stallCleanup = false;
+            var stallTimers = [];
             var plugin4 = pluginFactory({
                 id: 'audio-bridge',
                 name: 'Lossless Audio Bridge',
@@ -1599,8 +1600,8 @@ function runAll() {
                         return new Promise(function (resolve) {
                             var t = setTimeout(function () {
                                 resolve({ stdout: 'LATE\n', exit_code: 0 });
-                            }, 5000);
-                            if (t && typeof t.unref === 'function') t.unref();
+                            }, 11000);
+                            stallTimers.push(t);
                         });
                     }
                     if (cmd.indexOf('PP_MOUNTED=') >= 0) {
@@ -1621,8 +1622,12 @@ function runAll() {
                 stallCleanup = true;
                 var t0 = Date.now();
                 return plugin4.stop().then(function () {
+                    for (var si = 0; si < stallTimers.length; si++) clearTimeout(stallTimers[si]);
                     var elapsed = Date.now() - t0;
-                    assert(elapsed >= 3500 && elapsed < 4000, 'stop() must resolve within < 4000 ms budget (got ' + elapsed + ' ms)');
+                    assert(elapsed >= 8500 && elapsed < 10000, 'stop() must resolve within 9000 ms budget (got ' + elapsed + ' ms)');
+                }, function (err) {
+                    for (var si = 0; si < stallTimers.length; si++) clearTimeout(stallTimers[si]);
+                    throw err;
                 });
             });
         });
@@ -1650,7 +1655,7 @@ function runAll() {
             assert(cleanCmd.indexOf(diag.BUNDLE_PATH) >= 0, 'cleanup must remove BUNDLE_PATH');
 
             var hugeUtf8 = new Array(100000).join('ąęćłńóśźż');
-            var capped = diag.formatFullReport({ version: '1.5.0-beta.1', systemProbe: hugeUtf8 });
+            var capped = diag.formatFullReport({ version: '1.5.0-beta.2', systemProbe: hugeUtf8 });
             assert(Buffer.byteLength(capped, 'utf8') <= diag.MAX_REPORT_BYTES, 'formatFullReport must strictly cap UTF-8 byte length <= 256 KB');
 
             var parsed = diag.parseArchiveOutput('BYTES=12345\nSHA256=abcdef0123\nFILES= /usr/lib/libmmfplayer.so.0.1 /etc/mmfw_player.ini\n');
@@ -1759,7 +1764,7 @@ function runAll() {
                 assert.strictEqual(bGet.body.length, 8);
 
                 // Mock DOM UI verification for Cross-Tizen Support buttons & tokenized URLs
-                var html = ui.renderPage('1.5.0-beta.1');
+                var html = ui.renderPage('1.5.0-beta.2');
                 assert(html.indexOf('id="btnDiagReport"') >= 0, 'UI missing btnDiagReport');
                 assert(html.indexOf('id="btnDiagBundle"') >= 0, 'UI missing btnDiagBundle');
                 assert(html.indexOf('id="cfgIncludeSdpAlsa"') >= 0, 'UI missing cfgIncludeSdpAlsa');
@@ -1803,7 +1808,7 @@ function runAll() {
                 return new Promise(function (resolve) { setTimeout(resolve, 20); }).then(function () {
                     assert.strictEqual(els.cardSupport.className, 'card highlight', 'cardSupport must highlight in tv-dsp-only');
                     els.btnDiagReport.listeners.click();
-                    els.cfgIncludeSdpAlsa.checked = true;
+                    mkEl('cfgIncludeSdpAlsa').checked = true;
                     els.btnDiagBundle.listeners.click();
                     return new Promise(function (resolve) { setTimeout(resolve, 20); });
                 }).then(function () {
@@ -1830,7 +1835,7 @@ function runAll() {
             var cmds = [];
             var mgr = helperLib.createHelperManager({
                 pluginDir: __dirname,
-                exec: function (cmd) {
+                execute: function (cmd) {
                     cmds.push(cmd);
                     if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
                         return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });

@@ -2,6 +2,12 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.0-beta.2] - 2026-12-10
+
+### Fixed
+- **Crash-Free Live Reload, Disable & Upgrade During Active Playback**: Fixed `muse-server` `SIGSEGV` when disabling, upgrading, or reloading Audio Bridge mid-stream by passing exact `GST_PAD_PROBE_TYPE_BUFFER` (`0x10`) in `AttachProbe`, retiring active pad probes safely with `GST_PAD_PROBE_REMOVE` (`2`) via an 18-byte self-removing stub while `libgstmmpcmsink.so` is mapped, draining for `>= 220 ms` (`> CodeWaitMmpcm` `150 ms`), and verifying all `muse-server` threads are stopped (`/proc/<pid>/task/*/stat`) during atomic restore.
+- **Zero-Overhead `waiting-mmfplayer` Polling & Clean Stop Budget**: Added a lightweight `AreCoreMuseMapsReady` gate while waiting for `libmmfplayer.so` + `libgstffmpeg.so` to map after `muse-server` respawns (avoiding 4×/s capability/HAL probes while idle), skipped redundant `--restore-only` invocations via the `/tmp/vab.ok` clean-stop sentinel, and raised `STOP_BUDGET_MS` to `9000 ms` so live teardown completes cleanly without tripping `ExecStopPost`.
+
 ## [1.5.0-beta.1] - 2026-12-10
 
 ### Added

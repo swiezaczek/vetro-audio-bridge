@@ -1,6 +1,6 @@
 # Lossless Audio Bridge (`vetro-audio-bridge`)
 
-**System-wide lossless & cinema audio unlock, instant 0 ms live DSP, and 4K HDR10+ remux playback stability for Samsung Tizen TVs** — packaged as a 100% reversible, RAM-only [Vetro](https://github.com/andrearicci93/vetro) Shard (**`v1.5.0-beta.1`**).
+**System-wide lossless & cinema audio unlock, instant 0 ms live DSP, and 4K HDR10+ remux playback stability for Samsung Tizen TVs** — packaged as a 100% reversible, RAM-only [Vetro](https://github.com/andrearicci93/vetro) Shard (**`v1.5.0-beta.2`**).
 
 > *(Looking for the older standalone `v0.2.0-beta.2` engine? It is preserved on branches `legacy/dec1-0.2.0` and `beta`.)*
 
@@ -50,7 +50,7 @@ Additional live controls in the Web UI:
 - **External Audio (`eARC`, `ARC`, `Optical`, `Bluetooth`, `Q-Symphony`, `Wi-Fi`)**:
   - Automatically detects the active output and displays it in Control Center & Web UI.
   - **Standard Bitstream Pass-Through (`AC-3` / `E-AC-3` / `DD+ Atmos`)**: Preserved untouched — TV DSP Guard and software AC-3/E-AC-3 routing step aside automatically, and Control Center displays `Pass-Through · Bitstream`.
-  - **Lossless Audio over eARC (`TrueHD` / `DTS-HD MA` / `DTS:X` / `FLAC`)**: Delivered as lossless 24-bit 48 kHz **5.1 / 7.1 multichannel LPCM (`MCH PCM`)** with automatic **`eARC Bit-Exact`** (`0 dB`) bypass. Raw object-metadata bitstream passthrough (**TrueHD Atmos MAT 2.0 / DTS-HD HBR / DTS:X**) is **not** yet supported in `v1.5.0-beta.1`.
+  - **Lossless Audio over eARC (`TrueHD` / `DTS-HD MA` / `DTS:X` / `FLAC`)**: Delivered as lossless 24-bit 48 kHz **5.1 / 7.1 multichannel LPCM (`MCH PCM`)** with automatic **`eARC Bit-Exact`** (`0 dB`) bypass. Raw object-metadata bitstream passthrough (**TrueHD Atmos MAT 2.0 / DTS-HD HBR / DTS:X**) is **not** yet supported in `v1.5.0-beta.2`.
   - **Standard ARC (non-eARC) & Optical**: Hardware-limited to `2.0 PCM` — use **`Stereo 2.0 Downmix`** in the Web UI.
   - **`eARC DSP` Mode**: `Bit-Exact` *(default — bypasses TV calibration on soundbars/AVRs)*, `Keep DSP` *(keeps Dialog/Night without TV speaker gain)*, or `Off`.
 
@@ -70,7 +70,7 @@ Additional live controls in the Web UI:
 
 ## Installation & Quick Start
 
-1. Download **`audio-bridge-1.5.0-beta.1.vplugin`** from [Releases](https://github.com/swiezaczek/vetro-audio-bridge/releases/tag/v1.5.0-beta.1).
+1. Download **`audio-bridge-1.5.0-beta.2.vplugin`** from [Releases](https://github.com/swiezaczek/vetro-audio-bridge/releases/tag/v1.5.0-beta.2).
 2. Open **Vetro Dashboard** (`http://<TV-IP>:8099/`) → **Vetro Shards** → **Install from file** and select the `.vplugin` bundle.
 3. Enable **Lossless Audio Bridge**.
 4. Use the **Audio Bridge** card in Vetro **Control Center** for 1-click preset switching, or open the **Audio Bridge** tab in Vetro Dashboard for full controls, live telemetry, and diagnostics.
@@ -79,9 +79,9 @@ Additional live controls in the Web UI:
 
 ## Help Us Support Your TV! (Testing on Other Tizen Versions & Models)
 
-`v1.5.0-beta.1` is **verified end-to-end on Samsung `QE65S90CATXXH` (Tizen 9, `armv7l`)** and engineered to adapt across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
+`v1.5.0-beta.2` is **verified end-to-end on Samsung `QE65S90CATXXH` (Tizen 9, `armv7l`)** and engineered to adapt across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
 
-If you test `v1.5.0-beta.1` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
+If you test `v1.5.0-beta.2` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
 
 ### Step 1 (10 seconds — needed from EVERY tester)
 1. Open **Vetro Dashboard → Vetro Shards → Audio Bridge** and scroll to **Cross-Tizen Support & Diagnostics**.

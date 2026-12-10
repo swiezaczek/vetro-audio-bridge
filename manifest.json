@@ -1,7 +1,7 @@
 {
   "id": "audio-bridge",
   "name": "Lossless Audio Bridge",
-  "version": "1.5.0-beta.1",
+  "version": "1.5.0-beta.2",
   "apiVersion": 1,
   "permissions": ["exec"],
   "main": "index.js",
