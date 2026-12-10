@@ -48,8 +48,10 @@ Additional live controls in the Web UI:
   - **Safety Interlocks**: enforces an `AI + 3D` safety interlock, automatically disengages in **Game Mode** and **Standby** (stays active in **Picture Off**), and heals ALSA/AVOC state desyncs automatically.
 - **External Audio (`eARC`, `ARC`, `Optical`, `Bluetooth`, `Q-Symphony`, `Wi-Fi`)**:
   - Automatically detects the active output and displays it in Control Center & Web UI.
+  - **Standard Bitstream Pass-Through (`AC-3` / `E-AC-3` / `DD+ Atmos`)**: Preserved untouched — TV DSP Guard and software AC-3/E-AC-3 routing step aside automatically, and Control Center displays `Pass-Through · Bitstream`.
+  - **Lossless Audio over eARC (`TrueHD` / `DTS-HD MA` / `DTS:X` / `FLAC`)**: Delivered as lossless 24-bit 48 kHz **5.1 / 7.1 multichannel LPCM (`MCH PCM`)** with automatic **`eARC Bit-Exact`** (`0 dB`) bypass. Raw object-metadata bitstream passthrough (**TrueHD Atmos MAT 2.0 / DTS-HD HBR / DTS:X**) is **not** yet supported in `v1.5.0-beta.1`.
+  - **Standard ARC (non-eARC) & Optical**: Hardware-limited to `2.0 PCM` — use **`Stereo 2.0 Downmix`** in the Web UI.
   - **`eARC DSP` Mode**: `Bit-Exact` *(default — bypasses TV calibration on soundbars/AVRs)*, `Keep DSP` *(keeps Dialog/Night without TV speaker gain)*, or `Off`.
-  - **Pass-Through Respect**: When your TV is sending bitstream Pass-Through to an AVR/soundbar, Control Center automatically displays `Pass-Through · Bitstream` instead of interfering.
 
 ### 4. Smooth High-Bitrate 4K HDR10+ Remux Playback
 - **Full 64 MB Forward HTTP Read-Ahead**: Raises internal streaming queue limits to `64 MB` forward read-ahead (auto-capped to `32 MB` on memory-constrained TVs), eliminating read-ahead stalls and TCP zero-window pauses on 90–130 Mbps 4K remuxes.
@@ -88,6 +90,7 @@ If you test `v1.5.0-beta.1` on **any other Tizen version, firmware build, or TV 
    - **TV Model & Year** (e.g., `QN90B 2022`, `S95D 2024`, `CU8000 2023`, `M8 Smart Monitor`)
    - **Audio Setup** (TV speakers / eARC soundbar or AVR / standard ARC / Optical / Bluetooth)
    - **What happened**: Did `TrueHD` / `DTS-HD MA` / `DTS:X` play? Did live preset switching & Control Center work? Or did the Shard enter `tv-dsp-only` / `ota-blocked`?
+   - **If using an eARC soundbar / AVR**: Please also report whether lossless `5.1 / 7.1 MCH PCM` plays cleanly with Samsung TV's *Digital Output Audio Format* set to **`Pass-Through`** vs **`Auto`** (our test TV uses built-in speakers only, so physical eARC/AVR feedback is especially valuable!).
 
 ### Step 2 (Optional — ONLY if your TV enters `tv-dsp-only` or `ota-blocked`)
 If your TV runs an unrecognized firmware build, older Tizen (`6.0/6.5/7.0/8.0`), **Tizen 10**, or **`aarch64` (64-bit)**, the Shard intentionally stays in safe **`tv-dsp-only`** mode rather than guessing memory addresses.
