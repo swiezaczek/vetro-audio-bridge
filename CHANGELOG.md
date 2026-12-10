@@ -2,6 +2,20 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.0-beta.1] - 2026-12-10
+
+### Added
+- **Cross-Tizen `.NET Core 3.1` (`RollForward=Major`) & Breakthrough B Foundation**: Single-binary helper (`Compat.cs`) targeting `netcoreapp3.1` with forward compatibility on `.NET 6+`, paired with dynamic `ELF32`/`ELF64` & `/proc/<pid>/maps` inspection (`ElfInspector.cs`) and live `libavcodec` codec probing (`TrueHD`, `DCA`, `DCA-XLL`, `AC-3`, `E-AC-3`).
+- **`DeviceCapabilities` Auto-Mode Selection & Export Fingerprint UI**: Automatically selects `breakthrough-b`, `legacy-layer0a`, or fail-closed `tv-dsp-only`, exposes an **Export Fingerprint** diagnostics button in the UI, and caps `httpMaxRingBufferBytes` to `32 MiB` on memory-constrained devices (`cgroup <= 320 MiB` or `MemTotal < 2.5 GiB`).
+- **Atomic `SIGSTOP`-Bracketed Patching & Lifecycle Hardening**: Suspends `muse-server` during `/proc/<pid>/mem` writes with persistent `applied-plan.json` 1:1 rollback, enforces a `<4 s` `stop()` budget, adds `>=45 s` `parent.pid` grace + PID-reuse adoption, and stages `plusplayer_whitelist_conf.ini` via PID-1 mount namespace.
+
+### Fixed
+- **Full 64 MB `queue2` forward read-ahead for 4K HDR10+ Remuxes**: `CodeIni` now sets both `http_max_ring_buffer_size` (`+0x2668`) and `http_max_size_bytes` (`+0x2678`) to `HttpMaxRingBufferBytes`, and 6 hardcoded `libmmfplayer.so` `5 MB` / `15 MB` queue2 caps are raised to `64 MB`, eliminating `TCPToZeroWindowAdv` (`rwnd=0`) read-ahead stalls.
+- **RT priority for HTTP streaming threads**: `OutputDetector.BoostHttpStreamingThreads()` promotes `mmhttpsrc_task` and `http_streaming_` to `SCHED_RR rtprio 36` (above `ffdemux_matrosk` / `multiqueue-src` at `rtprio 35`, with `nice -10` fallback), preventing CFS starvation during high-bitrate remux spikes.
+- **60 ms `DEC0` audio cushion without dropping late frames**: `fastRenderingMs` now defaults to `60 ms` (`ts-offset = -60 ms`), while all 3 `gst_base_sink_set_max_lateness` call sites in `libgstmmpcmsink.so` are NOPped so stock unlimited `max-lateness = -1` is preserved.
+- **Prevented secondary audio tracks from overwriting live `swChannels`**: NOPped the build-time `*swChPtr` store in `Code3BHelper` so only the active stream's probe updates `swChannels`.
+- **Idle daemon & ALSA CPU optimizations**: Cached `NativeAlsa` `numid`s, added `AlsaWakeCoalescer` (10x fewer kernel `[ALSA-CTRL]` writes), O(1) sink FD checks, `File.ReadLines` on `/proc/<pid>/maps`, and a 5 s fallback gate in `mmpcm-watch` when `inotify` is active (`0.0%` idle CPU).
+
 ## [1.1.0-beta.1] - 2026-12-10
 
 ### Added
