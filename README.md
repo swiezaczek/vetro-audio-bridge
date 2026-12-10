@@ -95,18 +95,48 @@ If you test `v1.5.0-beta.1` on **any other Tizen version, firmware build, or TV 
 ### Step 2 (Optional — ONLY if your TV enters `tv-dsp-only` or `ota-blocked`)
 If your TV runs an unrecognized firmware build, older Tizen (`6.0/6.5/7.0/8.0`), **Tizen 10**, or **`aarch64` (64-bit)**, the Shard intentionally stays in safe **`tv-dsp-only`** mode rather than guessing memory addresses.
 
-To help us add verified native support for your firmware/model, please also include the output of this **100% read-only** diagnostic command (contains no personal data):
+To help us add verified native support for your firmware/model, please also include the output of this **100% read-only** diagnostic command (BusyBox-safe, contains no personal data):
 
 ```sh
 uname -m
 cat /etc/tizen-release
-ls -la /usr/lib*/libmmfplayer.so* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so /usr/local/lib*/libavcodec.so* /usr/lib*/libavcodec.so* 2>/dev/null
-sha256sum /usr/lib*/libmmfplayer.so.0* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so 2>/dev/null
-amixer -c 0 controls 2>/dev/null | grep -iE 'main out|earc|arc|spdif|pass through|dnse|dec0|dec1|speaker'
+grep '^MemTotal:' /proc/meminfo 2>/dev/null
+systemctl cat muse-server.service 2>/dev/null | grep -iE 'ExecStart|Memory|User|Smack'
+MPID=$(pidof muse-server 2>/dev/null | awk '{print $1}'); [ -n "$MPID" ] && grep -E 'libmmfplayer|libgstffmpeg|libgstmmpcmsink|libavcodec|libgstreamer' /proc/$MPID/maps 2>/dev/null
+ls -la /usr/share/dotnet/shared/Microsoft.NETCore.App/ /etc/mmfw_player.ini /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini /etc/plusplayer_whitelist_conf.ini /usr/etc/plusplayer_whitelist_conf.ini /etc/multimedia/plusplayer_whitelist_conf.ini /hal/etc/multimedia/plusplayer_whitelist_conf.ini /usr/share/wrt/app/src/runtime.js 2>/dev/null
+sha256sum /usr/lib*/libmmfplayer.so.0.* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so 2>/dev/null
+gst-inspect-1.0 2>/dev/null | grep -iE 'ffdec_(truehd|dca|ac3|eac3)|avdec_(truehd|dca|ac3|eac3)|mmpcm|mmpure|alsasink|rglimiter|audioconvert'
+cat /proc/asound/cards 2>/dev/null
+for c in 0 1 2 3; do amixer -c $c controls 2>/dev/null | grep -iE 'main out|earc|arc|spdif|pass through|dnse|dec0|dec1|speaker|symphony|atmos|sound mode' | sed "s/^/c$c: /"; done
+vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null || buxton2ctl get system file/private/sound/feature/SpeakerSelection 2>/dev/null
 busctl introspect org.tizen.tv.avoc /org/tizen/tv/avoc 2>/dev/null | grep -E 'SoundMode|AutoVolume|AiAudio|7band|Earc|GameMode|Nordig'
 ```
 
 *(For `aarch64` models, sharing the fingerprint + the output above tells us which codecs, GStreamer plugins, ALSA controls, and AVOC APIs your model ships with so we can build verified 64-bit support.)*
+
+### Step 3 (Optional — Fast-Track Native Unlock for Your Firmware / Model)
+If your TV entered **`tv-dsp-only`** or **`ota-blocked`** (for example, newer SoCs like **RoseM / S95H**, older Tizen `6.0–8.0`, **Tizen 10**, or **`aarch64`**) and you want us to add verified native lossless unlock for your exact firmware without guessing memory offsets, you can package the stock read-only media libraries + tiny config files (~1–15 MB depending on Tizen version, zero personal data, BusyBox-safe):
+
+```sh
+FILES=""
+for f in \
+  /usr/lib*/libmmfplayer.so.0.* \
+  /usr/lib*/gstreamer-1.0/libgstffmpeg.so \
+  /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so \
+  /etc/mmfw_player.ini \
+  /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini \
+  /etc/plusplayer_whitelist_conf.ini \
+  /usr/etc/plusplayer_whitelist_conf.ini \
+  /etc/multimedia/plusplayer_whitelist_conf.ini \
+  /hal/etc/multimedia/plusplayer_whitelist_conf.ini \
+  /usr/share/wrt/app/src/runtime.js; do
+  [ -f "$f" ] && FILES="$FILES $f"
+done
+tar -czf /tmp/tizen-audio-bins.tar.gz $FILES
+ls -lh /tmp/tizen-audio-bins.tar.gz
+```
+
+Attach `/tmp/tizen-audio-bins.tar.gz` (or a download link) to your GitHub Issue alongside your **`Export Fingerprint`** — those files give us everything needed to verify and unlock your TV family safely. *(eARC AVR/soundbar owners interested in helping with future Dolby TrueHD Atmos `MAT 2.0` bitstream research can also optionally mention their `sdp_alsa.ko` path.)*
 
 ---
 
