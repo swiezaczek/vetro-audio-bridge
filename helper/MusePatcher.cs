@@ -1146,8 +1146,12 @@ public static unsafe class MusePatcher
         var mmfMap = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, "libmmfplayer.so") && m.IsExec);
         if (mmfMap == null)
         {
+            bool mmfOnDisk = File.Exists("/usr/lib/libmmfplayer.so.0.0.0")
+                || File.Exists("/usr/lib/libmmfplayer.so.0")
+                || File.Exists("/usr/lib64/libmmfplayer.so.0.0.0")
+                || File.Exists("/usr/lib64/libmmfplayer.so.0");
             caps.PatchMode = "tv-dsp-only";
-            caps.FailClosedReason = "libmmfplayer-not-mapped";
+            caps.FailClosedReason = mmfOnDisk ? "libmmfplayer-not-mapped" : "libmmfplayer-absent";
             caps.PopulateHalCapabilities();
             return caps;
         }

@@ -2368,20 +2368,42 @@ public static class Program
                     lock (stateLock) { deviceCaps = probedCaps; }
                     if (probedCaps.PatchMode == "tv-dsp-only")
                     {
+                        bool transientNotMapped = string.Equals(probedCaps.FailClosedReason, "libmmfplayer-not-mapped", StringComparison.Ordinal);
                         lock (stateLock)
                         {
-                            patchedPid = curMusePid;
-                            patchedMuseStart = curMuseStart;
-                            corePatched = false;
-                            mmpcmPatched = false;
-                            otaBlocked = false;
-                            state = "tv-dsp-only";
-                            lastMsg = $"tv-dsp-only ({probedCaps.Arch}: {probedCaps.FailClosedReason})";
-                            lastCfgFp = cfgSnap.Fingerprint();
-                            lastOutFp = outSnap.Fingerprint();
-                            lastTelFp = outSnap.TelemetryFingerprint();
-                            Console.WriteLine($"[audio-bridge] fail-closed tv-dsp-only pid={curMusePid}: {lastMsg}");
-                            WriteStatusUnlocked();
+                            if (transientNotMapped)
+                            {
+                                // Transient cold-respawn race: muse-server has not mapped libmmfplayer.so yet.
+                                // Do NOT latch patchedPid so the watcher retries on the next tick!
+                                bool changed = state != "waiting-mmfplayer";
+                                patchedPid = 0;
+                                patchedMuseStart = -1;
+                                corePatched = false;
+                                mmpcmPatched = false;
+                                otaBlocked = false;
+                                state = "waiting-mmfplayer";
+                                lastMsg = $"waiting for libmmfplayer.so to map in muse-server pid={curMusePid}";
+                                if (changed)
+                                {
+                                    Console.WriteLine($"[audio-bridge] {lastMsg}");
+                                    WriteStatusUnlocked();
+                                }
+                            }
+                            else
+                            {
+                                patchedPid = curMusePid;
+                                patchedMuseStart = curMuseStart;
+                                corePatched = false;
+                                mmpcmPatched = false;
+                                otaBlocked = false;
+                                state = "tv-dsp-only";
+                                lastMsg = $"tv-dsp-only ({probedCaps.Arch}: {probedCaps.FailClosedReason})";
+                                lastCfgFp = cfgSnap.Fingerprint();
+                                lastOutFp = outSnap.Fingerprint();
+                                lastTelFp = outSnap.TelemetryFingerprint();
+                                Console.WriteLine($"[audio-bridge] fail-closed tv-dsp-only pid={curMusePid}: {lastMsg}");
+                                WriteStatusUnlocked();
+                            }
                         }
                     }
                     else
