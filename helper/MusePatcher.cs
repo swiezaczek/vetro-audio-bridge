@@ -487,6 +487,37 @@ public static unsafe class MusePatcher
 
             bool alreadyAllPatched = regionIsOurs && patchedCount == activeCount && stockCount == 0;
 
+            // #4 Atomic Rollback: persist applied-plan.json BEFORE writing any instruction patches
+            bool hasInstructionWrites = false;
+            for (int i = 0; i < patches.Count; i++)
+            {
+                if (!skipPatch[i] && needsWrite[i]) { hasInstructionWrites = true; break; }
+            }
+            if (hasInstructionWrites || !HasAppliedPlanForPid(musePid))
+            {
+                var appliedPlan = new AppliedPlan
+                {
+                    Pid = musePid,
+                    StartTime = ReadProcessStartTime(musePid),
+                    PatchMode = "breakthrough-b",
+                    Entries = new List<AppliedPatchEntry>()
+                };
+                for (int i = 0; i < patches.Count; i++)
+                {
+                    if (skipPatch[i]) continue;
+                    var p = patches[i];
+                    uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
+                                  : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : mmfBase);
+                    appliedPlan.Entries.Add(new AppliedPatchEntry
+                    {
+                        Label = p.Label,
+                        Address = (ulong)(baseAddr + p.FileOffset),
+                        OriginalHex = Compat.ToHexString(p.Expected)
+                    });
+                }
+                SaveAppliedPlan(appliedPlan);
+            }
+
             // 3. Safe apply order:
             //    - If all trampoline stubs are already installed (watcher restart/reattach), ONLY refresh HDR via 3-step seqlock
             //      so we never rewrite live executing instructions on SMP ARMv7.
@@ -508,30 +539,48 @@ public static unsafe class MusePatcher
             {
                 if (!WriteMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, Trampoline.MmpcmCave))
                 {
-                    try { RestoreToStock(musePid); } catch { }
+                    try { RestoreToStockUnlocked(musePid); } catch { }
                     return new PatchApplyResult(false, false, musePid, 0, false, false, "write-mmpcm-cave-failed");
                 }
             }
 
             int applied = 0;
-            for (int i = 0; i < patches.Count; i++)
+            string? failedLabel = null;
+            uint localMmfBase = mmfBase;
+            bool patchOk = !hasInstructionWrites
+                ? true
+                : RunUnderSigStopBracket(musePid, () =>
+                {
+                    for (int i = 0; i < patches.Count; i++)
+                    {
+                        if (skipPatch[i]) continue;
+                        var p = patches[i];
+                        if (!needsWrite[i])
+                        {
+                            applied++;
+                            continue;
+                        }
+                        uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
+                                      : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : localMmfBase);
+                        if (!WriteMem(fd, baseAddr + p.FileOffset, p.Replacement))
+                        {
+                            failedLabel = p.Label;
+                            return false;
+                        }
+                        applied++;
+                    }
+                    return true;
+                });
+
+            if (!hasInstructionWrites)
             {
-                if (skipPatch[i]) continue;
-                var p = patches[i];
-                if (!needsWrite[i])
-                {
-                    applied++;
-                    continue;
-                }
-                uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
-                              : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : mmfBase);
-                if (!WriteMem(fd, baseAddr + p.FileOffset, p.Replacement))
-                {
-                    // Best-effort rollback on partial failure so muse-server is never left half-patched
-                    try { RestoreToStock(musePid); } catch { }
-                    return new PatchApplyResult(false, false, musePid, applied, false, false, $"write-fail:{p.Label}");
-                }
-                applied++;
+                applied = activeCount;
+            }
+            if (!patchOk)
+            {
+                // Best-effort rollback on partial failure so muse-server is never left half-patched
+                try { RestoreToStockUnlocked(musePid); } catch { }
+                return new PatchApplyResult(false, false, musePid, applied, false, false, $"write-fail:{failedLabel ?? "unknown"}");
             }
 
             bool mmpcmPatched = mmpcmMap != null;
@@ -729,13 +778,53 @@ public static unsafe class MusePatcher
     private static PatchRestoreResult RestoreToStockUnlocked(int musePid)
     {
         if (musePid <= 1)
+        {
+            ClearAppliedPlan();
             return new PatchRestoreResult(true, 0, 0, 0, "muse-server-not-running");
+        }
+
+        var savedPlan = LoadAppliedPlan();
+        bool savedPlanValid = savedPlan != null &&
+            savedPlan.Pid == musePid &&
+            (savedPlan.StartTime <= 0 || savedPlan.StartTime == ReadProcessStartTime(musePid)) &&
+            savedPlan.Entries != null &&
+            savedPlan.Entries.Count > 0;
 
         var mmfMap   = FindRxpMapping(musePid, "libmmfplayer.so.0.0.0");
         var ffMap    = FindRxpMapping(musePid, "libgstffmpeg.so");
         var mmpcmMap = FindRxpMapping(musePid, "libgstmmpcmsink.so");
         if (mmfMap == null || ffMap == null)
+        {
+            if (savedPlanValid && savedPlan != null)
+            {
+                int fbFd = open($"/proc/{musePid}/mem", O_RDWR);
+                if (fbFd >= 0)
+                {
+                    try
+                    {
+                        int fbOk = 0;
+                        RunUnderSigStopBracket(musePid, () =>
+                        {
+                            for (int i = savedPlan.Entries.Count - 1; i >= 0; i--)
+                            {
+                                var e = savedPlan.Entries[i];
+                                byte[] orig = Compat.FromHexString(e.OriginalHex);
+                                if (orig.Length == 0) continue;
+                                if (WriteMem(fbFd, (uint)e.Address, orig))
+                                    fbOk++;
+                            }
+                            return true;
+                        });
+                        if (fbOk == savedPlan.Entries.Count)
+                            ClearAppliedPlan();
+                        return new PatchRestoreResult(fbOk == savedPlan.Entries.Count, musePid, fbOk, savedPlan.Entries.Count,
+                            fbOk == savedPlan.Entries.Count ? "restored-from-applied-plan" : $"partial-applied-plan-restore:{fbOk}/{savedPlan.Entries.Count}");
+                    }
+                    finally { close(fbFd); }
+                }
+            }
             return new PatchRestoreResult(false, musePid, 0, 0, "muse-maps-missing");
+        }
 
         uint mmfBase   = mmfMap.Start - mmfMap.FileOffset;
         uint ffBase    = ffMap.Start  - ffMap.FileOffset;
@@ -752,29 +841,33 @@ public static unsafe class MusePatcher
         try
         {
             int ok = 0;
-            // Restore in REVERSE order: unhook mmpcm & trampoline branch hooks FIRST, then restore core patches.
+            // Restore in REVERSE order under SIGSTOP/SIGCONT bracket: unhook mmpcm & trampoline branch hooks FIRST, then restore core patches.
             // Skip WriteMem when memory already matches stock (avoids dirtying clean pages with COW).
-            for (int i = patches.Count - 1; i >= 0; i--)
+            RunUnderSigStopBracket(musePid, () =>
             {
-                var p = patches[i];
-                if (p.TargetLib == Trampoline.LIB_MMPCM && mmpcmMap == null)
-                    continue;
-                uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
-                              : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : mmfBase);
-                byte[] stock = ReadDiskBytes(p.TargetLib, p.FileOffset, p.Expected.Length) ?? p.Expected;
-                byte[] cur = new byte[stock.Length];
-                if (ReadMem(fd, baseAddr + p.FileOffset, cur) && cur.SequenceEqual(stock))
+                for (int i = patches.Count - 1; i >= 0; i--)
                 {
-                    ok++;
-                    continue;
-                }
-                if (WriteMem(fd, baseAddr + p.FileOffset, stock))
-                {
-                    byte[] rb = new byte[stock.Length];
-                    if (ReadMem(fd, baseAddr + p.FileOffset, rb) && rb.SequenceEqual(stock))
+                    var p = patches[i];
+                    if (p.TargetLib == Trampoline.LIB_MMPCM && mmpcmMap == null)
+                        continue;
+                    uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
+                                  : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : mmfBase);
+                    byte[] stock = ReadDiskBytes(p.TargetLib, p.FileOffset, p.Expected.Length) ?? p.Expected;
+                    byte[] cur = new byte[stock.Length];
+                    if (ReadMem(fd, baseAddr + p.FileOffset, cur) && cur.SequenceEqual(stock))
+                    {
                         ok++;
+                        continue;
+                    }
+                    if (WriteMem(fd, baseAddr + p.FileOffset, stock))
+                    {
+                        byte[] rb = new byte[stock.Length];
+                        if (ReadMem(fd, baseAddr + p.FileOffset, rb) && rb.SequenceEqual(stock))
+                            ok++;
+                    }
                 }
-            }
+                return true;
+            });
 
             // Brief drain before zeroing trampoline & mmpcm cave regions
             Thread.Sleep(50);
@@ -823,6 +916,9 @@ public static unsafe class MusePatcher
                         ok++;
                 }
             }
+
+            if (ok == total)
+                ClearAppliedPlan();
 
             return new PatchRestoreResult(ok == total, musePid, ok, total,
                 ok == total ? "restored-100%-verified" : $"partial-restore:{ok}/{total}");

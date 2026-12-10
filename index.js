@@ -9,8 +9,10 @@ var ppWhitelist = require('./pp-whitelist.js');
 var wrtProfile = require('./wrt-profile.js');
 var ui = require('./ui.js');
 
-var VERSION = '1.1.0-beta.1';
+var VERSION = '1.5.0-beta.1';
 var MAX_BODY = 16384;
+var STOP_BUDGET_MS = 3800;
+var PARENT_GRACE_SEC = 45;
 
 function readJsonBody(req, maxBytes) {
     return new Promise(function (resolve, reject) {
@@ -358,7 +360,7 @@ module.exports = function (ctx) {
                     lastHelperStatus = st;
                     if (running && st.unitState !== 'active') {
                         watcherRestarted = true;
-                        return helper.startWatcher(next);
+                        return helper.startWatcher(next, { parentGraceSec: PARENT_GRACE_SEC });
                     }
                     return helper.writeHelperConfig(next);
                 }).then(function () {
@@ -422,7 +424,7 @@ module.exports = function (ctx) {
         var cfg = getConfig();
         var p;
         if (cfg.enabled) {
-            p = helper.startWatcher(cfg).then(function () {
+            p = helper.startWatcher(cfg, { parentGraceSec: PARENT_GRACE_SEC }).then(function () {
                 return syncHttpRouting(Boolean(cfg.routeHttpToMuse));
             });
         } else {
@@ -483,7 +485,7 @@ module.exports = function (ctx) {
                 var step = Promise.resolve();
                 if (needsWatcher) {
                     if (cfg.enabled) {
-                        step = step.then(function () { return helper.startWatcher(cfg); });
+                        step = step.then(function () { return helper.startWatcher(cfg, { parentGraceSec: PARENT_GRACE_SEC }); });
                     } else {
                         step = step.then(function () { return helper.stopUnitOnly().catch(function () {}); })
                             .then(function () { return helper.restoreNow().catch(function () {}); });
@@ -509,8 +511,8 @@ module.exports = function (ctx) {
     function stop() {
         return serial(function () {
             running = false;
-            log('stopping Lossless Audio Bridge — restoring stock...');
-            return syncWrtProfile(false).catch(function (e) {
+            log('stopping Lossless Audio Bridge — restoring stock (budget ' + STOP_BUDGET_MS + 'ms)...');
+            var cleanup = syncWrtProfile(false).catch(function (e) {
                 log('wrt unmount error: ' + (e && e.message || e));
             }).then(function () {
                 return syncHttpRouting(false).catch(function (e) {
@@ -524,6 +526,28 @@ module.exports = function (ctx) {
             }, function (err) {
                 lastError = String(err && err.message || err);
                 log('stop error: ' + lastError);
+            });
+
+            return new Promise(function (resolve) {
+                var settled = false;
+                var timer = setTimeout(function () {
+                    if (settled) return;
+                    settled = true;
+                    log('stop budget (' + STOP_BUDGET_MS + 'ms) reached — returning cleanly');
+                    resolve();
+                }, STOP_BUDGET_MS);
+                if (timer && typeof timer.unref === 'function') timer.unref();
+                cleanup.then(function () {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve();
+                }, function () {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve();
+                });
             });
         });
     }

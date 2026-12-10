@@ -9,6 +9,8 @@ var DLL_PATH = WORK_DIR + '/audio-bridge.dll';
 var RUNTIME_CFG_PATH = WORK_DIR + '/audio-bridge.runtimeconfig.json';
 var HELPER_CFG_PATH = WORK_DIR + '/config.json';
 var STATUS_PATH = WORK_DIR + '/status.json';
+var PARENT_PID_PATH = WORK_DIR + '/parent.pid';
+var DEFAULT_PARENT_GRACE_SEC = 45;
 var UNIT_NAME = 'vetro-audio-bridge';
 var LEGACY_UNIT_NAME = 'vetro-native-audio';
 var DOTNET_BIN = '/usr/bin/dotnet';
@@ -167,8 +169,11 @@ function createHelperManager(opts) {
             eac3DialogBoost: cfg.eac3DialogBoost === true
         });
         var b64 = toBuf(json, 'utf8').toString('base64');
+        var ppid = process.pid;
+        var pstart = readParentStartTicks(ppid);
         var cmd = 'set -e; mkdir -p ' + WORK_DIR + '; chmod 0755 ' + WORK_DIR + '; ' +
             'chsmack -a "_" ' + WORK_DIR + ' >/dev/null 2>&1 || true; ' +
+            'printf %s ' + shellQuote(String(ppid) + ' ' + String(pstart)) + ' > ' + PARENT_PID_PATH + '; ' +
             'printf %s ' + shellQuote(b64) +
             ' | base64 -d > ' + HELPER_CFG_PATH + '.tmp && chmod 0644 ' + HELPER_CFG_PATH + '.tmp && (chsmack -a _ ' + HELPER_CFG_PATH + '.tmp 2>/dev/null || true) && mv -f ' + HELPER_CFG_PATH + '.tmp ' + HELPER_CFG_PATH;
         return execChecked(cmd, 5000, 'writeHelperConfig');
@@ -186,7 +191,9 @@ function createHelperManager(opts) {
         return execChecked(cmd, 12000, 'stopUnitOnly');
     }
 
-    function startWatcher(cfg) {
+    function startWatcher(cfg, startOpts) {
+        startOpts = startOpts || {};
+        var graceSec = Math.max(DEFAULT_PARENT_GRACE_SEC, parseInt(startOpts.parentGraceSec, 10) || DEFAULT_PARENT_GRACE_SEC);
         return extractBinary().then(function () {
             return writeHelperConfig(cfg);
         }).then(function () {
@@ -214,6 +221,9 @@ function createHelperManager(opts) {
                 '--parent-pid', String(ppid),
                 '--parent-start', String(pstart)
             ];
+            if (graceSec !== DEFAULT_PARENT_GRACE_SEC) {
+                args.push('--parent-grace-sec', String(graceSec));
+            }
             var cmdParts = [];
             for (var i = 0; i < args.length; i++) {
                 var a = String(args[i]);
@@ -221,7 +231,7 @@ function createHelperManager(opts) {
             }
             var cmd = 'rm -f ' + STATUS_PATH + '; ' + cmdParts.join(' ');
             return execChecked(cmd, 12000, 'startWatcher').then(function (r) {
-                log('watcher started: ' + UNIT_NAME);
+                log('watcher started: ' + UNIT_NAME + ' (parentGrace=' + graceSec + 's)');
                 return r;
             });
         });
@@ -289,6 +299,8 @@ function createHelperManager(opts) {
         WORK_DIR: WORK_DIR,
         DLL_PATH: DLL_PATH,
         STATUS_PATH: STATUS_PATH,
+        PARENT_PID_PATH: PARENT_PID_PATH,
+        DEFAULT_PARENT_GRACE_SEC: DEFAULT_PARENT_GRACE_SEC,
         UNIT_NAME: UNIT_NAME,
         LEGACY_UNIT_NAME: LEGACY_UNIT_NAME,
         extractBinary: extractBinary,

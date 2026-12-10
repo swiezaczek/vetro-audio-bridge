@@ -1663,6 +1663,8 @@ public static class Program
     {
         int parentPid = 0;
         long parentStart = -1;
+        int parentGraceSec = 45;
+        string parentPidPath = "/tmp/vetro-audio-bridge/parent.pid";
         string configPath = "/tmp/vetro-audio-bridge/config.json";
         string statusPath = "/tmp/vetro-audio-bridge/status.json";
 
@@ -1670,9 +1672,12 @@ public static class Program
         {
             if (args[i] == "--parent-pid" && int.TryParse(args[i + 1], out int pp)) { parentPid = pp; i++; }
             else if (args[i] == "--parent-start" && long.TryParse(args[i + 1], out long ps)) { parentStart = ps; i++; }
+            else if (args[i] == "--parent-grace-sec" && int.TryParse(args[i + 1], out int pg)) { parentGraceSec = Math.Max(45, pg); i++; }
+            else if (args[i] == "--parent-pid-file") { parentPidPath = args[i + 1]; i++; }
             else if (args[i] == "--config") { configPath = args[i + 1]; i++; }
             else if (args[i] == "--status") { statusPath = args[i + 1]; i++; }
         }
+        DateTime? parentGoneSinceUtc = null;
 
         using var stopCts = new CancellationTokenSource();
         using var teardownDone = new ManualResetEventSlim(false);
@@ -1949,14 +1954,48 @@ public static class Program
         {
             while (!stopCts.IsCancellationRequested)
             {
-                // 1. Parent vetrotvapp.svc liveness check (every 250 ms)
+                // 1. Parent vetrotvapp.svc liveness check (every 250 ms) with >= 45 s Tizen 10 restart grace period
                 if (parentPid > 1)
                 {
                     long curStart = MusePatcher.ReadProcessStartTime(parentPid);
-                    if (curStart <= 0 || (parentStart > 0 && curStart != parentStart))
+                    bool parentAlive = curStart > 0 && (parentStart <= 0 || curStart == parentStart);
+                    if (parentAlive)
                     {
-                        RequestStop($"parent-exited(pid={parentPid})");
-                        break;
+                        parentGoneSinceUtc = null;
+                    }
+                    else
+                    {
+                        // Check if Vetro restarted and refreshed parent.pid within the grace window
+                        bool adopted = false;
+                        try
+                        {
+                            if (File.Exists(parentPidPath))
+                            {
+                                string[] parts = File.ReadAllText(parentPidPath).Trim().Split(new[] { ' ', ':', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
+                                if (parts.Length >= 1 && int.TryParse(parts[0], out int newPid) && newPid > 1 && newPid != parentPid)
+                                {
+                                    long newStart = MusePatcher.ReadProcessStartTime(newPid);
+                                    if (newStart > 0)
+                                    {
+                                        parentPid = newPid;
+                                        parentStart = newStart;
+                                        parentGoneSinceUtc = null;
+                                        adopted = true;
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+
+                        if (!adopted)
+                        {
+                            parentGoneSinceUtc ??= DateTime.UtcNow;
+                            if ((DateTime.UtcNow - parentGoneSinceUtc.Value).TotalSeconds >= parentGraceSec)
+                            {
+                                RequestStop($"parent-exited(pid={parentPid},grace={parentGraceSec}s)");
+                                break;
+                            }
+                        }
                     }
                 }
 
