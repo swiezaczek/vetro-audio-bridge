@@ -784,18 +784,19 @@ public static unsafe class MusePatcher
         }
 
         var savedPlan = LoadAppliedPlan();
+        var savedEntries = savedPlan?.Entries;
         bool savedPlanValid = savedPlan != null &&
             savedPlan.Pid == musePid &&
             (savedPlan.StartTime <= 0 || savedPlan.StartTime == ReadProcessStartTime(musePid)) &&
-            savedPlan.Entries != null &&
-            savedPlan.Entries.Count > 0;
+            savedEntries != null &&
+            savedEntries.Count > 0;
 
         var mmfMap   = FindRxpMapping(musePid, "libmmfplayer.so.0.0.0");
         var ffMap    = FindRxpMapping(musePid, "libgstffmpeg.so");
         var mmpcmMap = FindRxpMapping(musePid, "libgstmmpcmsink.so");
         if (mmfMap == null || ffMap == null)
         {
-            if (savedPlanValid && savedPlan != null)
+            if (savedPlanValid && savedEntries != null)
             {
                 int fbFd = open($"/proc/{musePid}/mem", O_RDWR);
                 if (fbFd >= 0)
@@ -805,9 +806,9 @@ public static unsafe class MusePatcher
                         int fbOk = 0;
                         RunUnderSigStopBracket(musePid, () =>
                         {
-                            for (int i = savedPlan.Entries.Count - 1; i >= 0; i--)
+                            for (int i = savedEntries.Count - 1; i >= 0; i--)
                             {
-                                var e = savedPlan.Entries[i];
+                                var e = savedEntries[i];
                                 byte[] orig = Compat.FromHexString(e.OriginalHex);
                                 if (orig.Length == 0) continue;
                                 if (WriteMem(fbFd, (uint)e.Address, orig))
@@ -815,10 +816,10 @@ public static unsafe class MusePatcher
                             }
                             return true;
                         });
-                        if (fbOk == savedPlan.Entries.Count)
+                        if (fbOk == savedEntries.Count)
                             ClearAppliedPlan();
-                        return new PatchRestoreResult(fbOk == savedPlan.Entries.Count, musePid, fbOk, savedPlan.Entries.Count,
-                            fbOk == savedPlan.Entries.Count ? "restored-from-applied-plan" : $"partial-applied-plan-restore:{fbOk}/{savedPlan.Entries.Count}");
+                        return new PatchRestoreResult(fbOk == savedEntries.Count, musePid, fbOk, savedEntries.Count,
+                            fbOk == savedEntries.Count ? "restored-from-applied-plan" : $"partial-applied-plan-restore:{fbOk}/{savedEntries.Count}");
                     }
                     finally { close(fbFd); }
                 }

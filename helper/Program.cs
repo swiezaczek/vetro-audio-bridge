@@ -1972,10 +1972,10 @@ public static class Program
                             if (File.Exists(parentPidPath))
                             {
                                 string[] parts = File.ReadAllText(parentPidPath).Trim().Split(new[] { ' ', ':', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
-                                if (parts.Length >= 1 && int.TryParse(parts[0], out int newPid) && newPid > 1 && newPid != parentPid)
+                                if (parts.Length >= 1 && int.TryParse(parts[0], out int newPid) && newPid > 1)
                                 {
                                     long newStart = MusePatcher.ReadProcessStartTime(newPid);
-                                    if (newStart > 0)
+                                    if (newStart > 0 && (newPid != parentPid || (parentStart > 0 && newStart != parentStart)))
                                     {
                                         parentPid = newPid;
                                         parentStart = newStart;

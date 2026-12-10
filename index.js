@@ -509,10 +509,10 @@ module.exports = function (ctx) {
     }
 
     function stop() {
-        return serial(function () {
-            running = false;
+        running = false;
+        var cleanup = serial(function () {
             log('stopping Lossless Audio Bridge — restoring stock (budget ' + STOP_BUDGET_MS + 'ms)...');
-            var cleanup = syncWrtProfile(false).catch(function (e) {
+            return syncWrtProfile(false).catch(function (e) {
                 log('wrt unmount error: ' + (e && e.message || e));
             }).then(function () {
                 return syncHttpRouting(false).catch(function (e) {
@@ -527,27 +527,27 @@ module.exports = function (ctx) {
                 lastError = String(err && err.message || err);
                 log('stop error: ' + lastError);
             });
+        });
 
-            return new Promise(function (resolve) {
-                var settled = false;
-                var timer = setTimeout(function () {
-                    if (settled) return;
-                    settled = true;
-                    log('stop budget (' + STOP_BUDGET_MS + 'ms) reached — returning cleanly');
-                    resolve();
-                }, STOP_BUDGET_MS);
-                if (timer && typeof timer.unref === 'function') timer.unref();
-                cleanup.then(function () {
-                    if (settled) return;
-                    settled = true;
-                    clearTimeout(timer);
-                    resolve();
-                }, function () {
-                    if (settled) return;
-                    settled = true;
-                    clearTimeout(timer);
-                    resolve();
-                });
+        return new Promise(function (resolve) {
+            var settled = false;
+            var timer = setTimeout(function () {
+                if (settled) return;
+                settled = true;
+                log('stop budget (' + STOP_BUDGET_MS + 'ms) reached — returning cleanly');
+                resolve();
+            }, STOP_BUDGET_MS);
+            if (timer && typeof timer.unref === 'function') timer.unref();
+            cleanup.then(function () {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+            }, function () {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve();
             });
         });
     }

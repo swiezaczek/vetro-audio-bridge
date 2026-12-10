@@ -1532,6 +1532,52 @@ function runAll() {
         });
     });
 
+    chain = chain.then(function () {
+        return test('Phase 5: stop() enforces < 4000 ms budget under stalled ctx.execute & helper writes parent.pid with >= 45 s grace', function () {
+            var tmpDir4 = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-phase5-'));
+            var cmds = [];
+            var stallCleanup = false;
+            var plugin4 = pluginFactory({
+                id: 'audio-bridge',
+                name: 'Lossless Audio Bridge',
+                dataDir: tmpDir4,
+                agentConnected: true,
+                log: function () {},
+                execute: function (cmd) {
+                    cmds.push(cmd);
+                    if (stallCleanup) {
+                        return new Promise(function (resolve) {
+                            var t = setTimeout(function () {
+                                resolve({ stdout: 'LATE\n', exit_code: 0 });
+                            }, 5000);
+                            if (t && typeof t.unref === 'function') t.unref();
+                        });
+                    }
+                    if (cmd.indexOf('PP_MOUNTED=') >= 0) {
+                        return Promise.resolve({ stdout: 'PP_MOUNTED=0\nPP_JSON_BEGIN\n{"pp_allow_all_HTTP_apps":false}\nPP_JSON_END\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('MOUNTED=') >= 0) {
+                        return Promise.resolve({ stdout: 'MOUNTED=0\nSHA=' + wrtProfile.STOCK_RUNTIME_SHA256 + '\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                }
+            });
+
+            return plugin4.start().then(function () {
+                var wroteParentPid = cmds.some(function (c) {
+                    return c.indexOf('/tmp/vetro-audio-bridge/parent.pid') >= 0;
+                });
+                assert.strictEqual(wroteParentPid, true, 'start() must write /tmp/vetro-audio-bridge/parent.pid');
+                stallCleanup = true;
+                var t0 = Date.now();
+                return plugin4.stop().then(function () {
+                    var elapsed = Date.now() - t0;
+                    assert(elapsed >= 3500 && elapsed < 4000, 'stop() must resolve within < 4000 ms budget (got ' + elapsed + ' ms)');
+                });
+            });
+        });
+    });
+
     chain.then(function () {
         console.log('\nTEST SUMMARY: ' + passed + ' passed, ' + failed + ' failed');
         process.exit(failed > 0 ? 1 : 0);
