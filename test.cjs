@@ -223,7 +223,14 @@ function runAll() {
                 '    if name == "Code3BHelper":',
                 '        assert "str r6, [r3]" not in txt, "Code3BHelper must not overwrite *swChPtr (leave active-track CodeProbe as sole writer)"',
                 '    if name == "AttachProbe":',
-                '        assert "movs r1, #4" in txt, "AttachProbe must pass GST_PAD_PROBE_TYPE_BUFFER == 4"',
+                '        assert "movs r1, #0x10" in txt, "AttachProbe must pass GST_PAD_PROBE_TYPE_BUFFER == 0x10"',
+                '        assert "movs r1, #4" not in txt, "AttachProbe must never pass 0x04 (DATA_DOWNSTREAM)"',
+                'retired = parse_arr("CodeProbeRetiredStub")',
+                'assert len(retired) == 18, f"CodeProbeRetiredStub len {len(retired)} != 18"',
+                'ret_ins = list(md.disasm(retired, 0x139c10))',
+                'assert sum(i.size for i in ret_ins) == 18, "CodeProbeRetiredStub undecoded bytes"',
+                'ret_txt = "\\n".join(f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in ret_ins)',
+                'assert "nop" in ret_txt and "movs r0, #2" in ret_txt and "bx lr" in ret_txt, f"CodeProbeRetiredStub invalid: {ret_txt}"',
                 'm_ap = re.search(r"new\\(\\"mmf_autoplug_truehd_noini\\"[^;]*?H\\(\\"([0-9A-Fa-f]+)\\"\\)\\s*,\\s*H\\(\\"([0-9A-Fa-f]+)\\"\\)\\s*\\)", src, re.S)',
                 'assert m_ap, "mmf_autoplug_truehd_noini missing"',
                 'ap_rep = bytes.fromhex(m_ap.group(2))',
@@ -1805,6 +1812,38 @@ function runAll() {
                     assert.strictEqual(els.bundleUrl.value, 'http://192.168.1.10:8080/p/audio-bridge/diagnostics/bundle?token=abc123');
                     assert(els.bundleCurl.value.indexOf('curl -fLo tizen-audio-bins.tar.gz "http://192.168.1.10:8080/p/audio-bridge/diagnostics/bundle?token=abc123"') >= 0);
                 });
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Safe live teardown: MusePatcher uses TEARDOWN_DRAIN_MS, multi-thread SIGSTOP, retired probe stub, and clean-stopped skips redundant restoreNow', function () {
+            var mpSrc = fs.readFileSync(path.join(__dirname, 'helper', 'MusePatcher.cs'), 'utf8');
+            var progSrc = fs.readFileSync(path.join(__dirname, 'helper', 'Program.cs'), 'utf8');
+            assert(mpSrc.indexOf('Thread.Sleep(50)') < 0, 'MusePatcher.cs must not use 50 ms drain (< CodeWaitMmpcm 150 ms)');
+            assert(mpSrc.indexOf('BreakthroughB.TEARDOWN_DRAIN_MS') >= 0, 'MusePatcher.cs must use BreakthroughB.TEARDOWN_DRAIN_MS');
+            assert(mpSrc.indexOf('AreAllThreadsStopped') >= 0 && mpSrc.indexOf('/task') >= 0, 'RunUnderSigStopBracket must check /proc/<pid>/task/*/stat');
+            assert(mpSrc.indexOf('CodeProbeRetiredStub') >= 0 && mpSrc.indexOf('CodeProbeRetirePatch') >= 0, 'MusePatcher.cs must retire/preserve CodeProbe stub when mmpcm is mapped');
+            assert(progSrc.indexOf('AreCoreMuseMapsReady') >= 0, 'Program.cs must cheaply gate waiting-mmfplayer with AreCoreMuseMapsReady');
+            assert(progSrc.indexOf('CLEAN_STOP_SENTINEL') >= 0, 'Program.cs must write clean-stopped sentinel on clean teardown');
+
+            var cmds = [];
+            var mgr = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                exec: function (cmd) {
+                    cmds.push(cmd);
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: '', exit_code: 0 });
+                },
+                log: function () {}
+            });
+            return mgr.stopAndCleanup().then(function (res) {
+                assert.strictEqual(res.ok, true);
+                assert.strictEqual(res.message, 'clean-stopped-by-watcher');
+                assert.strictEqual(cmds.some(function (c) { return c.indexOf('--restore-only') >= 0; }), false, 'stopAndCleanup must skip redundant restoreNow when clean-stopped');
+                assert.strictEqual(cmds.some(function (c) { return c.indexOf('rm -rf ') >= 0; }), true, 'stopAndCleanup must clean WORK_DIR');
             });
         });
     });

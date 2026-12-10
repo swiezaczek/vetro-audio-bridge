@@ -12,7 +12,7 @@ var ui = require('./ui.js');
 
 var VERSION = '1.5.0-beta.1';
 var MAX_BODY = 16384;
-var STOP_BUDGET_MS = 3800;
+var STOP_BUDGET_MS = 9000;
 var PARENT_GRACE_SEC = 45;
 
 function readJsonBody(req, maxBytes) {

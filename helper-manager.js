@@ -191,8 +191,13 @@ function createHelperManager(opts) {
             'case "$st" in inactive*|failed*|unknown*) break ;; esac; ' +
             '(sleep 0.2 2>/dev/null || sleep 1); i=$((i+1)); done; ' +
             'systemctl reset-failed ' + UNIT_NAME + '.service >/dev/null 2>&1 || true; ' +
-            'echo "UNIT_STOPPED=$st"';
-        return execChecked(cmd, 12000, 'stopUnitOnly');
+            'cs=0; [ -f /tmp/vab.ok ] && cs=1; ' +
+            'echo "UNIT_STOPPED=$st CLEAN_STOP=$cs"';
+        return execChecked(cmd, 12000, 'stopUnitOnly').then(function (r) {
+            var out = String((r && r.stdout) || '');
+            r.cleanStopped = /CLEAN_STOP=1/.test(out);
+            return r;
+        });
     }
 
     function startWatcher(cfg, startOpts) {
@@ -206,17 +211,16 @@ function createHelperManager(opts) {
             var ppid = process.pid;
             var pstart = readParentStartTicks(ppid);
             // UEP-safe signed /bin/sh -c ExecStopPost safety net (zero unsigned .sh files!)
-            // Unmounts pp-whitelist RAM bind-mount and runs --restore-only (with shell AVOC DB fallback) so a sudden crash leaves zero dangling mounts or TV DSP overrides.
+            // Unmounts pp-whitelist RAM bind-mount and runs --restore-only (with shell AVOC DB fallback) ONLY if the watcher did not exit cleanly via clean-stopped sentinel.
             var stopPostCmd = '/bin/sh -c "' + ppWhitelist.buildExecStopPostSnippet() +
-                ';d=' + DLL_PATH + ';([ -f $d ]&&' + DOTNET_BIN +
-                ' $d --restore-only)||{ ' + buildRestoreTvDspSnippet() + ';};true"';
+                ';[ -f /tmp/vab.ok ]||{ d=' + DLL_PATH + ';([ -f $d ]&&' + DOTNET_BIN +
+                ' $d --restore-only)||{ ' + buildRestoreTvDspSnippet() + ';};};true"';
             var args = [
                 'systemd-run',
                 '--unit=' + UNIT_NAME,
                 '-p', 'Restart=no',
                 '-p', 'TimeoutStopSec=8s',
-                '-p', 'Environment=DOTNET_EnableDiagnostics=0',
-                '-p', 'Environment=COMPlus_EnableDiagnostics=0',
+                '-p', 'Environment=DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0',
                 '-p', 'StandardOutput=null',
                 '-p', 'StandardError=null',
                 '-p', 'ExecStopPost=' + stopPostCmd,
@@ -290,10 +294,13 @@ function createHelperManager(opts) {
     }
 
     function stopAndCleanup() {
-        return stopUnitOnly().catch(function () {}).then(function () {
+        return stopUnitOnly().catch(function () { return { cleanStopped: false }; }).then(function (stopRes) {
+            if (stopRes && stopRes.cleanStopped) {
+                return { ok: true, message: 'clean-stopped-by-watcher' };
+            }
             return restoreNow().catch(function () { return { ok: false }; });
         }).then(function (restoreRes) {
-            return execFn('rm -rf ' + WORK_DIR, 4000).catch(function () {}).then(function () {
+            return execFn('rm -rf ' + WORK_DIR + ' /tmp/vab.ok', 4000).catch(function () {}).then(function () {
                 return restoreRes;
             });
         });

@@ -1442,8 +1442,17 @@ public static class Program
         var br = MusePatcher.EncodeThumb2Branch(0x10000UL, 0x10104UL, isLink: true);
         Assert(br.Length == 4, "Thumb-2 BL must be 4 bytes");
 
-        // 4. Breakthrough B exports, probe flag 0x50, Mono 1.0 unity fast-path, & channel-mask matrices (#60, #61, #65, #70)
+        // 4. Breakthrough B exports, probe flag 0x50, AttachProbe 0x10, CodeProbeRetiredStub, Mono 1.0 unity fast-path, & channel-mask matrices (#60, #61, #65, #70)
         Assert(BreakthroughB.GST_PAD_PROBE_TYPE_EXACT == 0x50u, "Breakthrough B probe flag must be 0x50");
+        Assert(BreakthroughB.GST_PAD_PROBE_REMOVE == 2u, "GST_PAD_PROBE_REMOVE must be 2 (0 is DROP)");
+        Assert(BreakthroughB.TEARDOWN_DRAIN_MS >= 200, "TEARDOWN_DRAIN_MS must be >= 200 ms (> CodeWaitMmpcm 150 ms)");
+        Assert(Trampoline.AttachProbe.Length == 112 && Trampoline.AttachProbe[84] == 0x10 && Trampoline.AttachProbe[85] == 0x21,
+            "AttachProbe must pass GST_PAD_PROBE_TYPE_BUFFER (0x10 -> 10 21), never 0x04");
+        Assert(Trampoline.CodeProbeRetiredStub.Length == 18 &&
+            Trampoline.CodeProbeRetiredStub.AsSpan(0, 12).SequenceEqual(Trampoline.CodeProbe.AsSpan(0, 12)) &&
+            Trampoline.CodeProbeRetiredStub.AsSpan(12, 4).SequenceEqual(Trampoline.CodeProbeRetirePatch) &&
+            Trampoline.CodeProbeRetiredStub[16] == 0x70 && Trampoline.CodeProbeRetiredStub[17] == 0x47,
+            "CodeProbeRetiredStub must preserve 12-byte header + nop; movs r0, #2; bx lr");
         Assert(BreakthroughB.RequiredGStreamerExports.Length == 21, "Must require 21 GStreamer exports");
         Assert(BreakthroughB.RequiredGLibExports.Length == 4, "Must require 4 GLib exports");
         Assert(BreakthroughB.ComputeFcIndex(1, 0x4UL) == -1, "Mono 1.0 mask=0x4 must force fcIndex=-1 (no +15 dB boost)");
@@ -1996,6 +2005,11 @@ public static class Program
         }) { IsBackground = true, Name = "mmpcm-watch", Priority = ThreadPriority.AboveNormal };
         mmpcmThread.Start();
 
+        const string CLEAN_STOP_SENTINEL = "/tmp/vab.ok";
+        try { if (File.Exists(CLEAN_STOP_SENTINEL)) File.Delete(CLEAN_STOP_SENTINEL); } catch { }
+        int waitingMmfPid = 0;
+        long waitingMmfStart = -1;
+
         try
         {
             while (!stopCts.IsCancellationRequested)
@@ -2329,6 +2343,8 @@ public static class Program
 
                 if (curMusePid <= 1)
                 {
+                    waitingMmfPid = 0;
+                    waitingMmfStart = -1;
                     lock (stateLock)
                     {
                         if (patchedPid != 0 || state != "waiting-muse-server" || guardChanged || telChanged || cfgChanged)
@@ -2342,6 +2358,8 @@ public static class Program
                 }
                 else if (!cfgEnabled)
                 {
+                    waitingMmfPid = 0;
+                    waitingMmfStart = -1;
                     bool needBypass;
                     lock (stateLock)
                     {
@@ -2361,6 +2379,19 @@ public static class Program
                 }
                 else if (curMusePid != trackedPid || (trackedStart > 0 && curMuseStart > 0 && curMuseStart != trackedStart))
                 {
+                    // Lightweight gate while waiting for libmmfplayer.so + libgstffmpeg.so to map after muse-server respawn:
+                    // avoids calling ProbeDeviceCapabilities() (libavcodec.so full read + ALSA/D-Bus HAL calls) 4x/sec while idle.
+                    if (waitingMmfPid == curMusePid && waitingMmfStart == curMuseStart)
+                    {
+                        if (!MusePatcher.AreCoreMuseMapsReady(curMusePid))
+                        {
+                            try { WaitHandle.WaitAny(mainWaitHandles, 250); } catch { }
+                            continue;
+                        }
+                        waitingMmfPid = 0;
+                        waitingMmfStart = -1;
+                    }
+
                     // New muse-server PID or recycled PID after respawn
                     bool wasPreviouslyPatched = trackedPid != 0;
                     lock (stateLock) { mmpcmPatched = false; }
@@ -2374,7 +2405,9 @@ public static class Program
                             if (transientNotMapped)
                             {
                                 // Transient cold-respawn race: muse-server has not mapped libmmfplayer.so yet.
-                                // Do NOT latch patchedPid so the watcher retries on the next tick!
+                                // Do NOT latch patchedPid; gate future ticks cheaply with AreCoreMuseMapsReady!
+                                waitingMmfPid = curMusePid;
+                                waitingMmfStart = curMuseStart;
                                 bool changed = state != "waiting-mmfplayer";
                                 patchedPid = 0;
                                 patchedMuseStart = -1;
@@ -2411,6 +2444,8 @@ public static class Program
                     var ar = MusePatcher.ApplyAll(curMusePid, cfgSnap, plan, out mmfBase, out hdrAddr, out syms);
                     if (ar.Ok)
                     {
+                        waitingMmfPid = 0;
+                        waitingMmfStart = -1;
                         lock (stateLock)
                         {
                             if (wasPreviouslyPatched) reapplyCount++;
@@ -2426,6 +2461,22 @@ public static class Program
                             lastTelFp = outSnap.TelemetryFingerprint();
                             Console.WriteLine($"[audio-bridge] patched muse-server pid={curMusePid}: {lastMsg}");
                             WriteStatusUnlocked();
+                        }
+                    }
+                    else if (!ar.OtaBlocked && string.Equals(ar.Message, "muse-maps-missing", StringComparison.Ordinal))
+                    {
+                        waitingMmfPid = curMusePid;
+                        waitingMmfStart = curMuseStart;
+                        lock (stateLock)
+                        {
+                            bool changed = state != "waiting-mmfplayer";
+                            state = "waiting-mmfplayer";
+                            lastMsg = $"waiting for core muse-server maps pid={curMusePid}";
+                            if (changed)
+                            {
+                                Console.WriteLine($"[audio-bridge] {lastMsg}");
+                                WriteStatusUnlocked();
+                            }
                         }
                     }
                     else
@@ -2493,9 +2544,11 @@ public static class Program
                 targetPid = patchedPid > 1 ? patchedPid : MusePatcher.FindMuseServerPid();
                 shouldRestore = targetPid > 1 && (corePatched || MusePatcher.HasAppliedPlanForPid(targetPid));
             }
+            bool restoreOk = true;
             if (shouldRestore)
             {
                 var rr = MusePatcher.RestoreToStock(targetPid);
+                restoreOk = rr.Ok;
                 lock (stateLock)
                 {
                     state = rr.Ok ? "restored-stock" : "restore-error";
@@ -2507,7 +2560,11 @@ public static class Program
             {
                 lock (stateLock) { state = "stopped"; }
             }
-            TvDspGuard.RestoreUnconditional();
+            bool dspRestored = TvDspGuard.RestoreUnconditional();
+            if (restoreOk && dspRestored)
+            {
+                try { File.WriteAllText(CLEAN_STOP_SENTINEL, "ok\n"); } catch { }
+            }
             NativeAlsa.Close();
             NativeAvoc.Close();
             var finalGuard = TvDspGuard.GetSnapshot();

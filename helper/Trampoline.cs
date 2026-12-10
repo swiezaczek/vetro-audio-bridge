@@ -218,12 +218,19 @@ public static class Trampoline
         "D8F8D03D202BC8BF20237047");
 
     // Capstone-verified Thumb-2 helper @ 0x139b9c (112 B): allocates ProbeState via g_malloc0(0x20)
-    // and attaches GST_PAD_PROBE_TYPE_BUFFER (4) on slot 4 ("audioconvert") "sink" pad with GDestroyNotify = g_free.
+    // and attaches GST_PAD_PROBE_TYPE_BUFFER (0x10) on slot 4 ("audioconvert") "sink" pad with GDestroyNotify = g_free.
     public static readonly byte[] AttachProbe = Compat.FromHexString(
         "2DE9F04182B004460D461646606A60B3D5F8E010D5F8C0309847074628B32020" +
         "D5F8DC3098478046D8B106604560616A8160616CC160E16C0161D4F88C104161" +
-        "D5F8F810002E01D14FF0FF3181616969009138460421D5F8FC204346D5F8C4C0" +
+        "D5F8F810002E01D14FF0FF3181616969009138461021D5F8FC204346D5F8C4C0" +
         "E0473846D5F8C830984702B0BDE8F081");
+
+    // 18-byte retired CodeProbe stub @ 0x139c10..0x139c21: identical to CodeProbe[0..18] except
+    // bytes +12..+15 (01D1 0120 = bne +2; movs r0, #1) are replaced with (00BF 0220 = nop; movs r0, #2 = GST_PAD_PROBE_REMOVE).
+    // Preserved across live teardown when libgstmmpcmsink.so is mapped so any active/paused pad probe self-removes safely.
+    public static readonly byte[] CodeProbeRetiredStub = Compat.FromHexString(
+        "5368D3F88C10D2F800C0614500BF02207047");
+    public static readonly byte[] CodeProbeRetirePatch = Compat.FromHexString("00BF0220");
 
     // Capstone-verified Thumb-2 GST_PAD_PROBE_TYPE_BUFFER callback @ 0x139c10 (378 B, 8-byte AAPCS aligned):
     // Fast-path: exits in 5 instructions when hdrSeq == state->lastGen.
@@ -814,7 +821,7 @@ public static class BreakthroughB
     // #61: Exact GST_PAD_PROBE_TYPE_BUFFER (0x10) | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM (0x40)
     // Never pass 0x04 (DATA_DOWNSTREAM), which expands to 0x6f0 on S90C and fires on GstQuery*/GstBufferList*.
     public const uint GST_PAD_PROBE_TYPE_EXACT = 0x50u;
-    public const uint GST_PAD_PROBE_REMOVE = 0u;
+    public const uint GST_PAD_PROBE_REMOVE = 2u;
     public const uint GST_PAD_PROBE_OK = 1u;
     public const int TEARDOWN_DRAIN_MS = 220; // >= 200 ms (> CodeWaitMmpcm 150 ms g_usleep)
 
