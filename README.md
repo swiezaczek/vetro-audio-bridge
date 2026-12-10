@@ -1,43 +1,113 @@
 # Lossless Audio Bridge (`vetro-audio-bridge`)
 
-System-wide Vetro plugin (**`v1.5.0-beta.1`**) for Samsung Tizen TVs that unlocks native lossless and cinema audio decoding directly in the TV's media engine via 100% reversible in-memory patching, with **instant live DSP switching**, **broad Tizen compatibility**, and **smooth high-bitrate 4K HDR10+ remux playback**.
+**System-wide lossless & cinema audio unlock, instant 0 ms live DSP, and 4K HDR10+ remux playback stability for Samsung Tizen TVs** — packaged as a 100% reversible, RAM-only [Vetro](https://github.com/andrearicci93/vetro) Shard (**`v1.5.0-beta.1`**).
 
-*(The legacy standalone `v0.2.0-beta.2` engine is preserved on branches `legacy/dec1-0.2.0` and `beta`.)*
+> *(Looking for the older standalone `v0.2.0-beta.2` engine? It is preserved on branches `legacy/dec1-0.2.0` and `beta`.)*
 
-## Supported Audio Formats
+---
 
-- **System-Wide Lossless & Cinema Audio**: Unlocks **DTS**, **DTS-HD MA (XLL)**, **DTS:X**, **Dolby TrueHD**, and **Hi-Res FLAC** directly on the TV without external transcoding.
-- **Optional Software AC-3 / E-AC-3 Dialog Boost**: Routes AC-3 and E-AC-3 through the live DSP path when enabled so dialog enhancement and TV speaker presets apply consistently.
-- **Automatic Channel Layout Padding**: Pads `3.0 / 4.0 / 5.0 -> 5.1` (zero-LFE) with live channel tracking so non-standard layouts play cleanly without missing channels.
+## Why Lossless Audio Bridge?
 
-## Broad Tizen Compatibility & Diagnostics (New in 1.5.0)
+Out of the box, modern Samsung Tizen TVs block **DTS**, **DTS-HD Master Audio (XLL)**, **DTS:X**, **Dolby TrueHD**, and high-resolution multichannel **FLAC** — forcing media servers to transcode audio down to lossy stereo/AC-3 or leaving you with silence. On top of that, multichannel PCM playback on built-in TV speakers often suffers from quiet dialogue buried under loud effects, and high-bitrate 90–130 Mbps 4K HDR10+ remuxes can stutter due to small internal HTTP read-ahead buffers.
 
-- **Single Cross-Tizen Binary**: Targets `.NET Core 3.1` with automatic major-version roll-forward, running cleanly across `.NET Core 3.1`, `.NET 6`, and newer Tizen runtimes.
-- **Automatic Binary & Codec Inspection**: Inspects system media libraries (`ELF32`/`ELF64`) and available `libavcodec` decoders (`TrueHD`, `DCA`, `DCA-XLL`, `AC-3`, `E-AC-3`) dynamically across `armv7l` and `aarch64`.
-- **Safe Automatic Fallback & UI Diagnostics**: Automatically falls back to TV DSP-only mode on unsupported firmware, adds an **Export Fingerprint** button in the UI for cross-model diagnostics, and automatically caps HTTP ring buffers to `32 MiB` on memory-constrained TVs.
+**Lossless Audio Bridge** fixes all three natively inside the TV's own media engine:
+- **Zero external transcoding** — plays DTS, DTS-HD MA, DTS:X, Dolby TrueHD, and 24-bit Hi-Res FLAC directly on the TV across apps.
+- **Zero writes to read-only TV partitions or sound settings** — everything lives in RAM and rolls back 1:1 on stop, disable, or reboot.
+- **Instant 0 ms live tuning** — switch Cinema styles, Clear Dialog, Night, or Bit-Exact mid-movie from the Vetro Control Center or Web UI without restarting playback.
 
-## Smooth High-Bitrate 4K HDR10+ Remux Playback (New in 1.5.0)
+---
 
-- **Full 64 MB Forward HTTP Read-Ahead**: Raises internal streaming queue limits to a full `64 MB` forward read-ahead buffer, eliminating read-ahead stalls and TCP zero-window pauses on 90–130 Mbps remuxes.
-- **Real-Time HTTP Streaming Thread Priority**: Elevates HTTP streaming threads above demuxer priority (with `nice -10` fallback) to prevent scheduler starvation during heavy bitrate spikes.
-- **60 ms Audio Output Cushion Without Frame Drops**: Defaults to a `60 ms` pre-buffer cushion while keeping unlimited late-frame tolerance so brief jitter never triggers audio dropouts.
-- **Accurate Multi-Track Channel Detection**: Prevents secondary audio tracks from overwriting the active stream's channel count during playback setup.
+## Key Features
 
-## Instant Live DSP Switching (0 ms)
+### 1. System-Wide Lossless & Cinema Audio Unlock
+- **Supported Formats**: **DTS**, **DTS-HD MA (XLL)**, **DTS:X**, **Dolby TrueHD**, and **Hi-Res FLAC** (24-bit, 48/96 kHz, up to 7.1 channels).
+- **Works Across Apps**: Unlocks native decoding system-wide for `AVPlay`-based apps (Nuvio/Stremio, Plex, Jellyfin, Emby, USB/DLNA player) with zero extra player reloads.
+- **Automatic Channel Layout Padding**: Pads non-standard `3.0 / 4.0 / 5.0` layouts to `5.1` (zero-LFE) with live channel tracking so no channels are dropped.
+- **Optional Software AC-3 / E-AC-3 Dialog Boost**: Optionally routes standard Dolby Digital (`AC-3`, default ON on TV speakers) and Dolby Digital Plus (`E-AC-3`, optional) through the live DSP path so your dialogue & cinema presets apply consistently, while automatically stepping aside for external outputs and Atmos.
 
-- **Zero Playback Interruption**: Switch **Cinema** (7 tuned styles: `spatial-ai`, `spatial-smooth`, `living-room`, `3d-surround`, `amplify-3d`, `pure`, `original`), **Clear Dialog**, **Night**, **Bit-Exact** (mathematically 24-bit exact), **Extra Dialog +3 dB**, **Gain**, **Dialog Boost**, **Limiter**, and **Auto Multichannel <-> Stereo 2.0** live mid-stream without restarting playback.
+### 2. Instant 0 ms Live Sound Modes & DSP
+Switch presets on the fly from the **Vetro Control Center** card or the **Audio Bridge Web UI** with zero playback interruption:
 
-## Fast Native TV Speaker DSP Guard & Low CPU Overhead
+| Mode | Best For | Behavior |
+|---|---|---|
+| **Cinema** | Movies on TV speakers (7 selectable styles) | Balanced punch + dialogue clarity with 7 tuned styles: `Spatial AI` *(default)*, `Spatial Smooth`, `Living Room` *(Warm)*, `3D Surround`, `Amplify 3D` *(Loud)*, `Pure`, and `Original`. |
+| **Clear Dialog** | Voices buried under music/effects | Boosts center-channel dialogue (`+6 dB`) with smooth peak limiting. |
+| **Max Dialog** | Whisper-quiet dialogue / noisy rooms | Maximum center-channel clarity (`+9 dB` + limiter). |
+| **Night** | Late-night viewing | Reduces loud explosions while keeping speech clear — without harsh waveshaper distortion. |
+| **Original (Music) / Bit-Exact** | Music, concerts, purist listening | Mathematically **24-bit bit-exact** PCM path with DSP bypassed. |
 
-- **Direct In-Process ALSA & System D-Bus**: Eliminates shell subprocess lag under playback load and cuts kernel ALSA control writes by 10x.
-- **Pre-Roll Arming & Safety Interlocks**: Engages active presets before unmute on fresh streams and trailers (preventing loud startup bursts), enforces an `AI + 3D` safety interlock, automatically recovers from state desyncs, and keeps idle daemon CPU usage near zero.
+Additional live controls in the Web UI:
+- **Extra Dialog `+3 dB`** quick boost toggle on top of the active preset.
+- **Fine DSP Sliders**: TV Parity Gain, Dialog Boost, Limiter toggle.
+- **Output Mode**: `Auto Multichannel` *(default)* or `Stereo 2.0 Downmix` (ideal for standard ARC or Optical outputs limited to 2.0 PCM).
 
-## 100% Reversible & Fail-Safe Operation
+### 3. Smart Output Detection & RAM-Only TV Speaker DSP Guard
+- **Built-in TV Speakers**: Automatically engages a **RAM-only TV Speaker DSP Guard** so Samsung's built-in Amplify / Adaptive Sound+ never double-processes your audio:
+  - **Zero flash writes**: never modifies `/opt/dbspace/.avoc.db`; always restores your exact saved TV sound settings on stop or power cycle.
+  - **Pre-Roll Activation**: engages presets before unmute on fresh streams and trailers (no sudden loud startup bursts).
+  - **Safety Interlocks**: enforces an `AI + 3D` safety interlock, automatically disengages in **Game Mode** and **Standby** (stays active in **Picture Off**), and heals ALSA/AVOC state desyncs automatically.
+- **External Audio (`eARC`, `ARC`, `Optical`, `Bluetooth`, `Q-Symphony`, `Wi-Fi`)**:
+  - Automatically detects the active output and displays it in Control Center & Web UI.
+  - **`eARC DSP` Mode**: `Bit-Exact` *(default — bypasses TV calibration on soundbars/AVRs)*, `Keep DSP` *(keeps Dialog/Night without TV speaker gain)*, or `Off`.
+  - **Pass-Through Respect**: When your TV is sending bitstream Pass-Through to an AVR/soundbar, Control Center automatically displays `Pass-Through · Bitstream` instead of interfering.
 
-- **RAM-Only Patching**: Zero writes to read-only TV partitions and zero system binary replacements.
-- **Strict Firmware Verification & Atomic Rollback**: Verifies exact on-disk SHA-256 checksums before patching, applies memory updates atomically, and restores every byte 1:1 on stop, crash, or restart with a fast `<4 s` shutdown budget and reversible HTTP routing.
+### 4. Smooth High-Bitrate 4K HDR10+ Remux Playback
+- **Full 64 MB Forward HTTP Read-Ahead**: Raises internal streaming queue limits to `64 MB` forward read-ahead (auto-capped to `32 MB` on memory-constrained TVs), eliminating read-ahead stalls and TCP zero-window pauses on 90–130 Mbps 4K remuxes.
+- **Real-Time HTTP Streaming Thread Priority**: Elevates HTTP streaming threads above demuxer priority (with `nice -10` fallback) to prevent scheduler starvation during bitrate spikes.
+- **60 ms Audio Cushion Without Frame Drops**: Defaults to a `60 ms` audio pre-buffer cushion while keeping unlimited late-frame tolerance so brief network jitter never causes audio dropouts.
+- **Multi-Track Channel Guard**: Prevents secondary audio tracks from overwriting the active stream's channel count during playback setup.
 
-## Build & Verify
+### 5. App Routing, Cross-Tizen Support & 100% Reversibility
+- **HTTP App Routing (`routeHttpToMuse`, default ON)**: Reversible RAM bind-mount that routes HTTP streaming apps through the native media engine (unmounted cleanly on stop).
+- **Optional WRT Device Profile (`wrtDeviceProfile`, default OFF)**: Optional reversible override for web apps that hide lossless tracks behind device capability checks.
+- **Single Cross-Tizen Binary (`Tizen 6.0–10.0+`)**: Targets `.NET Core 3.1` with automatic major-version roll-forward, running on `.NET Core 3.1`, `.NET 6`, and newer Tizen runtimes with near-zero idle CPU (`0.0%`).
+- **Fail-Safe & Atomic 1:1 Rollback**: Verifies exact on-disk SHA-256 checksums before patching, applies memory updates atomically with a persistent rollback manifest, and restores every patched byte 1:1 on stop, crash, or restart (`< 4 s` shutdown budget). On unrecognized firmware or `aarch64` TVs, it fails closed into safe **`TV DSP-Only`** mode so playback never crashes.
+
+---
+
+## Installation & Quick Start
+
+1. Download **`audio-bridge-1.5.0-beta.1.vplugin`** from [Releases](https://github.com/swiezaczek/vetro-audio-bridge/releases/tag/v1.5.0-beta.1).
+2. Open **Vetro Dashboard** (`http://<TV-IP>:8099/`) → **Vetro Shards** → **Install from file** and select the `.vplugin` bundle.
+3. Enable **Lossless Audio Bridge**.
+4. Use the **Audio Bridge** card in Vetro **Control Center** for 1-click preset switching, or open the **Audio Bridge** tab in Vetro Dashboard for full controls, live telemetry, and diagnostics.
+
+---
+
+## Help Us Support Your TV! (Testing on Other Tizen Versions & Models)
+
+`v1.5.0-beta.1` is **verified end-to-end on Samsung `QE65S90CATXXH` (Tizen 9, `armv7l`)** and engineered to adapt across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
+
+If you test `v1.5.0-beta.1` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
+
+### Step 1 (10 seconds — needed from EVERY tester)
+1. Open **Vetro Dashboard → Vetro Shards → Audio Bridge**.
+2. Click **`Export Fingerprint`** and copy the single-line string (for example: `arch=armv7l;muse=armv7l;mode=...;tizen=...;alsa=hw:0;avoc=1;earc=1;...;codecs=thd:1,dca:1,ac3:1,eac3:1`).
+3. Open a [GitHub Issue](https://github.com/swiezaczek/vetro-audio-bridge/issues) with:
+   - **Your Exported Fingerprint**
+   - **TV Model & Year** (e.g., `QN90B 2022`, `S95D 2024`, `CU8000 2023`, `M8 Smart Monitor`)
+   - **Audio Setup** (TV speakers / eARC soundbar or AVR / standard ARC / Optical / Bluetooth)
+   - **What happened**: Did `TrueHD` / `DTS-HD MA` / `DTS:X` play? Did live preset switching & Control Center work? Or did the Shard enter `tv-dsp-only` / `ota-blocked`?
+
+### Step 2 (Optional — ONLY if your TV enters `tv-dsp-only` or `ota-blocked`)
+If your TV runs an unrecognized firmware build, older Tizen (`6.0/6.5/7.0/8.0`), **Tizen 10**, or **`aarch64` (64-bit)**, the Shard intentionally stays in safe **`tv-dsp-only`** mode rather than guessing memory addresses.
+
+To help us add verified native support for your firmware/model, please also include the output of this **100% read-only** diagnostic command (contains no personal data):
+
+```sh
+uname -m
+cat /etc/tizen-release
+ls -la /usr/lib*/libmmfplayer.so* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so /usr/local/lib*/libavcodec.so* /usr/lib*/libavcodec.so* 2>/dev/null
+sha256sum /usr/lib*/libmmfplayer.so.0* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so 2>/dev/null
+amixer -c 0 controls 2>/dev/null | grep -iE 'main out|earc|arc|spdif|pass through|dnse|dec0|dec1|speaker'
+busctl introspect org.tizen.tv.avoc /org/tizen/tv/avoc 2>/dev/null | grep -E 'SoundMode|AutoVolume|AiAudio|7band|Earc|GameMode|Nordig'
+```
+
+*(For `aarch64` models, sharing the fingerprint + the output above tells us which codecs, GStreamer plugins, ALSA controls, and AVOC APIs your model ships with so we can build verified 64-bit support.)*
+
+---
+
+## Build & Verify (Developers)
 
 ```powershell
 node pack.cjs

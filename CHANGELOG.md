@@ -15,6 +15,7 @@ All notable changes to `vetro-audio-bridge` are documented in this file.
 - **60 ms Audio Cushion Without Dropping Late Frames**: Defaulted audio pre-buffer cushion to `60 ms` while preserving unlimited late-frame tolerance.
 - **Accurate Multi-Track Channel Detection**: Prevented secondary audio tracks from overwriting the active stream's channel count.
 - **Low Idle CPU & Coalesced ALSA Updates**: Cached ALSA control IDs, coalesced wakeups (10x fewer kernel ALSA writes), optimized file-descriptor/map scanning, and gated fallback polling when `inotify` is active (`0.0%` idle CPU).
+- **Complete HAL Telemetry in `Export Fingerprint`**: Populated live ALSA, AVOC, eARC, 3D, AI Sound, 7-band EQ, Amplify, and Game Mode capabilities in `status.json` and plugin status so `Export Fingerprint` reports full hardware diagnostics.
 
 ## [1.1.0-beta.1] - 2026-12-10
 
