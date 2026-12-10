@@ -5,16 +5,16 @@ All notable changes to `vetro-audio-bridge` are documented in this file.
 ## [1.5.0-beta.1] - 2026-12-10
 
 ### Added
-- **Cross-Tizen `.NET Core 3.1` (`RollForward=Major`) & Breakthrough B Foundation**: Single-binary helper (`Compat.cs`) targeting `netcoreapp3.1` with forward compatibility on `.NET 6+`, paired with dynamic `ELF32`/`ELF64` & `/proc/<pid>/maps` inspection (`ElfInspector.cs`) and live `libavcodec` codec probing (`TrueHD`, `DCA`, `DCA-XLL`, `AC-3`, `E-AC-3`).
-- **`DeviceCapabilities` Auto-Mode Selection & Export Fingerprint UI**: Automatically selects `breakthrough-b`, `legacy-layer0a`, or fail-closed `tv-dsp-only`, exposes an **Export Fingerprint** diagnostics button in the UI, and caps `httpMaxRingBufferBytes` to `32 MiB` on memory-constrained devices (`cgroup <= 320 MiB` or `MemTotal < 2.5 GiB`).
-- **Atomic `SIGSTOP`-Bracketed Patching & Lifecycle Hardening**: Suspends `muse-server` during `/proc/<pid>/mem` writes with persistent `applied-plan.json` 1:1 rollback, enforces a `<4 s` `stop()` budget, adds `>=45 s` `parent.pid` grace + PID-reuse adoption, and stages `plusplayer_whitelist_conf.ini` via PID-1 mount namespace.
+- **Cross-Tizen `.NET Core 3.1+` Runtime & Dynamic Inspection**: Single helper binary with automatic major-version roll-forward (`.NET Core 3.1` through `.NET 6+`), dynamic `ELF32`/`ELF64` & memory map inspection, and live `libavcodec` decoder probing (`TrueHD`, `DCA`, `DCA-XLL`, `AC-3`, `E-AC-3`) across `armv7l` and `aarch64`.
+- **Automatic Capability Detection & Export Fingerprint UI**: Automatically selects the safest supported mode (with fail-closed TV DSP-only fallback on unsupported firmware), adds an **Export Fingerprint** diagnostics button to the UI, and caps HTTP ring buffers to `32 MiB` on memory-constrained TVs.
+- **Atomic Patching & Lifecycle Hardening**: Pause-and-patch memory updates with persistent 1:1 rollback on stop/crash/restart, strict `<4 s` shutdown budget, clean restart/PID adoption handling, and reliable mount-namespace HTTP routing.
 
 ### Fixed
-- **Full 64 MB `queue2` forward read-ahead for 4K HDR10+ Remuxes**: `CodeIni` now sets both `http_max_ring_buffer_size` (`+0x2668`) and `http_max_size_bytes` (`+0x2678`) to `HttpMaxRingBufferBytes`, and 6 hardcoded `libmmfplayer.so` `5 MB` / `15 MB` queue2 caps are raised to `64 MB`, eliminating `TCPToZeroWindowAdv` (`rwnd=0`) read-ahead stalls.
-- **RT priority for HTTP streaming threads**: `OutputDetector.BoostHttpStreamingThreads()` promotes `mmhttpsrc_task` and `http_streaming_` to `SCHED_RR rtprio 36` (above `ffdemux_matrosk` / `multiqueue-src` at `rtprio 35`, with `nice -10` fallback), preventing CFS starvation during high-bitrate remux spikes.
-- **60 ms `DEC0` audio cushion without dropping late frames**: `fastRenderingMs` now defaults to `60 ms` (`ts-offset = -60 ms`), while all 3 `gst_base_sink_set_max_lateness` call sites in `libgstmmpcmsink.so` are NOPped so stock unlimited `max-lateness = -1` is preserved.
-- **Prevented secondary audio tracks from overwriting live `swChannels`**: NOPped the build-time `*swChPtr` store in `Code3BHelper` so only the active stream's probe updates `swChannels`.
-- **Idle daemon & ALSA CPU optimizations**: Cached `NativeAlsa` `numid`s, added `AlsaWakeCoalescer` (10x fewer kernel `[ALSA-CTRL]` writes), O(1) sink FD checks, `File.ReadLines` on `/proc/<pid>/maps`, and a 5 s fallback gate in `mmpcm-watch` when `inotify` is active (`0.0%` idle CPU).
+- **Full 64 MB Forward HTTP Read-Ahead for 4K HDR10+ Remuxes**: Raised internal streaming queue caps to a full `64 MB` forward buffer, eliminating read-ahead stalls and TCP zero-window pauses on high-bitrate streams.
+- **Real-Time Priority for HTTP Streaming Threads**: Elevated HTTP streaming threads above demuxer priority (with `nice -10` fallback) to prevent scheduler starvation during bitrate spikes.
+- **60 ms Audio Cushion Without Dropping Late Frames**: Defaulted audio pre-buffer cushion to `60 ms` while preserving unlimited late-frame tolerance.
+- **Accurate Multi-Track Channel Detection**: Prevented secondary audio tracks from overwriting the active stream's channel count.
+- **Low Idle CPU & Coalesced ALSA Updates**: Cached ALSA control IDs, coalesced wakeups (10x fewer kernel ALSA writes), optimized file-descriptor/map scanning, and gated fallback polling when `inotify` is active (`0.0%` idle CPU).
 
 ## [1.1.0-beta.1] - 2026-12-10
 
