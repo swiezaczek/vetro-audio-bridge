@@ -32,10 +32,10 @@ public sealed class DspConfig
     public string EarcDspMode { get; set; } = "bit-exact"; // "bit-exact" | "keep-dsp" | "force-dsp"
     public string OutputMode { get; set; } = "auto-mch";   // "auto-mch" | "stereo-downmix"
     public string TvDspGuardMode { get; set; } = "full";   // "full" | "keep-tone" | "off"
-    public int FastRenderingMs { get; set; } = 40;       // 0 | 40 | 80 (strictly <= 80 ms per libgstmmpcmsink)
-    public bool VodBufferTuning { get; set; } = true;    // 32 MB ring buffer + 3.0 s buffering time via in-RAM code_ini
-    public uint HttpMaxRingBufferBytes { get; set; } = 33554432; // 32 MB
-    public double HttpBufferingTimeSec { get; set; } = 3.0;      // 3.0 s -> 3000.0 ms
+    public int FastRenderingMs { get; set; } = 0;        // 0 (stock unlimited max-lateness) | 40 | 80 (strictly <= 80 ms per libgstmmpcmsink)
+    public bool VodBufferTuning { get; set; } = true;    // 64 MB ring buffer + 5.0 s buffering time via in-RAM code_ini
+    public uint HttpMaxRingBufferBytes { get; set; } = 67108864; // 64 MB
+    public double HttpBufferingTimeSec { get; set; } = 5.0;      // 5.0 s -> 5000.0 ms
     public bool Ac3DialogBoost { get; set; } = true;             // Route plain audio/x-ac3 to ffdec_ac3 -> mmpcmsink on TV speakers for discrete FC boost
     public bool Eac3DialogBoost { get; set; } = false;           // Opt-in (TV speakers only): route audio/x-eac3 to ffdec_eac3 -> mmpcmsink for discrete FC boost
 
@@ -76,10 +76,10 @@ public sealed class DspConfig
         if (FastRenderingMs > 80) FastRenderingMs = 80;
 
         if (HttpMaxRingBufferBytes < 5242880) HttpMaxRingBufferBytes = 5242880;
-        if (HttpMaxRingBufferBytes > 67108864) HttpMaxRingBufferBytes = 67108864;
+        if (HttpMaxRingBufferBytes > 134217728) HttpMaxRingBufferBytes = 134217728;
 
-        if (double.IsNaN(HttpBufferingTimeSec) || double.IsInfinity(HttpBufferingTimeSec)) HttpBufferingTimeSec = 3.0;
-        HttpBufferingTimeSec = Math.Clamp(HttpBufferingTimeSec, 1.0, 10.0);
+        if (double.IsNaN(HttpBufferingTimeSec) || double.IsInfinity(HttpBufferingTimeSec)) HttpBufferingTimeSec = 5.0;
+        HttpBufferingTimeSec = Math.Clamp(HttpBufferingTimeSec, 1.0, 15.0);
     }
 
     public double TotalDialogBoostDb() =>

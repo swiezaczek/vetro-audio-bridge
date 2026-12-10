@@ -81,6 +81,7 @@ public static class TvDspGuard
     public const int HysteresisMs = 1800;
     public const int PreRollWindowMs = 3000;
     public const int DriftCheckIntervalMs = 3000;
+    public const int NativeDriftCheckIntervalMs = 15000;
     public const int StreamSettleDelayMs = 600;
     public const int ApplyRetryDelayMs = 1000;
     public const int MaxRestoreRetries = 5;
@@ -193,6 +194,7 @@ public static class TvDspGuard
         lock (_guardLock)
         {
             ShellRunnerOverride = null;
+            OutputDetector.FastSpeakerSelectionOverride = null;
             _engaged = false;
             _configuredMode = TvDspGuardMode.Full;
             _engagedMode = TvDspGuardMode.Off;
@@ -921,9 +923,6 @@ public static class TvDspGuard
             if (action == "engage")
             {
                 _inactiveSinceUtc = null;
-                _restoreDirty = false;
-                _restoreFailCount = 0;
-                _retryRestoreAfterUtc = DateTime.MinValue;
                 if (streamOpened)
                 {
                     _pendingStreamRecheckUtc = now.AddMilliseconds(StreamSettleDelayMs);
@@ -1044,7 +1043,7 @@ public static class TvDspGuard
                     }
                 }
                 else if (!needApply && _engaged && UseShellPath &&
-                         (now - _lastDriftCheckUtc).TotalMilliseconds >= DriftCheckIntervalMs &&
+                         (now - _lastDriftCheckUtc).TotalMilliseconds >= (UseNativePath ? NativeDriftCheckIntervalMs : DriftCheckIntervalMs) &&
                          (_engagedSmTarget >= 0 || _engagedAvTarget >= 0 || _eqActive))
                 {
                     _lastDriftCheckUtc = now;
@@ -1079,6 +1078,34 @@ public static class TvDspGuard
                 }
 
                 bool throttledRetry = _applyDirty && !targetsChangedSinceLastAttempt && now < _retryApplyAfterUtc;
+                bool checkFreshSpk = (needApply && !throttledRetry) || _restoreDirty;
+                if (checkFreshSpk &&
+                    ((OperatingSystem.IsLinux() && ShellRunnerOverride == null) || OutputDetector.FastSpeakerSelectionOverride != null))
+                {
+                    int? freshSpk = OutputDetector.TryGetFastSpeakerSelection(forceRefresh: true);
+                    if (freshSpk.HasValue && freshSpk.Value != 0)
+                    {
+                        _inactiveSinceUtc = null;
+                        _pendingStreamRecheckUtc = null;
+                        _pendingStreamRecheckReason = null;
+                        if ((_engaged || _anyWriteAttempted || _restoreDirty) && (!_restoreDirty || now >= _retryRestoreAfterUtc))
+                        {
+                            RestoreUnlocked(standaloneHint: false, nowUtc: now, reason: "standby-external", allowRetryOnFailure: true);
+                        }
+                        _lastState = _restoreDirty ? "retrying" : "standby";
+                        _lastDetail = _restoreDirty ? "standby-external-restore-retry" : "standby-external";
+                        return GetSnapshot();
+                    }
+                }
+                bool hadRestoreDirty = _restoreDirty;
+                _restoreDirty = false;
+                _restoreFailCount = 0;
+                _retryRestoreAfterUtc = DateTime.MinValue;
+                if (hadRestoreDirty && !needApply)
+                {
+                    needApply = true;
+                    applyReason = "resume-after-restore-fail";
+                }
                 if (needApply && !throttledRetry)
                 {
                     _lastAttemptSig = attemptSig;
@@ -1113,7 +1140,6 @@ public static class TvDspGuard
             }
             else if (action == "restore-now")
             {
-                _inactiveSinceUtc = null;
                 bool restored = true;
                 if (!_restoreDirty || now >= _retryRestoreAfterUtc)
                 {
@@ -1125,11 +1151,13 @@ public static class TvDspGuard
                 }
                 if (!restored && _restoreDirty)
                 {
+                    // Preserve _inactiveSinceUtc across restore retries so standby-idle never flickers back to hysteresis-hold
                     _lastState = "retrying";
                     _lastDetail = $"{detail}-restore-retry";
                 }
                 else
                 {
+                    _inactiveSinceUtc = null;
                     _lastState = nextState;
                     _lastDetail = detail;
                 }
@@ -1899,7 +1927,7 @@ public static class TvDspGuard
             }
             else
             {
-                int? fastSpk = OutputDetector.TryGetFastSpeakerSelection();
+                int? fastSpk = OutputDetector.TryGetFastSpeakerSelection(forceRefresh: true);
                 standalone = fastSpk.HasValue ? (fastSpk.Value == 0) : (ShellRunnerOverride != null ? true : OutputDetector.Probe().IsStandaloneTvSpeakers);
             }
 

@@ -172,7 +172,7 @@ public static unsafe class MusePatcher
     {
         try
         {
-            foreach (var line in File.ReadAllLines($"/proc/{pid}/maps"))
+            foreach (var line in File.ReadLines($"/proc/{pid}/maps"))
             {
                 if (!line.Contains(perm) || !line.Contains(libSubstr)) continue;
                 string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);

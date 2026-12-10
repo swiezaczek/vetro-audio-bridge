@@ -12,10 +12,10 @@ var DEFAULTS = {
     earcDspMode: 'bit-exact',
     outputMode: 'auto-mch',
     tvDspGuardMode: 'full',
-    fastRenderingMs: 40,
+    fastRenderingMs: 0,
     vodBufferTuning: true,
-    httpMaxRingBufferBytes: 33554432,
-    httpBufferingTimeSec: 3.0,
+    httpMaxRingBufferBytes: 67108864,
+    httpBufferingTimeSec: 5.0,
     routeHttpToMuse: true,
     wrtDeviceProfile: false,
     ac3DialogBoost: true,
@@ -93,11 +93,11 @@ function normalize(raw) {
         vodBufferTuning: raw.vodBufferTuning !== false,
         httpMaxRingBufferBytes: Math.round(clampNumber(
             raw.httpMaxRingBufferBytes !== undefined ? raw.httpMaxRingBufferBytes : DEFAULTS.httpMaxRingBufferBytes,
-            5242880, 67108864, DEFAULTS.httpMaxRingBufferBytes
+            5242880, 134217728, DEFAULTS.httpMaxRingBufferBytes
         )),
         httpBufferingTimeSec: Math.round(clampNumber(
             raw.httpBufferingTimeSec !== undefined ? raw.httpBufferingTimeSec : DEFAULTS.httpBufferingTimeSec,
-            1.0, 10.0, DEFAULTS.httpBufferingTimeSec
+            1.0, 15.0, DEFAULTS.httpBufferingTimeSec
         ) * 10) / 10,
         routeHttpToMuse: raw.routeHttpToMuse !== false,
         wrtDeviceProfile: raw.wrtDeviceProfile === true,

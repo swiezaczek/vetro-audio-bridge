@@ -3,6 +3,113 @@ using System.Text;
 
 namespace AudioBridge;
 
+[Flags]
+public enum AlsaWakeKind
+{
+    None = 0,
+    Stream = 1,
+    Routing = 2,
+    Dsp = 4,
+    Telemetry = 8
+}
+
+public readonly record struct AlsaWakeDecision(
+    bool ShouldProbe,
+    bool ShouldFullSinkScan,
+    bool HasPendingDeferred);
+
+public sealed class AlsaWakeCoalescer
+{
+    public const int DspCoalesceWindowMs = 2000;
+    public const int TelemetryCoalesceWindowMs = 5000;
+
+    private DateTime _lastProbeUtc = DateTime.MinValue;
+    private DateTime _lastTelemetryProbeUtc = DateTime.MinValue;
+    private bool _pendingDsp;
+    private DateTime _pendingDspSinceUtc = DateTime.MinValue;
+    private bool _pendingTelemetry;
+    private DateTime _pendingTelemetrySinceUtc = DateTime.MinValue;
+
+    public void NotifyProbeCompleted(DateTime completedUtc, DateTime? probeStartedUtc = null)
+    {
+        DateTime effectiveStart = (probeStartedUtc.HasValue && probeStartedUtc.Value != DateTime.MinValue)
+            ? probeStartedUtc.Value
+            : completedUtc;
+        _lastProbeUtc = completedUtc;
+        _lastTelemetryProbeUtc = completedUtc;
+        if (_pendingDsp && effectiveStart >= _pendingDspSinceUtc)
+        {
+            _pendingDsp = false;
+            _pendingDspSinceUtc = DateTime.MinValue;
+        }
+        if (_pendingTelemetry && effectiveStart >= _pendingTelemetrySinceUtc)
+        {
+            _pendingTelemetry = false;
+            _pendingTelemetrySinceUtc = DateTime.MinValue;
+        }
+    }
+
+    public AlsaWakeDecision Evaluate(AlsaWakeKind incoming, DateTime nowUtc, bool allowTelemetryWake = true)
+    {
+        bool critical = (incoming & (AlsaWakeKind.Stream | AlsaWakeKind.Routing)) != AlsaWakeKind.None;
+        if (critical)
+        {
+            _lastProbeUtc = nowUtc;
+            _lastTelemetryProbeUtc = nowUtc;
+            _pendingDsp = false;
+            _pendingDspSinceUtc = DateTime.MinValue;
+            _pendingTelemetry = false;
+            _pendingTelemetrySinceUtc = DateTime.MinValue;
+            return new AlsaWakeDecision(ShouldProbe: true, ShouldFullSinkScan: true, HasPendingDeferred: false);
+        }
+
+        if ((incoming & AlsaWakeKind.Dsp) != AlsaWakeKind.None)
+        {
+            _pendingDsp = true;
+            _pendingDspSinceUtc = nowUtc;
+        }
+        if (allowTelemetryWake && (incoming & AlsaWakeKind.Telemetry) != AlsaWakeKind.None)
+        {
+            _pendingTelemetry = true;
+            _pendingTelemetrySinceUtc = nowUtc;
+        }
+        else if (!allowTelemetryWake)
+        {
+            _pendingTelemetry = false;
+            _pendingTelemetrySinceUtc = DateTime.MinValue;
+        }
+
+        if (_pendingDsp &&
+            (_lastProbeUtc == DateTime.MinValue || (nowUtc - _lastProbeUtc).TotalMilliseconds >= DspCoalesceWindowMs))
+        {
+            _lastProbeUtc = nowUtc;
+            _lastTelemetryProbeUtc = nowUtc;
+            _pendingDsp = false;
+            _pendingDspSinceUtc = DateTime.MinValue;
+            _pendingTelemetry = false;
+            _pendingTelemetrySinceUtc = DateTime.MinValue;
+            return new AlsaWakeDecision(ShouldProbe: true, ShouldFullSinkScan: false, HasPendingDeferred: false);
+        }
+
+        if (allowTelemetryWake && _pendingTelemetry &&
+            (_lastTelemetryProbeUtc == DateTime.MinValue || (nowUtc - _lastTelemetryProbeUtc).TotalMilliseconds >= TelemetryCoalesceWindowMs))
+        {
+            _lastProbeUtc = nowUtc;
+            _lastTelemetryProbeUtc = nowUtc;
+            _pendingDsp = false;
+            _pendingDspSinceUtc = DateTime.MinValue;
+            _pendingTelemetry = false;
+            _pendingTelemetrySinceUtc = DateTime.MinValue;
+            return new AlsaWakeDecision(ShouldProbe: true, ShouldFullSinkScan: false, HasPendingDeferred: false);
+        }
+
+        return new AlsaWakeDecision(
+            ShouldProbe: false,
+            ShouldFullSinkScan: false,
+            HasPendingDeferred: _pendingDsp || (allowTelemetryWake && _pendingTelemetry));
+    }
+}
+
 public static class NativeAlsa
 {
     private const string LibAsound = "libasound.so.2";
@@ -35,6 +142,9 @@ public static class NativeAlsa
     private static extern void snd_ctl_elem_id_free(IntPtr ptr);
 
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void snd_ctl_elem_id_clear(IntPtr obj);
+
+    [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
     private static extern void snd_ctl_elem_id_set_interface(IntPtr obj, int val);
 
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
@@ -47,16 +157,25 @@ public static class NativeAlsa
     private static extern void snd_ctl_elem_info_free(IntPtr ptr);
 
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void snd_ctl_elem_info_clear(IntPtr obj);
+
+    [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
     private static extern void snd_ctl_elem_info_set_id(IntPtr obj, IntPtr id);
 
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
     private static extern int snd_ctl_elem_info(IntPtr ctl, IntPtr info);
 
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint snd_ctl_elem_info_get_numid(IntPtr obj);
+
+    [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
     private static extern int snd_ctl_elem_info_get_type(IntPtr obj);
 
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
     private static extern uint snd_ctl_elem_info_get_count(IntPtr obj);
+
+    [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint snd_ctl_elem_info_get_items(IntPtr obj);
 
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
     private static extern void snd_ctl_elem_info_set_item(IntPtr obj, uint val);
@@ -71,7 +190,13 @@ public static class NativeAlsa
     private static extern void snd_ctl_elem_value_free(IntPtr ptr);
 
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void snd_ctl_elem_value_clear(IntPtr obj);
+
+    [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
     private static extern void snd_ctl_elem_value_set_id(IntPtr obj, IntPtr id);
+
+    [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void snd_ctl_elem_value_set_numid(IntPtr obj, uint val);
 
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
     private static extern int snd_ctl_elem_read(IntPtr ctl, IntPtr data);
@@ -109,8 +234,14 @@ public static class NativeAlsa
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
     private static extern uint snd_ctl_event_elem_get_mask(IntPtr obj);
 
+    private sealed record CachedElem(uint NumId, int Type, uint Count, string[]? EnumNames);
+
     private static readonly object _ctlLock = new();
     private static IntPtr _ctl = IntPtr.Zero;
+    private static IntPtr _sharedId = IntPtr.Zero;
+    private static IntPtr _sharedInfo = IntPtr.Zero;
+    private static IntPtr _sharedVal = IntPtr.Zero;
+    private static readonly Dictionary<string, CachedElem> _elemCache = new(StringComparer.Ordinal);
     private static bool _probeFailed;
 
     public static bool IsAvailable
@@ -124,6 +255,14 @@ public static class NativeAlsa
                 if (_probeFailed) return false;
                 return EnsureOpenLocked();
             }
+        }
+    }
+
+    public static int CachedElementCount
+    {
+        get
+        {
+            lock (_ctlLock) return _elemCache.Count;
         }
     }
 
@@ -146,8 +285,59 @@ public static class NativeAlsa
         return false;
     }
 
+    private static bool EnsureScratchLocked()
+    {
+        if (_sharedId != IntPtr.Zero && _sharedInfo != IntPtr.Zero && _sharedVal != IntPtr.Zero)
+            return true;
+        try
+        {
+            if (_sharedId == IntPtr.Zero && (snd_ctl_elem_id_malloc(out _sharedId) != 0 || _sharedId == IntPtr.Zero))
+            {
+                FreeScratchLocked();
+                return false;
+            }
+            if (_sharedInfo == IntPtr.Zero && (snd_ctl_elem_info_malloc(out _sharedInfo) != 0 || _sharedInfo == IntPtr.Zero))
+            {
+                FreeScratchLocked();
+                return false;
+            }
+            if (_sharedVal == IntPtr.Zero && (snd_ctl_elem_value_malloc(out _sharedVal) != 0 || _sharedVal == IntPtr.Zero))
+            {
+                FreeScratchLocked();
+                return false;
+            }
+            return true;
+        }
+        catch
+        {
+            FreeScratchLocked();
+            return false;
+        }
+    }
+
+    private static void FreeScratchLocked()
+    {
+        if (_sharedId != IntPtr.Zero)
+        {
+            try { snd_ctl_elem_id_free(_sharedId); } catch { }
+            _sharedId = IntPtr.Zero;
+        }
+        if (_sharedInfo != IntPtr.Zero)
+        {
+            try { snd_ctl_elem_info_free(_sharedInfo); } catch { }
+            _sharedInfo = IntPtr.Zero;
+        }
+        if (_sharedVal != IntPtr.Zero)
+        {
+            try { snd_ctl_elem_value_free(_sharedVal); } catch { }
+            _sharedVal = IntPtr.Zero;
+        }
+    }
+
     private static void ResetHandleLocked()
     {
+        _elemCache.Clear();
+        FreeScratchLocked();
         if (_ctl != IntPtr.Zero)
         {
             try { snd_ctl_close(_ctl); } catch { }
@@ -163,59 +353,33 @@ public static class NativeAlsa
         }
     }
 
-    private static bool ReadInfoAndValueLocked(
-        string name,
-        out int type,
-        out uint count,
-        out IntPtr info,
-        out IntPtr val)
+    private static bool IsNonFatalElemError(int rc) =>
+        rc is -2 or -1 or -13 or -22; // -ENOENT, -EPERM, -EACCES, -EINVAL
+
+    private static bool ResolveAndReadLocked(string name, out CachedElem meta, out IntPtr val)
     {
-        type = 0;
-        count = 0;
-        info = IntPtr.Zero;
+        meta = default!;
         val = IntPtr.Zero;
 
-        for (int attempt = 0; attempt < 2; attempt++)
+        // Fast path: O(1) kernel lookup by cached numid with zero malloc/free and zero snd_ctl_elem_info ioctls
+        if (_elemCache.TryGetValue(name, out CachedElem? cached) && cached.NumId > 0)
         {
-            if (!EnsureOpenLocked()) return false;
-
-            IntPtr id = IntPtr.Zero;
-            IntPtr locInfo = IntPtr.Zero;
-            IntPtr locVal = IntPtr.Zero;
             try
             {
-                if (snd_ctl_elem_id_malloc(out id) != 0 || id == IntPtr.Zero) return false;
-                if (snd_ctl_elem_info_malloc(out locInfo) != 0 || locInfo == IntPtr.Zero) return false;
-                if (snd_ctl_elem_value_malloc(out locVal) != 0 || locVal == IntPtr.Zero) return false;
-
-                snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_MIXER);
-                snd_ctl_elem_id_set_name(id, name);
-                snd_ctl_elem_info_set_id(locInfo, id);
-
-                int rcInfo = snd_ctl_elem_info(_ctl, locInfo);
-                if (rcInfo < 0)
+                if (EnsureOpenLocked() && EnsureScratchLocked())
                 {
-                    // -ENOENT (-2) means control doesn't exist on this card; no need to reopen
-                    if (rcInfo == -2) return false;
-                    ResetHandleLocked();
-                    continue;
+                    snd_ctl_elem_value_clear(_sharedVal);
+                    snd_ctl_elem_value_set_numid(_sharedVal, cached.NumId);
+                    int rcFast = snd_ctl_elem_read(_ctl, _sharedVal);
+                    if (rcFast >= 0)
+                    {
+                        meta = cached;
+                        val = _sharedVal;
+                        return true;
+                    }
+                    _elemCache.Remove(name);
+                    if (!IsNonFatalElemError(rcFast)) ResetHandleLocked();
                 }
-
-                snd_ctl_elem_value_set_id(locVal, id);
-                int rcRead = snd_ctl_elem_read(_ctl, locVal);
-                if (rcRead < 0)
-                {
-                    ResetHandleLocked();
-                    continue;
-                }
-
-                type = snd_ctl_elem_info_get_type(locInfo);
-                count = snd_ctl_elem_info_get_count(locInfo);
-                info = locInfo;
-                val = locVal;
-                locInfo = IntPtr.Zero;
-                locVal = IntPtr.Zero;
-                return true;
             }
             catch
             {
@@ -223,11 +387,81 @@ public static class NativeAlsa
                 ResetHandleLocked();
                 return false;
             }
-            finally
+        }
+
+        // Slow path: resolve numid + type + count + enum item names once, then cache
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (!EnsureOpenLocked() || !EnsureScratchLocked()) return false;
+            try
             {
-                if (id != IntPtr.Zero) snd_ctl_elem_id_free(id);
-                if (locInfo != IntPtr.Zero) snd_ctl_elem_info_free(locInfo);
-                if (locVal != IntPtr.Zero) snd_ctl_elem_value_free(locVal);
+                snd_ctl_elem_id_clear(_sharedId);
+                snd_ctl_elem_id_set_interface(_sharedId, SND_CTL_ELEM_IFACE_MIXER);
+                snd_ctl_elem_id_set_name(_sharedId, name);
+                snd_ctl_elem_info_clear(_sharedInfo);
+                snd_ctl_elem_info_set_id(_sharedInfo, _sharedId);
+
+                int rcInfo = snd_ctl_elem_info(_ctl, _sharedInfo);
+                if (rcInfo < 0)
+                {
+                    // Missing/restricted control on this card; no need to drop handle or flush cached numids
+                    if (IsNonFatalElemError(rcInfo)) return false;
+                    ResetHandleLocked();
+                    continue;
+                }
+
+                uint numId = snd_ctl_elem_info_get_numid(_sharedInfo);
+                int type = snd_ctl_elem_info_get_type(_sharedInfo);
+                uint count = snd_ctl_elem_info_get_count(_sharedInfo);
+                string[]? enumNames = null;
+                if (type == SND_CTL_ELEM_TYPE_ENUMERATED)
+                {
+                    uint items = Math.Min(snd_ctl_elem_info_get_items(_sharedInfo), 256u);
+                    if (items > 0)
+                    {
+                        enumNames = new string[items];
+                        for (uint i = 0; i < items; i++)
+                        {
+                            snd_ctl_elem_info_set_item(_sharedInfo, i);
+                            if (snd_ctl_elem_info(_ctl, _sharedInfo) == 0)
+                            {
+                                IntPtr ptr = snd_ctl_elem_info_get_item_name(_sharedInfo);
+                                string? s = ptr != IntPtr.Zero ? Marshal.PtrToStringUTF8(ptr) : null;
+                                enumNames[i] = !string.IsNullOrEmpty(s) ? s : i.ToString();
+                            }
+                            else
+                            {
+                                enumNames[i] = i.ToString();
+                            }
+                        }
+                    }
+                }
+
+                snd_ctl_elem_value_clear(_sharedVal);
+                if (numId > 0)
+                    snd_ctl_elem_value_set_numid(_sharedVal, numId);
+                else
+                    snd_ctl_elem_value_set_id(_sharedVal, _sharedId);
+
+                int rcRead = snd_ctl_elem_read(_ctl, _sharedVal);
+                if (rcRead < 0)
+                {
+                    if (IsNonFatalElemError(rcRead)) return false;
+                    ResetHandleLocked();
+                    continue;
+                }
+
+                meta = new CachedElem(numId, type, count, enumNames);
+                if (numId > 0)
+                    _elemCache[name] = meta;
+                val = _sharedVal;
+                return true;
+            }
+            catch
+            {
+                _probeFailed = true;
+                ResetHandleLocked();
+                return false;
             }
         }
         return false;
@@ -239,25 +473,16 @@ public static class NativeAlsa
         if (!OperatingSystem.IsLinux()) return false;
         lock (_ctlLock)
         {
-            if (!ReadInfoAndValueLocked(name, out int type, out uint count, out IntPtr info, out IntPtr val))
+            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0)
                 return false;
-            try
+            value = meta.Type switch
             {
-                if (count == 0) return false;
-                value = type switch
-                {
-                    SND_CTL_ELEM_TYPE_BOOLEAN => snd_ctl_elem_value_get_boolean(val, 0) != 0,
-                    SND_CTL_ELEM_TYPE_INTEGER => snd_ctl_elem_value_get_integer(val, 0) != 0,
-                    SND_CTL_ELEM_TYPE_ENUMERATED => snd_ctl_elem_value_get_enumerated(val, 0) != 0,
-                    _ => false
-                };
-                return type is SND_CTL_ELEM_TYPE_BOOLEAN or SND_CTL_ELEM_TYPE_INTEGER or SND_CTL_ELEM_TYPE_ENUMERATED;
-            }
-            finally
-            {
-                snd_ctl_elem_info_free(info);
-                snd_ctl_elem_value_free(val);
-            }
+                SND_CTL_ELEM_TYPE_BOOLEAN => snd_ctl_elem_value_get_boolean(val, 0) != 0,
+                SND_CTL_ELEM_TYPE_INTEGER => snd_ctl_elem_value_get_integer(val, 0) != 0,
+                SND_CTL_ELEM_TYPE_ENUMERATED => snd_ctl_elem_value_get_enumerated(val, 0) != 0,
+                _ => false
+            };
+            return meta.Type is SND_CTL_ELEM_TYPE_BOOLEAN or SND_CTL_ELEM_TYPE_INTEGER or SND_CTL_ELEM_TYPE_ENUMERATED;
         }
     }
 
@@ -267,30 +492,21 @@ public static class NativeAlsa
         if (!OperatingSystem.IsLinux()) return false;
         lock (_ctlLock)
         {
-            if (!ReadInfoAndValueLocked(name, out int type, out uint count, out IntPtr info, out IntPtr val))
+            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0)
                 return false;
-            try
+            switch (meta.Type)
             {
-                if (count == 0) return false;
-                switch (type)
-                {
-                    case SND_CTL_ELEM_TYPE_INTEGER:
-                        value = (int)snd_ctl_elem_value_get_integer(val, 0);
-                        return true;
-                    case SND_CTL_ELEM_TYPE_ENUMERATED:
-                        value = (int)snd_ctl_elem_value_get_enumerated(val, 0);
-                        return true;
-                    case SND_CTL_ELEM_TYPE_BOOLEAN:
-                        value = snd_ctl_elem_value_get_boolean(val, 0) != 0 ? 1 : 0;
-                        return true;
-                    default:
-                        return false;
-                }
-            }
-            finally
-            {
-                snd_ctl_elem_info_free(info);
-                snd_ctl_elem_value_free(val);
+                case SND_CTL_ELEM_TYPE_INTEGER:
+                    value = (int)snd_ctl_elem_value_get_integer(val, 0);
+                    return true;
+                case SND_CTL_ELEM_TYPE_ENUMERATED:
+                    value = (int)snd_ctl_elem_value_get_enumerated(val, 0);
+                    return true;
+                case SND_CTL_ELEM_TYPE_BOOLEAN:
+                    value = snd_ctl_elem_value_get_boolean(val, 0) != 0 ? 1 : 0;
+                    return true;
+                default:
+                    return false;
             }
         }
     }
@@ -302,45 +518,33 @@ public static class NativeAlsa
         if (!OperatingSystem.IsLinux()) return false;
         lock (_ctlLock)
         {
-            if (!ReadInfoAndValueLocked(name, out int type, out uint count, out IntPtr info, out IntPtr val))
+            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0)
                 return false;
-            try
+            if (meta.Type == SND_CTL_ELEM_TYPE_ENUMERATED)
             {
-                if (count == 0) return false;
-                if (type == SND_CTL_ELEM_TYPE_ENUMERATED)
+                uint idx = snd_ctl_elem_value_get_enumerated(val, 0);
+                index = (int)idx;
+                if (meta.EnumNames != null && idx < (uint)meta.EnumNames.Length)
                 {
-                    uint idx = snd_ctl_elem_value_get_enumerated(val, 0);
-                    index = (int)idx;
-                    snd_ctl_elem_info_set_item(info, idx);
-                    if (snd_ctl_elem_info(_ctl, info) == 0)
-                    {
-                        IntPtr ptr = snd_ctl_elem_info_get_item_name(info);
-                        string? s = ptr != IntPtr.Zero ? Marshal.PtrToStringUTF8(ptr) : null;
-                        itemName = !string.IsNullOrEmpty(s) ? s : index.ToString();
-                        return true;
-                    }
-                    itemName = index.ToString();
+                    itemName = meta.EnumNames[idx];
                     return true;
                 }
-                if (type == SND_CTL_ELEM_TYPE_INTEGER)
-                {
-                    index = (int)snd_ctl_elem_value_get_integer(val, 0);
-                    itemName = index.ToString();
-                    return true;
-                }
-                if (type == SND_CTL_ELEM_TYPE_BOOLEAN)
-                {
-                    index = snd_ctl_elem_value_get_boolean(val, 0) != 0 ? 1 : 0;
-                    itemName = index != 0 ? "on" : "off";
-                    return true;
-                }
-                return false;
+                itemName = index.ToString();
+                return true;
             }
-            finally
+            if (meta.Type == SND_CTL_ELEM_TYPE_INTEGER)
             {
-                snd_ctl_elem_info_free(info);
-                snd_ctl_elem_value_free(val);
+                index = (int)snd_ctl_elem_value_get_integer(val, 0);
+                itemName = index.ToString();
+                return true;
             }
+            if (meta.Type == SND_CTL_ELEM_TYPE_BOOLEAN)
+            {
+                index = snd_ctl_elem_value_get_boolean(val, 0) != 0 ? 1 : 0;
+                itemName = index != 0 ? "on" : "off";
+                return true;
+            }
+            return false;
         }
     }
 
@@ -350,25 +554,16 @@ public static class NativeAlsa
         if (!OperatingSystem.IsLinux()) return false;
         lock (_ctlLock)
         {
-            if (!ReadInfoAndValueLocked(name, out int type, out uint count, out IntPtr info, out IntPtr val))
+            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0 || meta.Type != SND_CTL_ELEM_TYPE_INTEGER)
                 return false;
-            try
+            var sb = new StringBuilder((int)meta.Count * 4);
+            for (uint i = 0; i < meta.Count; i++)
             {
-                if (count == 0 || type != SND_CTL_ELEM_TYPE_INTEGER) return false;
-                var sb = new StringBuilder((int)count * 4);
-                for (uint i = 0; i < count; i++)
-                {
-                    if (i > 0) sb.Append(',');
-                    sb.Append((int)snd_ctl_elem_value_get_integer(val, i));
-                }
-                csv = sb.ToString();
-                return true;
+                if (i > 0) sb.Append(',');
+                sb.Append((int)snd_ctl_elem_value_get_integer(val, i));
             }
-            finally
-            {
-                snd_ctl_elem_info_free(info);
-                snd_ctl_elem_value_free(val);
-            }
+            csv = sb.ToString();
+            return true;
         }
     }
 
@@ -382,20 +577,33 @@ public static class NativeAlsa
         {
             for (int attempt = 0; attempt < 2; attempt++)
             {
-                if (!EnsureOpenLocked()) return false;
-                IntPtr id = IntPtr.Zero;
-                IntPtr val = IntPtr.Zero;
+                if (!EnsureOpenLocked() || !EnsureScratchLocked()) return false;
                 try
                 {
-                    if (snd_ctl_elem_id_malloc(out id) != 0 || id == IntPtr.Zero) return false;
-                    if (snd_ctl_elem_value_malloc(out val) != 0 || val == IntPtr.Zero) return false;
-                    snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_MIXER);
-                    snd_ctl_elem_id_set_name(id, name);
-                    snd_ctl_elem_value_set_id(val, id);
-                    snd_ctl_elem_value_set_boolean(val, 0, value ? (nint)1 : (nint)0);
-                    int rc = snd_ctl_elem_write(_ctl, val);
+                    snd_ctl_elem_value_clear(_sharedVal);
+                    CachedElem? cached = null;
+                    bool usedCache = attempt == 0 && _elemCache.TryGetValue(name, out cached) && cached.NumId > 0;
+                    if (usedCache && cached != null)
+                    {
+                        snd_ctl_elem_value_set_numid(_sharedVal, cached.NumId);
+                    }
+                    else
+                    {
+                        snd_ctl_elem_id_clear(_sharedId);
+                        snd_ctl_elem_id_set_interface(_sharedId, SND_CTL_ELEM_IFACE_MIXER);
+                        snd_ctl_elem_id_set_name(_sharedId, name);
+                        snd_ctl_elem_value_set_id(_sharedVal, _sharedId);
+                    }
+                    snd_ctl_elem_value_set_boolean(_sharedVal, 0, value ? (nint)1 : (nint)0);
+                    int rc = snd_ctl_elem_write(_ctl, _sharedVal);
                     if (rc >= 0) return true;
-                    if (rc == -2) return false;
+                    if (usedCache)
+                    {
+                        _elemCache.Remove(name);
+                        if (!IsNonFatalElemError(rc)) ResetHandleLocked();
+                        continue;
+                    }
+                    if (IsNonFatalElemError(rc)) return false;
                     ResetHandleLocked();
                 }
                 catch
@@ -403,11 +611,6 @@ public static class NativeAlsa
                     _probeFailed = true;
                     ResetHandleLocked();
                     return false;
-                }
-                finally
-                {
-                    if (id != IntPtr.Zero) snd_ctl_elem_id_free(id);
-                    if (val != IntPtr.Zero) snd_ctl_elem_value_free(val);
                 }
             }
             return false;
@@ -421,21 +624,34 @@ public static class NativeAlsa
         {
             for (int attempt = 0; attempt < 2; attempt++)
             {
-                if (!EnsureOpenLocked()) return false;
-                IntPtr id = IntPtr.Zero;
-                IntPtr val = IntPtr.Zero;
+                if (!EnsureOpenLocked() || !EnsureScratchLocked()) return false;
                 try
                 {
-                    if (snd_ctl_elem_id_malloc(out id) != 0 || id == IntPtr.Zero) return false;
-                    if (snd_ctl_elem_value_malloc(out val) != 0 || val == IntPtr.Zero) return false;
-                    snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_MIXER);
-                    snd_ctl_elem_id_set_name(id, name);
-                    snd_ctl_elem_value_set_id(val, id);
+                    snd_ctl_elem_value_clear(_sharedVal);
+                    CachedElem? cached = null;
+                    bool usedCache = attempt == 0 && _elemCache.TryGetValue(name, out cached) && cached.NumId > 0;
+                    if (usedCache && cached != null)
+                    {
+                        snd_ctl_elem_value_set_numid(_sharedVal, cached.NumId);
+                    }
+                    else
+                    {
+                        snd_ctl_elem_id_clear(_sharedId);
+                        snd_ctl_elem_id_set_interface(_sharedId, SND_CTL_ELEM_IFACE_MIXER);
+                        snd_ctl_elem_id_set_name(_sharedId, name);
+                        snd_ctl_elem_value_set_id(_sharedVal, _sharedId);
+                    }
                     for (uint i = 0; i < (uint)values.Length; i++)
-                        snd_ctl_elem_value_set_integer(val, i, (nint)values[i]);
-                    int rc = snd_ctl_elem_write(_ctl, val);
+                        snd_ctl_elem_value_set_integer(_sharedVal, i, (nint)values[i]);
+                    int rc = snd_ctl_elem_write(_ctl, _sharedVal);
                     if (rc >= 0) return true;
-                    if (rc == -2) return false;
+                    if (usedCache)
+                    {
+                        _elemCache.Remove(name);
+                        if (!IsNonFatalElemError(rc)) ResetHandleLocked();
+                        continue;
+                    }
+                    if (IsNonFatalElemError(rc)) return false;
                     ResetHandleLocked();
                 }
                 catch
@@ -444,11 +660,6 @@ public static class NativeAlsa
                     ResetHandleLocked();
                     return false;
                 }
-                finally
-                {
-                    if (id != IntPtr.Zero) snd_ctl_elem_id_free(id);
-                    if (val != IntPtr.Zero) snd_ctl_elem_value_free(val);
-                }
             }
             return false;
         }
@@ -456,26 +667,38 @@ public static class NativeAlsa
 
     public sealed class AlsaEventMonitor : IDisposable
     {
-        private static readonly HashSet<string> MonitoredControls = new(StringComparer.Ordinal)
+        private static readonly Dictionary<string, AlsaWakeKind> ControlKinds = new(StringComparer.Ordinal)
         {
-            "main out source select",
-            "main out mute",
-            "dec0 out lock state",
-            "audio info dec0 codec",
-            "sound mode",
-            "dnse auto vol",
-            "dnse scene info",
-            "dnse 3d sound enable",
-            "dnse ai sound",
-            "earc out enable",
-            "arc out enable",
-            "symphony sound enable",
-            "wifi speaker connected",
-            "bt kernel out buffer enable",
-            "pass through out",
-            "spdif out format",
-            "atmos present info"
+            // Stream / decoder lifecycle: immediate OutputDetector.Probe() + full muse-server sink scan
+            ["main out source select"] = AlsaWakeKind.Stream,
+            ["main out mute"] = AlsaWakeKind.Stream,
+            ["dec0 out lock state"] = AlsaWakeKind.Stream,
+            ["audio info dec0 codec"] = AlsaWakeKind.Stream,
+            ["atmos present info"] = AlsaWakeKind.Stream,
+
+            // Output routing / digital format: immediate OutputDetector.Probe() + full sink scan
+            ["earc out enable"] = AlsaWakeKind.Routing,
+            ["arc out enable"] = AlsaWakeKind.Routing,
+            ["symphony sound enable"] = AlsaWakeKind.Routing,
+            ["wifi speaker connected"] = AlsaWakeKind.Routing,
+            ["bt kernel out buffer enable"] = AlsaWakeKind.Routing,
+            ["pass through out"] = AlsaWakeKind.Routing,
+            ["spdif out format"] = AlsaWakeKind.Routing,
+
+            // TV DSP state: coalesced OutputDetector.Probe(), never triggers full /proc/<pid>/fd sink scan
+            ["sound mode"] = AlsaWakeKind.Dsp,
+            ["dnse auto vol"] = AlsaWakeKind.Dsp,
+            ["dnse 3d sound enable"] = AlsaWakeKind.Dsp,
+            ["dnse ai sound"] = AlsaWakeKind.Dsp,
+
+            // High-frequency / telemetry DNSE control: gated/coalesced, never triggers full sink scan
+            ["dnse scene info"] = AlsaWakeKind.Telemetry
         };
+
+        public static AlsaWakeKind ClassifyControl(string? name) =>
+            !string.IsNullOrEmpty(name) && ControlKinds.TryGetValue(name, out AlsaWakeKind kind)
+                ? kind
+                : AlsaWakeKind.None;
 
         private IntPtr _evCtl;
         private IntPtr _ev;
@@ -509,34 +732,55 @@ public static class NativeAlsa
             }
         }
 
-        public bool WaitForRelevantEvent(int timeoutMs)
+        public AlsaWakeKind WaitForEvents(int timeoutMs, IDictionary<string, int>? rawControlCounts = null)
         {
-            if (!IsActive) return false;
+            if (!IsActive) return AlsaWakeKind.None;
             try
             {
                 int w = snd_ctl_wait(_evCtl, timeoutMs);
-                if (w <= 0) return false;
+                if (w < 0)
+                {
+                    // Back off on wait errors so the AboveNormal ALSA monitor thread can never busy-spin
+                    Thread.Sleep(50);
+                    return AlsaWakeKind.None;
+                }
+                if (w == 0) return AlsaWakeKind.None;
 
-                bool relevant = false;
-                for (int i = 0; i < 64; i++)
+                AlsaWakeKind combined = AlsaWakeKind.None;
+                int drained = 0;
+                for (int i = 0; i < 256; i++)
                 {
                     int r = snd_ctl_read(_evCtl, _ev);
                     if (r <= 0) break;
-                    if (snd_ctl_event_get_type(_ev) == SND_CTL_EVENT_ELEM)
+                    drained++;
+                    if (snd_ctl_event_get_type(_ev) == SND_CTL_EVENT_ELEM &&
+                        snd_ctl_event_elem_get_mask(_ev) != 0)
                     {
                         IntPtr namePtr = snd_ctl_event_elem_get_name(_ev);
                         string? name = namePtr != IntPtr.Zero ? Marshal.PtrToStringUTF8(namePtr) : null;
-                        if (!string.IsNullOrEmpty(name) && MonitoredControls.Contains(name))
-                            relevant = true;
+                        if (rawControlCounts != null)
+                        {
+                            string key = string.IsNullOrEmpty(name) ? "(unnamed)" : name;
+                            rawControlCounts[key] = rawControlCounts.TryGetValue(key, out int prev) ? prev + 1 : 1;
+                        }
+                        combined |= ClassifyControl(name);
                     }
                 }
-                return relevant;
+                if (drained == 0)
+                {
+                    // Guard against POLLERR/POLLHUP where snd_ctl_wait returns >0 but snd_ctl_read yields nothing
+                    Thread.Sleep(50);
+                }
+                return combined;
             }
             catch
             {
-                return false;
+                return AlsaWakeKind.None;
             }
         }
+
+        public bool WaitForRelevantEvent(int timeoutMs) =>
+            (WaitForEvents(timeoutMs) & (AlsaWakeKind.Stream | AlsaWakeKind.Routing | AlsaWakeKind.Dsp)) != AlsaWakeKind.None;
 
         public void Dispose()
         {

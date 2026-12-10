@@ -275,6 +275,9 @@ function runAll() {
             assert.strictEqual(configLib.DEFAULTS.cinemaStyle, 'spatial-ai');
             assert.strictEqual(configLib.DEFAULTS.ac3DialogBoost, true);
             assert.strictEqual(configLib.DEFAULTS.eac3DialogBoost, false);
+            assert.strictEqual(configLib.DEFAULTS.fastRenderingMs, 0, 'fastRenderingMs default must be 0 ms (stock unlimited max-lateness)');
+            assert.strictEqual(configLib.DEFAULTS.httpMaxRingBufferBytes, 67108864, 'httpMaxRingBufferBytes default must be 64 MB');
+            assert.strictEqual(configLib.DEFAULTS.httpBufferingTimeSec, 5.0, 'httpBufferingTimeSec default must be 5.0 s');
             assert.strictEqual(c.tvParityGainDb, 9);
             assert.strictEqual(c.dialogBoostDb, 0);
             assert.strictEqual(c.extraDialog, false);
@@ -284,7 +287,9 @@ function runAll() {
             assert.strictEqual(c.outputMode, 'auto-mch');
             assert.strictEqual(c.tvDspGuardMode, 'full');
             assert.strictEqual(c.httpMaxRingBufferBytes, 5242880);
-            assert.strictEqual(c.httpBufferingTimeSec, 3);
+            assert.strictEqual(c.httpBufferingTimeSec, 5);
+            assert.strictEqual(configLib.normalize({ httpMaxRingBufferBytes: 268435456 }).httpMaxRingBufferBytes, 134217728, 'httpMaxRingBufferBytes max clamp must be 128 MB');
+            assert.strictEqual(configLib.normalize({ httpBufferingTimeSec: 30 }).httpBufferingTimeSec, 15, 'httpBufferingTimeSec max clamp must be 15.0 s');
             assert.strictEqual(c.routeHttpToMuse, true, 'routeHttpToMuse must default to true');
             assert.strictEqual(configLib.normalize({ routeHttpToMuse: false }).routeHttpToMuse, false);
             assert.strictEqual(configLib.normalize({ outputMode: 'stereo-downmix', tvDspGuardMode: 'keep-tone', cinemaStyle: 'pure' }).cinemaStyle, 'pure');
@@ -387,6 +392,22 @@ function runAll() {
             assert(odSrcCheck.indexOf("name=dnse auto vol") >= 0 && odSrcCheck.indexOf('AVALSA|') >= 0, 'OutputDetector must probe hardware ALSA dnse auto vol');
             assert(odSrcCheck.indexOf("name=sound mode") >= 0 && odSrcCheck.indexOf('SMALSA|') >= 0, 'OutputDetector must probe hardware ALSA sound mode');
             assert(odSrcCheck.indexOf('RunShellResult(') >= 0 && odSrcCheck.indexOf('record ShellResult(') >= 0, 'OutputDetector must report structured ShellResult timeouts/failures');
+            var naSrcCheck = fs.readFileSync(path.join(__dirname, 'helper', 'NativeAlsa.cs'), 'utf8');
+            assert(naSrcCheck.indexOf('snd_ctl_elem_value_set_numid') >= 0 && naSrcCheck.indexOf('_elemCache') >= 0, 'NativeAlsa must cache ALSA numids for O(1) zero-malloc reads');
+            assert(naSrcCheck.indexOf('enum AlsaWakeKind') >= 0 && naSrcCheck.indexOf('class AlsaWakeCoalescer') >= 0 && naSrcCheck.indexOf('ClassifyControl(') >= 0 && naSrcCheck.indexOf('probeStartedUtc') >= 0, 'NativeAlsa must classify, coalesce, and stale-probe-guard ALSA wake events');
+            assert(odSrcCheck.indexOf('NativeReadlink') >= 0 && odSrcCheck.indexOf('FastSpeakerSelectionCacheMs') >= 0, 'OutputDetector must use cached speaker selection and direct libc readlink');
+            assert(odSrcCheck.indexOf('BoostHttpStreamingThreads') >= 0 && odSrcCheck.indexOf('NativeSetPriority') >= 0, 'OutputDetector must boost mmhttpsrc/http_streaming thread nice priority');
+            assert(tvGuardSrc.indexOf('NativeDriftCheckIntervalMs = 15000') >= 0, 'TvDspGuard must throttle native drift checks to 15s');
+            assert(tvGuardSrc.indexOf('if (standalone)\r\n            {\r\n                int? fastSpk = OutputDetector.TryGetFastSpeakerSelection();') >= 0 ||
+                   tvGuardSrc.indexOf('if (standalone)\n            {\n                int? fastSpk = OutputDetector.TryGetFastSpeakerSelection();') >= 0,
+                   'TvDspGuard.Update hot path must use cached TryGetFastSpeakerSelection() (never forceRefresh: true on every 250 ms tick)');
+            var progSrcCheck = fs.readFileSync(path.join(__dirname, 'helper', 'Program.cs'), 'utf8');
+            assert(progSrcCheck.indexOf('alsaMonitor.IsActive ? 15000 : 3000') >= 0, 'Program.cs RunWatch must use 15s event-driven probe cadence when ALSA monitor is active');
+            assert(progSrcCheck.indexOf('alsaCoalescer.Evaluate(') >= 0 && progSrcCheck.indexOf('alsaDecision.ShouldFullSinkScan') >= 0 && progSrcCheck.indexOf('alsaDecision.ShouldProbe') >= 0, 'Program.cs RunWatch must route ALSA wakes through AlsaWakeCoalescer');
+            assert(progSrcCheck.indexOf('else if (needFullSinkScan || prevMmpcmOpen || prevHwComprOpen)') >= 0, 'Program.cs RunWatch must skip idle full /proc/<pid>/fd sink scans between intervals');
+            assert(progSrcCheck.indexOf('openMonitor.WaitForOpen(inotifyActive ? 500 : 100)') >= 0 && progSrcCheck.indexOf('lastFallbackScanUtc') >= 0, 'Program.cs mmpcm-watch must gate fallback /proc/<pid>/maps scans when inotify is active');
+            var mpSrcCheck = fs.readFileSync(path.join(__dirname, 'helper', 'MusePatcher.cs'), 'utf8');
+            assert(mpSrcCheck.indexOf('File.ReadLines($"/proc/{pid}/maps")') >= 0, 'MusePatcher must stream /proc/<pid>/maps with File.ReadLines');
 
             // Execute snippet in real POSIX sh with mock vconftool/amixer/busctl (TV Speakers + External Speaker)
             var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
@@ -1448,7 +1469,7 @@ function runAll() {
         return test('index.js POST /config waits for helper configFingerprint sync (prevents stale UI telemetry)', function () {
             var savedCfg3 = {};
             var pollCount = 0;
-            var currentFp = 'true|cinema|spatial-ai|6.00|0.00|false|true|false|bit-exact|auto-mch|full|40|true|33554432|3.00|true|false';
+            var currentFp = 'true|cinema|spatial-ai|6.00|0.00|false|true|false|bit-exact|auto-mch|full|0|true|67108864|5.00|true|false';
             var plugin3 = pluginFactory({
                 id: 'audio-bridge',
                 dir: __dirname,
@@ -1461,7 +1482,7 @@ function runAll() {
                         pollCount++;
                         var synced = pollCount >= 3;
                         var effDsp = !synced;
-                        var fp = synced ? 'true|original|spatial-ai|6.00|0.00|false|false|false|bit-exact|auto-mch|full|40|true|33554432|3.00|true|false' : currentFp;
+                        var fp = synced ? 'true|original|spatial-ai|6.00|0.00|false|false|false|bit-exact|auto-mch|full|0|true|67108864|5.00|true|false' : currentFp;
                         return Promise.resolve({
                             stdout: 'UNIT=active\nNATIVE=inactive\n' + JSON.stringify({
                                 state: 'active',

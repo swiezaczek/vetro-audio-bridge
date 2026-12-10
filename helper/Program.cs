@@ -26,7 +26,7 @@ public static class Program
             case "--verify-stock":
                 return RunVerifyStock();
             case "--bench-native":
-                return RunBenchNative();
+                return RunBenchNative(args);
             case "--watch":
                 return RunWatch(args);
             case "--smoke-play":
@@ -220,15 +220,25 @@ public static class Program
         var pNight = Trampoline.ComputeEffectiveDsp(nightCfg, tvSpk);
         Assert(pNight.EnableDsp && Math.Abs(pNight.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pNight.DialogBoostDb - 6.0) < 1e-6 && pNight.Reason == "tv-speakers-night-dsp", "Night +6 dB parity + ExtraDialog");
 
-        // 5. Verify fast-rendering clamp & enum defaults
-        var badCfg = new DspConfig { FastRenderingMs = 200, TvParityGainDb = 99, DialogBoostDb = -5, OutputMode = "bogus", TvDspGuardMode = "bogus", SoundMode = "bogus", CinemaStyle = "bogus" };
+        // 5. Verify fast-rendering clamp, VOD buffer caps & enum defaults
+        var badCfg = new DspConfig { FastRenderingMs = 200, TvParityGainDb = 99, DialogBoostDb = -5, HttpMaxRingBufferBytes = 268435456u, HttpBufferingTimeSec = 30.0, OutputMode = "bogus", TvDspGuardMode = "bogus", SoundMode = "bogus", CinemaStyle = "bogus" };
         badCfg.Clamp();
         Assert(badCfg.FastRenderingMs == 80, "fast-rendering clamped to <= 80 ms");
         Assert(Math.Abs(badCfg.TvParityGainDb - 9.0) < 1e-6, "TvParityGainDb clamped to 9");
         Assert(Math.Abs(badCfg.DialogBoostDb) < 1e-6, "DialogBoostDb clamped to 0");
+        Assert(badCfg.HttpMaxRingBufferBytes == 134217728u, "HttpMaxRingBufferBytes clamped to 128 MB max");
+        Assert(Math.Abs(badCfg.HttpBufferingTimeSec - 15.0) < 1e-6, "HttpBufferingTimeSec clamped to 15.0 s max");
+        var nanBufCfg = new DspConfig { HttpBufferingTimeSec = double.NaN };
+        nanBufCfg.Clamp();
+        Assert(Math.Abs(nanBufCfg.HttpBufferingTimeSec - 5.0) < 1e-6, "NaN HttpBufferingTimeSec falls back to 5.0 s");
         Assert(badCfg.OutputMode == "auto-mch" && badCfg.TvDspGuardMode == "full", "invalid OutputMode/TvDspGuardMode reset to defaults");
         Assert(badCfg.SoundMode == "cinema" && badCfg.CinemaStyle == "spatial-ai", "invalid SoundMode/CinemaStyle reset to defaults (cinema / spatial-ai)");
-        Assert(new DspConfig().CinemaStyle == "spatial-ai" && new DspConfig().Ac3DialogBoost && !new DspConfig().Eac3DialogBoost, "Default DspConfig uses Spatial Cinema (spatial-ai), ac3DialogBoost=true, eac3DialogBoost=false");
+        var defCfg = new DspConfig();
+        Assert(defCfg.CinemaStyle == "spatial-ai" && defCfg.Ac3DialogBoost && !defCfg.Eac3DialogBoost, "Default DspConfig uses Spatial Cinema (spatial-ai), ac3DialogBoost=true, eac3DialogBoost=false");
+        Assert(defCfg.FastRenderingMs == 0 && defCfg.HttpMaxRingBufferBytes == 67108864u && Math.Abs(defCfg.HttpBufferingTimeSec - 5.0) < 1e-6, "Default DspConfig uses FastRenderingMs=0, 64 MB ring buffer, 5.0 s buffering");
+        Assert(OutputDetector.IsHttpStreamingThreadComm("mmhttpsrc_task\n") && OutputDetector.IsHttpStreamingThreadComm("http_streaming_") && OutputDetector.IsHttpStreamingThreadComm("queue2-0:src"), "HTTP streaming comm matcher accepts mmhttpsrc/http_streaming/queue2");
+        Assert(!OutputDetector.IsHttpStreamingThreadComm("ffdemux_matrosk") && !OutputDetector.IsHttpStreamingThreadComm("multiqueue60-sr") && !OutputDetector.IsHttpStreamingThreadComm(null), "HTTP streaming comm matcher rejects non-HTTP threads");
+        Assert(TvDspGuard.NativeDriftCheckIntervalMs == 15000 && OutputDetector.FastSpeakerSelectionCacheMs == 2000, "Native polling cadence constants");
 
         // 6. Verify Option 2a BuildHdr + BuildInitRegion + seqlock + dithering=0 across Original, Bit-Exact, auto-mch, stereo-downmix
         var syms = new MuseSymbols(
@@ -264,9 +274,10 @@ public static class Program
         Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x110)) == "1.995262", "volMchParityPtr carries +6 dB base parity for 3/4ch");
         Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x114)) == "audio/x-raw,format=F32LE,layout=interleaved,channels=6", "slot9Pad6CapsPtr pads 3/4/5ch -> 6ch in auto-mch");
         Assert(BitConverter.ToUInt32(hdr, 0x108) == mmfBase + Trampoline.OFF_SW_CHANNELS_RW, "HDR+0x108 swChPtr points to writable rw-p cell");
+        Assert(BitConverter.ToUInt32(hdr, 0x18) != 0u && ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x18)) == "40000000", "frValPtr == 40000000 ns when FastRenderingMs == 40");
         Assert(BitConverter.ToUInt32(hdr, 0x38) == 1u, "enableIniOverride == 1");
-        Assert(BitConverter.ToUInt32(hdr, 0x3c) == 33554432u, "32 MB ring buffer");
-        Assert(Math.Abs(BitConverter.ToDouble(hdr, 0x40) - 3000.0) < 1e-6, "3000.0 ms buffering time");
+        Assert(BitConverter.ToUInt32(hdr, 0x3c) == 67108864u, "64 MB ring buffer");
+        Assert(Math.Abs(BitConverter.ToDouble(hdr, 0x40) - 5000.0) < 1e-6, "5000.0 ms buffering time");
         Assert(Encoding.ASCII.GetString(hdr, 0x48, 9) == "mmpcmsink", "pcmSinkName == mmpcmsink");
         Assert(BitConverter.ToUInt32(hdr, 0x54) == 0u, "mmpcmReady == 0 when awaiting");
         Assert(BitConverter.ToUInt32(hdr, 0x88) == syms.FnUsleep, "fnUsleep == 0x72004444");
@@ -276,8 +287,9 @@ public static class Program
         Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x100)) == "<>", "emptyMxPtr == <>");
         Assert(BitConverter.ToUInt32(hdr, 0x104) == 1u, "HDR+0x104 forceSwMask == 1 by default on TV speakers (Ac3DialogBoost=true, Eac3DialogBoost=false)");
 
-        // Verify Cinema (0 dB dialog, +6 dB parity): volBase == 1.000000 (for 2.0), volDialog == 1.995262 (for 5.0/5.1/7.1)!
+        // Verify Cinema (0 dB dialog, +6 dB parity, default FastRenderingMs=0): volBase == 1.000000 (for 2.0), volDialog == 1.995262 (for 5.0/5.1/7.1)!
         byte[] hdrCin = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, livingCinemaCfg, pLiving, mmpcmReady: true, hdrSeq: 2u);
+        Assert(BitConverter.ToUInt32(hdrCin, 0x18) == 0u, "frValPtr == 0 when FastRenderingMs == 0 (stock unlimited max-lateness)");
         Assert(ReadCString(hdrCin, BitConverter.ToUInt32(hdrCin, 0x2c)) == "1.000000", "Cinema volBasePtr == 1.000000 for SW 1.0/2.0");
         Assert(ReadCString(hdrCin, BitConverter.ToUInt32(hdrCin, 0x28)) == "1.995262", "Cinema volDialogPtr == 1.995262 (+6 dB) for SW 5.0/5.1/7.1 even when dialog==0");
         Assert(ReadCString(hdrCin, BitConverter.ToUInt32(hdrCin, 0x10c)) == Trampoline.BuildMixMatrix(5, 0.0), "Cinema mx5Ptr uses explicit bit-exact 6x5 zero-LFE matrix (never GStreamer <> default)");
@@ -1105,6 +1117,105 @@ public static class Program
             Assert(!snapYtIdle.Engaged && snapYtIdle.State == "standby",
                 $"YouTube idle (SRC=10 baseline, MUTE=on, LOCK=0) must stay standby: state={snapYtIdle.State}");
 
+            // Scenario I: Pre-apply freshSpk != 0 external-output restore branch in TvDspGuard.Update()
+            // 1) Engaged on TV speakers -> stale cached fastSpk=0, config switch triggers needApply, pre-apply forceRefresh=true returns spk=2 (eARC) ->
+            //    MUST restore stock TV DSP (SM=5, AV=0, ALSA AV=0), clear Engaged=false, transition to standby/standby-external, and NEVER apply new Dialog config!
+            var tExt = tYtIdle.AddSeconds(5);
+            var outExtTv = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 1, false, tExt, TvDspGuard.StockAiSoundValue, 0, 5);
+            OutputDetector.FastSpeakerSelectionOverride = _ => 0;
+            var snapExtEngaged = TvDspGuard.Update(nightBaseCfg, outExtTv, nightPlan, new MuseSinkSnapshot(false, true), tExt);
+            Assert(snapExtEngaged.Engaged && mockSm0 == 1 && mockAv0 == 1 && mockAlsaAv == 1,
+                $"Scenario I setup Night engage failed: engaged={snapExtEngaged.Engaged} sm0={mockSm0} av0={mockAv0}");
+
+            // Now simulate stale 2s cache still returning 0 (forceRefresh=false) while fresh hardware check returns 2 (forceRefresh=true)
+            int preApplyForceRefreshCalls = 0;
+            OutputDetector.FastSpeakerSelectionOverride = forceRefresh =>
+            {
+                if (forceRefresh) { preApplyForceRefreshCalls++; return 2; }
+                return 0;
+            };
+            var tExtSwitch = tExt.AddMilliseconds(500);
+            var outExtStale = outExtTv with { ProbedAtUtc = tExtSwitch };
+            var snapExtRestored = TvDspGuard.Update(dialog6Cfg, outExtStale, Trampoline.ComputeEffectiveDsp(dialog6Cfg, outExtStale), new MuseSinkSnapshot(false, true), tExtSwitch);
+            Assert(preApplyForceRefreshCalls >= 1, "Pre-apply guard must call TryGetFastSpeakerSelection(forceRefresh: true)");
+            Assert(!snapExtRestored.Engaged && snapExtRestored.State == "standby" && snapExtRestored.Detail == "standby-external",
+                $"Pre-apply freshSpk!=0 must restore and clear Engaged (not leave engaged in standby): engaged={snapExtRestored.Engaged} state={snapExtRestored.State} detail={snapExtRestored.Detail}");
+            Assert(mockSm0 == 5 && mockAv0 == 0 && mockAlsaSm == 5 && mockAlsaAv == 0,
+                $"Pre-apply freshSpk!=0 must restore stock DB TV DSP: sm0={mockSm0} av0={mockAv0} alsaSm={mockAlsaSm} alsaAv={mockAlsaAv}");
+            Assert(TvDspGuard.GetRecentEvents().Last().Kind == "restore" && TvDspGuard.GetRecentEvents().Last().Detail.Contains("standby-external"),
+                "Pre-apply freshSpk!=0 must record restore event with standby-external");
+
+            // 2) Engaged + pre-apply freshSpk=2 + write timeout -> must keep _restoreDirty (retrying/standby-external-restore-retry) and succeed on retry
+            OutputDetector.FastSpeakerSelectionOverride = _ => 0;
+            var tExt2 = tExt.AddSeconds(5);
+            var outExtTv2 = outExtTv with { ProbedAtUtc = tExt2 };
+            var snapExt2Eng = TvDspGuard.Update(nightBaseCfg, outExtTv2, nightPlan, new MuseSinkSnapshot(false, true), tExt2);
+            Assert(snapExt2Eng.Engaged && mockSm0 == 1 && mockAv0 == 1, "Scenario I2 Night engage failed");
+            OutputDetector.FastSpeakerSelectionOverride = forceRefresh => forceRefresh ? 2 : 0;
+            timeoutNextWrite = true;
+            var snapExt2Fail = TvDspGuard.Update(dialog6Cfg, outExtTv2 with { ProbedAtUtc = tExt2.AddMilliseconds(300) }, Trampoline.ComputeEffectiveDsp(dialog6Cfg, outExtTv2), new MuseSinkSnapshot(false, true), tExt2.AddMilliseconds(300));
+            Assert(snapExt2Fail.Engaged && snapExt2Fail.State == "retrying" && snapExt2Fail.Detail == "standby-external-restore-retry",
+                $"Pre-apply freshSpk!=0 restore failure must stay retrying: engaged={snapExt2Fail.Engaged} state={snapExt2Fail.State} detail={snapExt2Fail.Detail}");
+            int scriptsBeforeExtCooldown = executedScripts.Count;
+            var snapExt2Cool = TvDspGuard.Update(dialog6Cfg, outExtTv2 with { ProbedAtUtc = tExt2.AddMilliseconds(600) }, Trampoline.ComputeEffectiveDsp(dialog6Cfg, outExtTv2), new MuseSinkSnapshot(false, true), tExt2.AddMilliseconds(600));
+            Assert(snapExt2Cool.State == "retrying" && executedScripts.Count == scriptsBeforeExtCooldown,
+                "Pre-apply freshSpk!=0 restore failure must respect 1000ms retry cooldown");
+            var snapExt2Ok = TvDspGuard.Update(dialog6Cfg, outExtTv2 with { ProbedAtUtc = tExt2.AddMilliseconds(1500) }, Trampoline.ComputeEffectiveDsp(dialog6Cfg, outExtTv2), new MuseSinkSnapshot(false, true), tExt2.AddMilliseconds(1500));
+            Assert(!snapExt2Ok.Engaged && snapExt2Ok.State == "standby" && snapExt2Ok.Detail == "standby-external" && mockSm0 == 5 && mockAv0 == 0,
+                $"Pre-apply freshSpk!=0 retry must finish restore cleanly: engaged={snapExt2Ok.Engaged} state={snapExt2Ok.State} sm0={mockSm0} av0={mockAv0}");
+
+            // 3) Unengaged + stale cache 0 + pre-apply freshSpk=2 -> must abort BEFORE ApplyGuardLocked with ZERO AVOC calls
+            int scriptsBeforeUnengExt = executedScripts.Count;
+            var tExt3 = tExt2.AddSeconds(5);
+            var snapExt3 = TvDspGuard.Update(nightBaseCfg, outExtTv with { ProbedAtUtc = tExt3 }, nightPlan, new MuseSinkSnapshot(false, true), tExt3);
+            Assert(!snapExt3.Engaged && snapExt3.State == "standby" && snapExt3.Detail == "standby-external" && executedScripts.Count == scriptsBeforeUnengExt,
+                $"Unengaged pre-apply freshSpk!=0 must abort with 0 AVOC calls: engaged={snapExt3.Engaged} state={snapExt3.State} scriptsDelta={executedScripts.Count - scriptsBeforeUnengExt}");
+            OutputDetector.FastSpeakerSelectionOverride = null;
+
+            // Scenario J: Failed standby-idle hysteresis restore stays in retrying across 1000ms cooldown (never flickers back to hysteresis-hold),
+            // and resuming playback on TV speakers after a failed restore triggers resume-after-restore-fail re-apply!
+            var tJ = tExt3.AddSeconds(5);
+            var outJActive = outExtTv with { ProbedAtUtc = tJ };
+            var outJIdle = outIdle12 with { ProbedAtUtc = tJ };
+            var snapJEng = TvDspGuard.Update(nightBaseCfg, outJActive, nightPlan, new MuseSinkSnapshot(false, true), tJ);
+            Assert(snapJEng.Engaged && mockSm0 == 1 && mockAv0 == 1, "Scenario J Night engage failed");
+            // Stop playback -> hysteresis hold -> expire with restore write timeout
+            var snapJHold = TvDspGuard.Update(nightBaseCfg, outJIdle with { ProbedAtUtc = tJ.AddMilliseconds(500) }, nightPlan, noSinks, tJ.AddMilliseconds(500));
+            Assert(snapJHold.Engaged && snapJHold.Detail == "hysteresis-hold", $"Scenario J expected hysteresis-hold, got {snapJHold.Detail}");
+            timeoutNextWrite = true;
+            var tJExpire = tJ.AddMilliseconds(500 + TvDspGuard.HysteresisMs + 100);
+            var snapJFail = TvDspGuard.Update(nightBaseCfg, outJIdle with { ProbedAtUtc = tJExpire }, nightPlan, noSinks, tJExpire);
+            Assert(snapJFail.Engaged && snapJFail.State == "retrying" && snapJFail.Detail == "standby-idle-restore-retry",
+                $"Scenario J failed idle restore must enter retrying: state={snapJFail.State} detail={snapJFail.Detail}");
+            // Next tick inside 1000ms cooldown MUST STAY retrying/standby-idle-restore-retry (NOT flicker back to active/hysteresis-hold!)
+            int scriptsBeforeJCool = executedScripts.Count;
+            var snapJCool = TvDspGuard.Update(nightBaseCfg, outJIdle with { ProbedAtUtc = tJExpire.AddMilliseconds(300) }, nightPlan, noSinks, tJExpire.AddMilliseconds(300));
+            Assert(snapJCool.Engaged && snapJCool.State == "retrying" && snapJCool.Detail == "standby-idle-restore-retry" && executedScripts.Count == scriptsBeforeJCool,
+                $"Scenario J cooldown must stay retrying without flickering to hysteresis-hold: state={snapJCool.State} detail={snapJCool.Detail} delta={executedScripts.Count - scriptsBeforeJCool}");
+            // After 1000ms cooldown -> retry restores cleanly
+            var snapJOk = TvDspGuard.Update(nightBaseCfg, outJIdle with { ProbedAtUtc = tJExpire.AddMilliseconds(1100) }, nightPlan, noSinks, tJExpire.AddMilliseconds(1100));
+            Assert(!snapJOk.Engaged && snapJOk.State == "standby" && snapJOk.Detail == "standby-idle" && mockSm0 == 5 && mockAv0 == 0,
+                $"Scenario J retry must restore stock cleanly: engaged={snapJOk.Engaged} state={snapJOk.State} sm0={mockSm0} av0={mockAv0}");
+
+            // Scenario J2: Resume playback on TV speakers while _restoreDirty is true (after partial/failed restore) must re-apply live AVOC!
+            var tJ2 = tJExpire.AddSeconds(5);
+            var snapJ2Eng = TvDspGuard.Update(nightBaseCfg, outExtTv with { ProbedAtUtc = tJ2 }, nightPlan, new MuseSinkSnapshot(false, true), tJ2);
+            Assert(snapJ2Eng.Engaged && mockSm0 == 1 && mockAv0 == 1, "Scenario J2 Night engage failed");
+            TvDspGuard.Update(nightBaseCfg, outIdle12 with { ProbedAtUtc = tJ2.AddMilliseconds(100) }, nightPlan, noSinks, tJ2.AddMilliseconds(100));
+            timeoutNextWrite = true;
+            var tJ2Fail = tJ2.AddMilliseconds(100 + TvDspGuard.HysteresisMs + 100);
+            var snapJ2Fail = TvDspGuard.Update(nightBaseCfg, outIdle12 with { ProbedAtUtc = tJ2Fail }, nightPlan, noSinks, tJ2Fail);
+            Assert(snapJ2Fail.State == "retrying", "Scenario J2 expected retrying state");
+            // Simulate partial restore having reverted SM0/AV0 back to stock while stale AudioOutputState still reports Night (SCN=0, AV=1, SM=1),
+            // then playback resumes immediately on TV speakers -> hadRestoreDirty MUST force resume-after-restore-fail re-apply!
+            mockSm0 = 5; mockAlsaSm = 5; mockAv0 = 0; mockAlsaAv = 0;
+            var outJ2Clean = outExtTv with { ProbedAtUtc = tJ2Fail.AddMilliseconds(200), DnseScene = 0, AlsaAutoVol = 1, AlsaSoundMode = 1 };
+            var snapJ2Resume = TvDspGuard.Update(nightBaseCfg, outJ2Clean, nightPlan, new MuseSinkSnapshot(false, true), tJ2Fail.AddMilliseconds(200));
+            Assert(snapJ2Resume.Engaged && snapJ2Resume.State == "active" && mockSm0 == 1 && mockAv0 == 1,
+                $"Scenario J2 resume after failed restore must heal partial AVOC restore: engaged={snapJ2Resume.Engaged} sm0={mockSm0} av0={mockAv0}");
+            Assert(TvDspGuard.GetRecentEvents().Any(e => e.Kind == "apply" && e.Detail.Contains("resume-after-restore-fail")),
+                "Scenario J2 must record apply with reason=resume-after-restore-fail");
+
             // Scenario E: Event ring buffer strictly caps at MaxEvents (20) with FIFO eviction
             for (int eIdx = 0; eIdx < 25; eIdx++)
             {
@@ -1118,6 +1229,84 @@ public static class Program
         finally
         {
             TvDspGuard.ResetForTest();
+        }
+
+        // 8. Verify AlsaEventMonitor control classification & AlsaWakeCoalescer burst throttling
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("main out source select") == AlsaWakeKind.Stream, "Classify main out source select as Stream");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("main out mute") == AlsaWakeKind.Stream, "Classify main out mute as Stream");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dec0 out lock state") == AlsaWakeKind.Stream, "Classify dec0 out lock state as Stream");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("audio info dec0 codec") == AlsaWakeKind.Stream, "Classify audio info dec0 codec as Stream");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("atmos present info") == AlsaWakeKind.Stream, "Classify atmos present info as Stream");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("earc out enable") == AlsaWakeKind.Routing, "Classify earc out enable as Routing");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("arc out enable") == AlsaWakeKind.Routing, "Classify arc out enable as Routing");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("symphony sound enable") == AlsaWakeKind.Routing, "Classify symphony sound enable as Routing");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("wifi speaker connected") == AlsaWakeKind.Routing, "Classify wifi speaker connected as Routing");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("bt kernel out buffer enable") == AlsaWakeKind.Routing, "Classify bt kernel out buffer enable as Routing");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("pass through out") == AlsaWakeKind.Routing, "Classify pass through out as Routing");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("spdif out format") == AlsaWakeKind.Routing, "Classify spdif out format as Routing");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("sound mode") == AlsaWakeKind.Dsp, "Classify sound mode as Dsp");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse auto vol") == AlsaWakeKind.Dsp, "Classify dnse auto vol as Dsp");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse 3d sound enable") == AlsaWakeKind.Dsp, "Classify dnse 3d sound enable as Dsp");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse ai sound") == AlsaWakeKind.Dsp, "Classify dnse ai sound as Dsp");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse scene info") == AlsaWakeKind.Telemetry, "Classify dnse scene info as Telemetry");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("master playback volume") == AlsaWakeKind.None, "Unmonitored volume control returns None");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("") == AlsaWakeKind.None && NativeAlsa.AlsaEventMonitor.ClassifyControl(null) == AlsaWakeKind.None, "Empty/null control returns None");
+
+        {
+            var coal = new AlsaWakeCoalescer();
+            var tCoal = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+
+            // Leading-edge Dsp wake fires probe immediately, NEVER triggers full sink scan
+            var dDsp0 = coal.Evaluate(AlsaWakeKind.Dsp, tCoal);
+            Assert(dDsp0.ShouldProbe && !dDsp0.ShouldFullSinkScan && !dDsp0.HasPendingDeferred, "Leading Dsp wake probes without full sink scan");
+
+            // Burst of Dsp wakes inside 2000ms window are coalesced (no probe, no sink scan, pending=true)
+            var dDspBurst1 = coal.Evaluate(AlsaWakeKind.Dsp, tCoal.AddMilliseconds(250));
+            Assert(!dDspBurst1.ShouldProbe && !dDspBurst1.ShouldFullSinkScan && dDspBurst1.HasPendingDeferred, "Dsp burst within window defers probe");
+            var dDspBurst2 = coal.Evaluate(AlsaWakeKind.Dsp, tCoal.AddMilliseconds(1500));
+            Assert(!dDspBurst2.ShouldProbe && !dDspBurst2.ShouldFullSinkScan && dDspBurst2.HasPendingDeferred, "Dsp burst still within 2000ms defers probe");
+
+            // Trailing-edge coalesced Dsp wake fires once at +2000ms even with AlsaWakeKind.None incoming
+            var dDspTrail = coal.Evaluate(AlsaWakeKind.None, tCoal.AddMilliseconds(AlsaWakeCoalescer.DspCoalesceWindowMs));
+            Assert(dDspTrail.ShouldProbe && !dDspTrail.ShouldFullSinkScan && !dDspTrail.HasPendingDeferred, "Trailing Dsp wake fires once after 2000ms without sink scan");
+            var dDspQuiet = coal.Evaluate(AlsaWakeKind.None, tCoal.AddMilliseconds(AlsaWakeCoalescer.DspCoalesceWindowMs + 250));
+            Assert(!dDspQuiet.ShouldProbe && !dDspQuiet.ShouldFullSinkScan && !dDspQuiet.HasPendingDeferred, "No duplicate probe after trailing Dsp wake drains");
+
+            // Stream & Routing events ALWAYS bypass cooldown and trigger BOTH ShouldProbe and ShouldFullSinkScan immediately
+            var dRouting = coal.Evaluate(AlsaWakeKind.Routing, tCoal.AddMilliseconds(AlsaWakeCoalescer.DspCoalesceWindowMs + 100));
+            Assert(dRouting.ShouldProbe && dRouting.ShouldFullSinkScan && !dRouting.HasPendingDeferred, "Routing bypasses cooldown with immediate probe + sink scan");
+            var dStream = coal.Evaluate(AlsaWakeKind.Stream, tCoal.AddMilliseconds(AlsaWakeCoalescer.DspCoalesceWindowMs + 150));
+            Assert(dStream.ShouldProbe && dStream.ShouldFullSinkScan && !dStream.HasPendingDeferred, "Stream bypasses cooldown with immediate probe + sink scan");
+
+            // Noisy Telemetry (dnse scene info) when allowTelemetryWake=false (steady-state AI=1) is completely suppressed (0 probes, 0 sink scans)
+            var tTel = tCoal.AddSeconds(20);
+            var dTelSuppressed = coal.Evaluate(AlsaWakeKind.Telemetry, tTel, allowTelemetryWake: false);
+            Assert(!dTelSuppressed.ShouldProbe && !dTelSuppressed.ShouldFullSinkScan && !dTelSuppressed.HasPendingDeferred, "Telemetry suppressed during steady-state AI=1");
+
+            // When allowTelemetryWake=true (e.g. AI=0 or 3D active), Telemetry probes at most once per TelemetryCoalesceWindowMs (5000ms) and NEVER triggers sink scan
+            var dTel1 = coal.Evaluate(AlsaWakeKind.Telemetry, tTel, allowTelemetryWake: true);
+            Assert(dTel1.ShouldProbe && !dTel1.ShouldFullSinkScan, "Telemetry wake probes when allowed without full sink scan");
+            var dTelBurst = coal.Evaluate(AlsaWakeKind.Telemetry, tTel.AddMilliseconds(1000), allowTelemetryWake: true);
+            Assert(!dTelBurst.ShouldProbe && !dTelBurst.ShouldFullSinkScan && dTelBurst.HasPendingDeferred, "Telemetry burst defers within 5000ms window");
+            var dTelTrail = coal.Evaluate(AlsaWakeKind.None, tTel.AddMilliseconds(AlsaWakeCoalescer.TelemetryCoalesceWindowMs), allowTelemetryWake: true);
+            Assert(dTelTrail.ShouldProbe && !dTelTrail.ShouldFullSinkScan && !dTelTrail.HasPendingDeferred, "Telemetry trailing wake fires after 5000ms without sink scan");
+
+            // External probe completion clears pending deferred wakes ONLY when probeStartedUtc >= pending event time
+            var tNotifyBase = tTel.AddMilliseconds(AlsaWakeCoalescer.TelemetryCoalesceWindowMs);
+            var dStalePending = coal.Evaluate(AlsaWakeKind.Dsp, tNotifyBase.AddMilliseconds(100));
+            Assert(!dStalePending.ShouldProbe && dStalePending.HasPendingDeferred, "Dsp event inside cooldown becomes pending");
+            // Stale async probe started at +50ms (BEFORE +100ms Dsp event) completes at +200ms -> MUST NOT wipe pending Dsp!
+            coal.NotifyProbeCompleted(tNotifyBase.AddMilliseconds(200), probeStartedUtc: tNotifyBase.AddMilliseconds(50));
+            var dAfterStaleNotify = coal.Evaluate(AlsaWakeKind.None, tNotifyBase.AddMilliseconds(200 + AlsaWakeCoalescer.DspCoalesceWindowMs));
+            Assert(dAfterStaleNotify.ShouldProbe && !dAfterStaleNotify.ShouldFullSinkScan && !dAfterStaleNotify.HasPendingDeferred,
+                "Stale async probe completion must preserve newer pending Dsp wake until trailing edge fires");
+
+            // Fresh probe started at +150ms (AFTER +100ms Dsp event) completes at +200ms -> clears pending Dsp cleanly!
+            var tFreshBase = tNotifyBase.AddMilliseconds(200 + AlsaWakeCoalescer.DspCoalesceWindowMs);
+            coal.Evaluate(AlsaWakeKind.Dsp, tFreshBase.AddMilliseconds(100));
+            coal.NotifyProbeCompleted(tFreshBase.AddMilliseconds(200), probeStartedUtc: tFreshBase.AddMilliseconds(150));
+            var dAfterNotify = coal.Evaluate(AlsaWakeKind.None, tFreshBase.AddMilliseconds(3000));
+            Assert(!dAfterNotify.ShouldProbe && !dAfterNotify.HasPendingDeferred, "Fresh NotifyProbeCompleted clears pending deferred wakes");
         }
 
         // Real process RunProcessResult / RunShellResult tests (success, non-zero exit, and real timeout)
@@ -1224,24 +1413,138 @@ public static class Program
         return (fw.Ok && allMatch) ? 0 : 1;
     }
 
-    private static int RunBenchNative()
+    private static int RunBenchNative(string[] args)
     {
-        var swProbe = Stopwatch.StartNew();
+        int alsaListenMs = 5000;
+        for (int i = 1; i < args.Length - 1; i++)
+        {
+            if (args[i] == "--alsa-listen-ms" && int.TryParse(args[i + 1], out int parsedMs))
+            {
+                alsaListenMs = Math.Clamp(parsedMs, 0, 30000);
+                i++;
+            }
+        }
+
+        var swProbeCold = Stopwatch.StartNew();
         var output = OutputDetector.Probe();
-        swProbe.Stop();
+        swProbeCold.Stop();
+
+        var swProbeWarm = Stopwatch.StartNew();
+        var outputWarm = OutputDetector.Probe();
+        swProbeWarm.Stop();
+
+        var swFastAlsa = Stopwatch.StartNew();
+        NativeAlsa.TryReadMainOutSource(out int fastSrc);
+        NativeAlsa.TryReadDec0Locked(out bool fastLock);
+        swFastAlsa.Stop();
+
+        var swFastSpk = Stopwatch.StartNew();
+        int? cachedSpk = OutputDetector.TryGetFastSpeakerSelection();
+        swFastSpk.Stop();
+
+        var swFreshSpk = Stopwatch.StartNew();
+        int? freshSpk = OutputDetector.TryGetFastSpeakerSelection(forceRefresh: true);
+        swFreshSpk.Stop();
+
+        int musePid = MusePatcher.FindMuseServerPid();
+        var swSinkCold = Stopwatch.StartNew();
+        var sinkCold = OutputDetector.ProbeMuseSinks(musePid, forceFullScan: true);
+        swSinkCold.Stop();
+        var swSinkFullWarm = Stopwatch.StartNew();
+        var sinkFullWarm = OutputDetector.ProbeMuseSinks(musePid, forceFullScan: true);
+        swSinkFullWarm.Stop();
+        var swSinkWarm = Stopwatch.StartNew();
+        var sinkWarm = OutputDetector.ProbeMuseSinks(musePid, forceFullScan: false);
+        swSinkWarm.Stop();
+
+        var swBoostFull = Stopwatch.StartNew();
+        int boostedFull = OutputDetector.BoostHttpStreamingThreads(musePid, forceFullScan: true);
+        swBoostFull.Stop();
+        var swBoostWarm = Stopwatch.StartNew();
+        int boostedWarm = OutputDetector.BoostHttpStreamingThreads(musePid, forceFullScan: false);
+        swBoostWarm.Stop();
+
         var (avoc, avocMs) = TvDspGuard.BenchmarkReadAvocBatch();
+
+        // Read-only ALSA event monitor observation window (does not modify any ALSA/AVOC controls or disturb active playback)
+        bool alsaMonitorActive = false;
+        int alsaTotalEvents = 0;
+        int alsaStreamEvents = 0, alsaRoutingEvents = 0, alsaDspEvents = 0, alsaTelemetryEvents = 0, alsaUnmonitoredEvents = 0;
+        var alsaEventsByControl = new Dictionary<string, int>(StringComparer.Ordinal);
+        double alsaObservedMs = 0;
+        using (var mon = new NativeAlsa.AlsaEventMonitor())
+        {
+            alsaMonitorActive = mon.IsActive;
+            if (mon.IsActive && alsaListenMs > 0)
+            {
+                var swMon = Stopwatch.StartNew();
+                while (swMon.ElapsedMilliseconds < alsaListenMs)
+                {
+                    int rem = (int)Math.Max(1, Math.Min(250, alsaListenMs - swMon.ElapsedMilliseconds));
+                    mon.WaitForEvents(rem, alsaEventsByControl);
+                }
+                swMon.Stop();
+                alsaObservedMs = Math.Round(swMon.Elapsed.TotalMilliseconds, 1);
+                foreach (var kv in alsaEventsByControl)
+                {
+                    alsaTotalEvents += kv.Value;
+                    var kind = NativeAlsa.AlsaEventMonitor.ClassifyControl(kv.Key);
+                    if (kind == AlsaWakeKind.Stream) alsaStreamEvents += kv.Value;
+                    else if (kind == AlsaWakeKind.Routing) alsaRoutingEvents += kv.Value;
+                    else if (kind == AlsaWakeKind.Dsp) alsaDspEvents += kv.Value;
+                    else if (kind == AlsaWakeKind.Telemetry) alsaTelemetryEvents += kv.Value;
+                    else alsaUnmonitoredEvents += kv.Value;
+                }
+            }
+        }
+
         Console.WriteLine(JsonSerializer.Serialize(new
         {
-            ok = output.Ok,
+            ok = output.Ok && outputWarm.Ok,
             nativeAlsa = NativeAlsa.IsAvailable,
             nativeAvoc = NativeAvoc.IsAvailable,
-            probeMs = Math.Round(swProbe.Elapsed.TotalMilliseconds, 2),
+            cachedAlsaElems = NativeAlsa.CachedElementCount,
+            probeMs = Math.Round(swProbeCold.Elapsed.TotalMilliseconds, 2),
+            probeWarmMs = Math.Round(swProbeWarm.Elapsed.TotalMilliseconds, 2),
+            fastAlsaPairMs = Math.Round(swFastAlsa.Elapsed.TotalMilliseconds, 3),
+            cachedSpkMs = Math.Round(swFastSpk.Elapsed.TotalMilliseconds, 3),
+            freshSpkMs = Math.Round(swFreshSpk.Elapsed.TotalMilliseconds, 3),
+            sinkColdMs = Math.Round(swSinkCold.Elapsed.TotalMilliseconds, 3),
+            sinkFullWarmMs = Math.Round(swSinkFullWarm.Elapsed.TotalMilliseconds, 3),
+            sinkWarmMs = Math.Round(swSinkWarm.Elapsed.TotalMilliseconds, 3),
+            boostFullMs = Math.Round(swBoostFull.Elapsed.TotalMilliseconds, 3),
+            boostWarmMs = Math.Round(swBoostWarm.Elapsed.TotalMilliseconds, 3),
+            boostedFull,
+            boostedWarm,
+            musePid,
+            mmpcmOpen = sinkWarm.MmpcmOpen,
+            hwComprOpen = sinkWarm.HwComprOpen,
             avocBatchMs = Math.Round(avocMs, 2),
-            mainOutSource = output.MainOutSource,
-            mainOutMuted = output.MainOutMuted,
-            dec0Locked = output.Dec0Locked,
-            alsaAutoVol = output.AlsaAutoVol,
-            alsaSoundMode = output.AlsaSoundMode,
+            alsaMonitorActive,
+            alsaListenMs = alsaObservedMs,
+            alsaTotalEvents,
+            alsaEventsByKind = new
+            {
+                stream = alsaStreamEvents,
+                routing = alsaRoutingEvents,
+                dsp = alsaDspEvents,
+                telemetry = alsaTelemetryEvents,
+                unmonitored = alsaUnmonitoredEvents
+            },
+            alsaEventsByControl,
+            fastSrc,
+            fastLock,
+            cachedSpk,
+            freshSpk,
+            mainOutSource = outputWarm.MainOutSource,
+            mainOutMuted = outputWarm.MainOutMuted,
+            dec0Locked = outputWarm.Dec0Locked,
+            dec0Codec = outputWarm.Dec0Codec,
+            spdifFormat = outputWarm.SpdifFormat,
+            dnseScene = outputWarm.DnseScene,
+            dnse3dOn = outputWarm.Dnse3dOn,
+            alsaAutoVol = outputWarm.AlsaAutoVol,
+            alsaSoundMode = outputWarm.AlsaSoundMode,
             liveSm = avoc.LiveSm,
             dbSm = avoc.DbSm,
             liveAv = avoc.LiveAv,
@@ -1312,9 +1615,17 @@ public static class Program
         int? lastSwChannels = null;
         string activePath = "idle";
         DateTime lastOutputProbeUtc = DateTime.UtcNow;
+        DateTime lastCfgPollUtc = DateTime.UtcNow;
+        DateTime lastFullSinkScanUtc = DateTime.MinValue;
+        DateTime lastSwChReadUtc = DateTime.MinValue;
+        DateTime lastHttpBoostUtc = DateTime.MinValue;
+        DateTime lastHttpFullScanUtc = DateTime.MinValue;
+        DateTime? pendingHttpBoostUtc = null;
         AudioOutputState output = OutputDetector.Probe();
         int? fastPrevSrc = output.MainOutSource;
         bool? fastPrevLock = output.Dec0Locked;
+        int? fastPrevSpk = output.SpeakerSelection;
+        int? cachedSwCh = null;
         TvDspGuardSnapshot guardSnap = TvDspGuard.GetSnapshot();
         Task<AudioOutputState>? probeTask = null;
         int probeEpoch = 0;
@@ -1405,7 +1716,11 @@ public static class Program
         using var cfgWakeEvent = new AutoResetEvent(false);
         var alsaWakeEvent = new AutoResetEvent(false);
         var alsaMonitor = new NativeAlsa.AlsaEventMonitor();
-        int alsaWakeFlag = 0;
+        var alsaCoalescer = new AlsaWakeCoalescer();
+        alsaCoalescer.NotifyProbeCompleted(lastOutputProbeUtc);
+        int alsaWakeMask = 0;
+        int cfgDirtyFlag = 1;
+        WaitHandle[] mainWaitHandles = { stopCts.Token.WaitHandle, cfgWakeEvent, alsaWakeEvent };
         Thread? alsaThread = null;
         if (alsaMonitor.IsActive)
         {
@@ -1413,10 +1728,16 @@ public static class Program
             {
                 while (!stopCts.IsCancellationRequested)
                 {
-                    if (alsaMonitor.WaitForRelevantEvent(250))
+                    AlsaWakeKind evKind = alsaMonitor.WaitForEvents(500);
+                    if (evKind != AlsaWakeKind.None)
                     {
-                        Interlocked.Exchange(ref alsaWakeFlag, 1);
-                        try { alsaWakeEvent.Set(); } catch { }
+                        Interlocked.Or(ref alsaWakeMask, (int)evKind);
+                        // Wake the 250 ms main loop immediately for Stream/Routing/Dsp events;
+                        // pure Telemetry (dnse scene info) rides the normal tick so bursts cannot spin the main thread.
+                        if ((evKind & ~AlsaWakeKind.Telemetry) != AlsaWakeKind.None)
+                        {
+                            try { alsaWakeEvent.Set(); } catch { }
+                        }
                     }
                 }
             }) { IsBackground = true, Name = "alsa-events", Priority = ThreadPriority.AboveNormal };
@@ -1435,8 +1756,8 @@ public static class Program
                     IncludeSubdirectories = false,
                     EnableRaisingEvents = true
                 };
-                FileSystemEventHandler onCfgFs = (_, _) => { try { cfgWakeEvent.Set(); } catch { } };
-                RenamedEventHandler onCfgRen = (_, e) => { if (string.Equals(e.Name, cfgFile, StringComparison.Ordinal)) { try { cfgWakeEvent.Set(); } catch { } } };
+                FileSystemEventHandler onCfgFs = (_, _) => { Interlocked.Exchange(ref cfgDirtyFlag, 1); try { cfgWakeEvent.Set(); } catch { } };
+                RenamedEventHandler onCfgRen = (_, e) => { if (string.Equals(e.Name, cfgFile, StringComparison.Ordinal)) { Interlocked.Exchange(ref cfgDirtyFlag, 1); try { cfgWakeEvent.Set(); } catch { } } };
                 cfgWatcher.Changed += onCfgFs;
                 cfgWatcher.Created += onCfgFs;
                 cfgWatcher.Renamed += onCfgRen;
@@ -1451,6 +1772,8 @@ public static class Program
         using var openMonitor = new MusePatcher.FileOpenMonitor(Trampoline.LIB_MMPCM);
         var mmpcmThread = new Thread(() =>
         {
+            int lastFallbackPid = 0;
+            DateTime lastFallbackScanUtc = DateTime.MinValue;
             while (!stopCts.IsCancellationRequested)
             {
                 int targetPid;
@@ -1464,12 +1787,22 @@ public static class Program
                 }
                 if (!shouldWatch)
                 {
-                    WaitMs(100, stopCts.Token);
+                    WaitMs(500, stopCts.Token);
                     continue;
                 }
 
-                bool opened = openMonitor.WaitForOpen(100);
+                bool inotifyActive = openMonitor.IsActive;
+                bool opened = openMonitor.WaitForOpen(inotifyActive ? 500 : 100);
                 if (stopCts.IsCancellationRequested) break;
+
+                if (!opened && inotifyActive)
+                {
+                    DateTime nowUtc = DateTime.UtcNow;
+                    if (targetPid == lastFallbackPid && (nowUtc - lastFallbackScanUtc).TotalMilliseconds < 5000)
+                        continue;
+                    lastFallbackPid = targetPid;
+                    lastFallbackScanUtc = nowUtc;
+                }
 
                 int tries = opened ? 40 : 1;
                 for (int t = 0; t < tries && !stopCts.IsCancellationRequested; t++)
@@ -1532,23 +1865,32 @@ public static class Program
                     }
                 }
 
-                // 2. Reload config JSON by content (safe against coarse tmpfs mtime granularity!)
+                DateTime tickNowUtc = DateTime.UtcNow;
+
+                // 2. Reload config JSON when FileSystemWatcher flags a change (or 2 s safety fallback)
                 bool cfgChanged = false;
-                if (File.Exists(configPath))
+                bool shouldCheckCfg = cfgWatcher == null ||
+                    Interlocked.Exchange(ref cfgDirtyFlag, 0) != 0 ||
+                    (tickNowUtc - lastCfgPollUtc).TotalMilliseconds >= 2000;
+                if (shouldCheckCfg)
                 {
-                    DspConfig? reloaded = TryReloadConfig(configPath, ref lastCfgRaw);
-                    if (reloaded != null)
+                    lastCfgPollUtc = tickNowUtc;
+                    if (File.Exists(configPath))
                     {
-                        lock (stateLock)
+                        DspConfig? reloaded = TryReloadConfig(configPath, ref lastCfgRaw);
+                        if (reloaded != null)
                         {
-                            cfg = reloaded;
-                            string fp = cfg.Fingerprint();
-                            if (fp != lastCfgFp) { cfgChanged = true; lastCfgFp = fp; }
+                            lock (stateLock)
+                            {
+                                cfg = reloaded;
+                                string fp = cfg.Fingerprint();
+                                if (fp != lastCfgFp) { cfgChanged = true; lastCfgFp = fp; }
+                            }
                         }
                     }
                 }
 
-                // 3. Probe TV output asynchronously every 1.5 s so RunWatch never stalls on vconftool/amixer
+                // 3. Harvest completed async TV output probe (periodic launch runs after sync-probe check to avoid duplicate probes)
                 bool outChanged = false;
                 bool telChanged = false;
                 if (probeTask != null && probeTask.IsCompleted)
@@ -1561,21 +1903,22 @@ public static class Program
                             if (probed.Ok || !output.Ok)
                             {
                                 output = probed;
+                                fastPrevSrc = probed.MainOutSource;
+                                fastPrevLock = probed.Dec0Locked;
+                                fastPrevSpk = probed.SpeakerSelection;
                                 string ofp = output.Fingerprint();
                                 if (ofp != lastOutFp) { outChanged = true; lastOutFp = ofp; }
                                 string tfp = output.TelemetryFingerprint();
                                 if (tfp != lastTelFp) { telChanged = true; lastTelFp = tfp; }
                             }
                         }
+                        alsaCoalescer.NotifyProbeCompleted(
+                            tickNowUtc,
+                            probed.ProbedAtUtc != DateTime.MinValue ? probed.ProbedAtUtc : (DateTime?)null);
                     }
                     probeTask = null;
                 }
-                if (probeTask == null && (DateTime.UtcNow - lastOutputProbeUtc).TotalMilliseconds >= 1500)
-                {
-                    lastOutputProbeUtc = DateTime.UtcNow;
-                    activeProbeEpoch = probeEpoch;
-                    probeTask = Task.Run(OutputDetector.Probe);
-                }
+                int periodicProbeMs = alsaMonitor.IsActive ? 15000 : 3000;
 
                 // 4. Watch muse-server PID + starttime & apply/re-apply or update live HDR via 3-step seqlock
                 int trackedPid;
@@ -1610,14 +1953,16 @@ public static class Program
                 }
 
                 var plan = Trampoline.ComputeEffectiveDsp(cfgSnap, outSnap);
-                var sinkSnap = (cfgEnabled && curMusePid > 1)
-                    ? OutputDetector.ProbeMuseSinks(curMusePid)
-                    : new MuseSinkSnapshot(false, false);
+                AlsaWakeKind rawAlsaWake = (AlsaWakeKind)Interlocked.Exchange(ref alsaWakeMask, 0);
+                // Suppress noisy dnse scene info telemetry wakes during steady-state AI=1 playback (no 3D collision risk)
+                bool allowTelemetryWake = !(outSnap.DnseScene > 0 && outSnap.Dnse3dOn != true);
+                AlsaWakeDecision alsaDecision = alsaCoalescer.Evaluate(rawAlsaWake, tickNowUtc, allowTelemetryWake);
 
-                // Refresh output telemetry immediately on ALSA event, fast SRC/LOCK transition, or mmpcmsink/HW sink open/close
-                bool alsaWakeSignaled = Interlocked.Exchange(ref alsaWakeFlag, 0) != 0;
+                // Fast O(1) SRC/LOCK/SPK checks run BEFORE sink probe so stream transitions trigger immediate full sink scan
+                // while idle ticks without transitions skip /proc/<pid>/fd entirely until fullSinkIntervalMs elapses!
                 bool fastSrcChanged = false;
                 bool fastLockChanged = false;
+                bool fastSpkChanged = false;
                 if (NativeAlsa.IsAvailable)
                 {
                     if (NativeAlsa.TryReadMainOutSource(out int curFastSrc) && curFastSrc != fastPrevSrc)
@@ -1631,21 +1976,53 @@ public static class Program
                         fastLockChanged = true;
                     }
                 }
+                int? curFastSpk = OutputDetector.TryGetFastSpeakerSelection();
+                if (curFastSpk.HasValue && curFastSpk != fastPrevSpk)
+                {
+                    fastPrevSpk = curFastSpk;
+                    fastSpkChanged = true;
+                }
+
+                int fullSinkIntervalMs = (prevMmpcmOpen || prevHwComprOpen) ? 5000 : 1000;
+                bool needFullSinkScan = alsaDecision.ShouldFullSinkScan ||
+                    fastSrcChanged ||
+                    fastLockChanged ||
+                    curMusePid != trackedPid ||
+                    (tickNowUtc - lastFullSinkScanUtc).TotalMilliseconds >= fullSinkIntervalMs;
+                MuseSinkSnapshot sinkSnap;
+                if (!cfgEnabled || curMusePid <= 1)
+                {
+                    sinkSnap = new MuseSinkSnapshot(false, false);
+                }
+                else if (needFullSinkScan || prevMmpcmOpen || prevHwComprOpen)
+                {
+                    sinkSnap = OutputDetector.ProbeMuseSinks(curMusePid, forceFullScan: needFullSinkScan);
+                    if (needFullSinkScan) lastFullSinkScanUtc = tickNowUtc;
+                }
+                else
+                {
+                    sinkSnap = new MuseSinkSnapshot(false, false);
+                }
+
                 bool sinkChanged = sinkSnap.MmpcmOpen != prevMmpcmOpen || sinkSnap.HwComprOpen != prevHwComprOpen;
                 if (sinkChanged)
                 {
                     prevMmpcmOpen = sinkSnap.MmpcmOpen;
                     prevHwComprOpen = sinkSnap.HwComprOpen;
                 }
-                if (alsaWakeSignaled || fastSrcChanged || fastLockChanged || sinkChanged)
+                if (alsaDecision.ShouldProbe || fastSrcChanged || fastLockChanged || fastSpkChanged || sinkChanged)
                 {
                     var freshOut = OutputDetector.Probe();
                     if (freshOut.Ok || !outSnap.Ok)
                     {
                         probeEpoch++;
                         lastOutputProbeUtc = DateTime.UtcNow;
+                        alsaCoalescer.NotifyProbeCompleted(
+                            lastOutputProbeUtc,
+                            freshOut.ProbedAtUtc != DateTime.MinValue ? freshOut.ProbedAtUtc : (DateTime?)null);
                         fastPrevSrc = freshOut.MainOutSource;
                         fastPrevLock = freshOut.Dec0Locked;
+                        fastPrevSpk = freshOut.SpeakerSelection;
                         lock (stateLock)
                         {
                             output = freshOut;
@@ -1658,6 +2035,40 @@ public static class Program
                         plan = Trampoline.ComputeEffectiveDsp(cfgSnap, outSnap);
                     }
                 }
+                else if (probeTask == null && (tickNowUtc - lastOutputProbeUtc).TotalMilliseconds >= periodicProbeMs)
+                {
+                    lastOutputProbeUtc = tickNowUtc;
+                    activeProbeEpoch = probeEpoch;
+                    probeTask = Task.Run(OutputDetector.Probe);
+                }
+
+                // Keep mmhttpsrc_task / http_streaming_ / queue2 above normal nice 0 during active playback so high-bitrate 4K VOD I/O is never starved
+                if (!cfgEnabled || curMusePid <= 1 || (!sinkSnap.MmpcmOpen && !sinkSnap.HwComprOpen))
+                {
+                    pendingHttpBoostUtc = null;
+                }
+                else
+                {
+                    if (sinkChanged)
+                    {
+                        pendingHttpBoostUtc = tickNowUtc.AddMilliseconds(1500);
+                    }
+                    bool settleHttpDue = pendingHttpBoostUtc.HasValue && tickNowUtc >= pendingHttpBoostUtc.Value;
+                    bool periodicFullHttpDue = (tickNowUtc - lastHttpFullScanUtc).TotalMilliseconds >= 15000;
+                    bool periodicCheckDue = (tickNowUtc - lastHttpBoostUtc).TotalMilliseconds >= 3000;
+                    if (sinkChanged || settleHttpDue || periodicFullHttpDue || periodicCheckDue)
+                    {
+                        bool forceHttpFull = sinkChanged || settleHttpDue || periodicFullHttpDue;
+                        if (settleHttpDue) pendingHttpBoostUtc = null;
+                        lastHttpBoostUtc = tickNowUtc;
+                        if (forceHttpFull) lastHttpFullScanUtc = tickNowUtc;
+                        int boosted = OutputDetector.BoostHttpStreamingThreads(curMusePid, forceFullScan: forceHttpFull);
+                        if (boosted > 0)
+                        {
+                            Console.WriteLine($"[audio-bridge] boosted {boosted} HTTP streaming thread(s) to nice {OutputDetector.HttpThreadNice} (pid={curMusePid})");
+                        }
+                    }
+                }
 
                 string nextActivePath = OutputDetector.ClassifyActivePath(outSnap, sinkSnap);
                 bool pathChanged = nextActivePath != activePath;
@@ -1665,9 +2076,16 @@ public static class Program
                 // Read live SW input channels from writable rw-p scratch cell while mmpcmsink is open (cleared when closed)
                 uint curMmfBase;
                 lock (stateLock) curMmfBase = mmfBase;
-                int? curSwCh = (sinkSnap.MmpcmOpen && curMusePid > 1 && curMmfBase != 0)
-                    ? MusePatcher.ReadSwChannels(curMusePid, curMmfBase)
-                    : null;
+                if (!sinkSnap.MmpcmOpen || curMusePid <= 1 || curMmfBase == 0)
+                {
+                    cachedSwCh = null;
+                }
+                else if (sinkChanged || cfgChanged || !cachedSwCh.HasValue || (tickNowUtc - lastSwChReadUtc).TotalMilliseconds >= 1500)
+                {
+                    lastSwChReadUtc = tickNowUtc;
+                    cachedSwCh = MusePatcher.ReadSwChannels(curMusePid, curMmfBase);
+                }
+                int? curSwCh = cachedSwCh;
 
                 // Push live HDR update BEFORE TvDspGuard.Update() when already patched so SW DSP switches in <2 ms
                 // instead of waiting ~500 ms for synchronous TV D-Bus AVOC calls!
@@ -1830,7 +2248,7 @@ public static class Program
 
                 try
                 {
-                    WaitHandle.WaitAny(new[] { stopCts.Token.WaitHandle, cfgWakeEvent, alsaWakeEvent }, 120);
+                    WaitHandle.WaitAny(mainWaitHandles, 250);
                 }
                 catch { }
             }

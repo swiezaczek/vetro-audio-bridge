@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace AudioBridge;
@@ -106,52 +107,234 @@ public static class OutputDetector
     [DllImport("libcapi-media-sound-manager-tv.so.0", EntryPoint = "sound_manager_get_speaker_selection", CallingConvention = CallingConvention.Cdecl)]
     private static extern int NativeGetSpeakerSelection(out int speakerSelection);
 
-    public static int? TryGetFastSpeakerSelection()
+    [DllImport("libc", EntryPoint = "readlink", SetLastError = true)]
+    private static extern nint NativeReadlink([MarshalAs(UnmanagedType.LPUTF8Str)] string path, byte[] buf, nuint bufsiz);
+
+    [DllImport("libc", EntryPoint = "setpriority", SetLastError = true)]
+    private static extern int NativeSetPriority(int which, uint who, int prio);
+
+    private const int PRIO_PROCESS = 0;
+    public const int FastSpeakerSelectionCacheMs = 2000;
+    public const int HttpThreadNice = -10;
+
+    private static readonly object _fastSpkLock = new();
+    private static int? _cachedFastSpk;
+    private static DateTime _cachedFastSpkUtc = DateTime.MinValue;
+    internal static Func<bool, int?>? FastSpeakerSelectionOverride;
+
+    public static int? TryGetFastSpeakerSelection(bool forceRefresh = false)
     {
+        if (FastSpeakerSelectionOverride != null) return FastSpeakerSelectionOverride(forceRefresh);
         if (!OperatingSystem.IsLinux()) return null;
+        DateTime now = DateTime.UtcNow;
+        if (!forceRefresh)
+        {
+            lock (_fastSpkLock)
+            {
+                if (_cachedFastSpkUtc != DateTime.MinValue &&
+                    (now - _cachedFastSpkUtc).TotalMilliseconds < FastSpeakerSelectionCacheMs)
+                {
+                    return _cachedFastSpk;
+                }
+            }
+        }
+        int? fresh = null;
         try
         {
-            return NativeGetSpeakerSelection(out int sel) == 0 ? sel : null;
+            fresh = NativeGetSpeakerSelection(out int sel) == 0 ? sel : null;
         }
         catch
         {
-            return null;
+            fresh = null;
         }
+        lock (_fastSpkLock)
+        {
+            _cachedFastSpk = fresh;
+            _cachedFastSpkUtc = DateTime.UtcNow;
+        }
+        return fresh;
     }
 
-    public static MuseSinkSnapshot ProbeMuseSinks(int musePid)
+    private static readonly byte[] MmpcmPrefix = Encoding.ASCII.GetBytes("/dev/snd/comprC2D7");
+    private static readonly byte[] HwCompr10Prefix = Encoding.ASCII.GetBytes("/dev/snd/comprC2D10");
+    private static readonly byte[] HwCompr1Exact = Encoding.ASCII.GetBytes("/dev/snd/comprC2D1");
+    private static readonly byte[] HwCompr2Exact = Encoding.ASCII.GetBytes("/dev/snd/comprC2D2");
+
+    private static readonly object _sinkCacheLock = new();
+    private static readonly byte[] _readlinkBuf = new byte[128];
+    private static int _cachedSinkPid;
+    private static string? _cachedMmpcmFdPath;
+    private static string? _cachedHwComprFdPath;
+
+    private static bool TryReadlink(string path, out int len)
+    {
+        nint n = NativeReadlink(path, _readlinkBuf, (nuint)_readlinkBuf.Length);
+        if (n > 0)
+        {
+            len = (int)n;
+            return true;
+        }
+        len = 0;
+        return false;
+    }
+
+    private static bool MatchesMmpcmTarget(ReadOnlySpan<byte> target) =>
+        target.StartsWith(MmpcmPrefix);
+
+    private static bool MatchesHwComprTarget(ReadOnlySpan<byte> target) =>
+        target.StartsWith(HwCompr10Prefix) ||
+        target.SequenceEqual(HwCompr1Exact) ||
+        target.SequenceEqual(HwCompr2Exact);
+
+    public static MuseSinkSnapshot ProbeMuseSinks(int musePid, bool forceFullScan = false)
     {
         if (!OperatingSystem.IsLinux() || musePid <= 1)
             return new MuseSinkSnapshot(false, false);
 
-        bool mmpcm = false;
-        bool hwCompr = false;
-        try
+        lock (_sinkCacheLock)
         {
-            string fdDir = $"/proc/{musePid}/fd";
-            foreach (var entry in Directory.EnumerateFiles(fdDir))
+            if (_cachedSinkPid != musePid)
             {
-                try
+                _cachedSinkPid = musePid;
+                _cachedMmpcmFdPath = null;
+                _cachedHwComprFdPath = null;
+            }
+
+            // O(1) fast path: when active sink FD is cached and still points to the same ALSA compr node,
+            // verify it in 1-2 readlink syscalls instead of scanning all ~55 FDs in /proc/<pid>/fd!
+            if (!forceFullScan && (_cachedMmpcmFdPath != null || _cachedHwComprFdPath != null))
+            {
+                bool fastMmpcm = _cachedMmpcmFdPath != null &&
+                    TryReadlink(_cachedMmpcmFdPath, out int mLen) &&
+                    MatchesMmpcmTarget(_readlinkBuf.AsSpan(0, mLen));
+                bool fastHw = _cachedHwComprFdPath != null &&
+                    TryReadlink(_cachedHwComprFdPath, out int hLen) &&
+                    MatchesHwComprTarget(_readlinkBuf.AsSpan(0, hLen));
+                if (fastMmpcm)
                 {
-                    var fi = new FileInfo(entry);
-                    string? target = fi.LinkTarget;
-                    if (string.IsNullOrEmpty(target)) continue;
-                    if (target.StartsWith("/dev/snd/comprC2D7", StringComparison.Ordinal))
+                    if (!fastHw) _cachedHwComprFdPath = null;
+                    return new MuseSinkSnapshot(true, fastHw);
+                }
+                if (_cachedMmpcmFdPath == null && fastHw)
+                {
+                    return new MuseSinkSnapshot(false, true);
+                }
+                // Cached FD closed or reassigned -> fall through to full scan
+                if (!fastMmpcm) _cachedMmpcmFdPath = null;
+                if (!fastHw) _cachedHwComprFdPath = null;
+            }
+
+            bool mmpcm = false;
+            bool hwCompr = false;
+            string? foundMmpcmPath = null;
+            string? foundHwPath = null;
+            try
+            {
+                string fdDir = $"/proc/{musePid}/fd";
+                foreach (var entry in Directory.EnumerateFileSystemEntries(fdDir))
+                {
+                    if (!TryReadlink(entry, out int len)) continue;
+                    var span = _readlinkBuf.AsSpan(0, len);
+                    if (!mmpcm && MatchesMmpcmTarget(span))
                     {
                         mmpcm = true;
+                        foundMmpcmPath = entry;
                     }
-                    else if (target.StartsWith("/dev/snd/comprC2D10", StringComparison.Ordinal) ||
-                             target.Equals("/dev/snd/comprC2D1", StringComparison.Ordinal) ||
-                             target.Equals("/dev/snd/comprC2D2", StringComparison.Ordinal))
+                    else if (!hwCompr && MatchesHwComprTarget(span))
                     {
                         hwCompr = true;
+                        foundHwPath = entry;
+                    }
+                    if (mmpcm && hwCompr) break;
+                }
+            }
+            catch { }
+
+            _cachedMmpcmFdPath = foundMmpcmPath;
+            _cachedHwComprFdPath = foundHwPath;
+            return new MuseSinkSnapshot(mmpcm, hwCompr);
+        }
+    }
+
+    public static bool IsHttpStreamingThreadComm(string? comm)
+    {
+        if (string.IsNullOrWhiteSpace(comm)) return false;
+        string s = comm.Trim();
+        return s.StartsWith("mmhttpsrc", StringComparison.Ordinal) ||
+               s.StartsWith("http_streaming", StringComparison.Ordinal) ||
+               s.StartsWith("queue2", StringComparison.Ordinal);
+    }
+
+    private static readonly object _boostLock = new();
+    private static int _boostedPid;
+    private static readonly HashSet<int> _boostedTids = new();
+
+    public static int BoostHttpStreamingThreads(int musePid, bool forceFullScan = false)
+    {
+        if (!OperatingSystem.IsLinux() || musePid <= 1) return 0;
+        lock (_boostLock)
+        {
+            if (_boostedPid != musePid)
+            {
+                _boostedPid = musePid;
+                _boostedTids.Clear();
+            }
+
+            // O(1) fast path: verify already-boosted HTTP TIDs still exist in /proc/<pid>/task/<tid>
+            // instead of reading /comm for all ~50 muse-server threads on every periodic tick.
+            if (!forceFullScan)
+            {
+                if (_boostedTids.Count == 0) return 0;
+                bool allAlive = true;
+                foreach (int tid in _boostedTids)
+                {
+                    if (!Directory.Exists($"/proc/{musePid}/task/{tid}"))
+                    {
+                        allAlive = false;
+                        break;
                     }
                 }
-                catch { }
+                if (allAlive) return 0;
             }
+
+            int boostedNow = 0;
+            HashSet<int>? seen = _boostedTids.Count > 0 ? new HashSet<int>() : null;
+            try
+            {
+                string taskDir = $"/proc/{musePid}/task";
+                foreach (var entry in Directory.EnumerateDirectories(taskDir))
+                {
+                    string name = Path.GetFileName(entry);
+                    if (!int.TryParse(name, out int tid) || tid <= 1) continue;
+                    seen?.Add(tid);
+                    if (_boostedTids.Contains(tid)) continue;
+
+                    string comm;
+                    try
+                    {
+                        comm = File.ReadAllText(Path.Combine(entry, "comm"));
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                    if (!IsHttpStreamingThreadComm(comm)) continue;
+
+                    if (NativeSetPriority(PRIO_PROCESS, (uint)tid, HttpThreadNice) == 0)
+                    {
+                        _boostedTids.Add(tid);
+                        seen?.Add(tid);
+                        boostedNow++;
+                    }
+                }
+                if (seen != null)
+                {
+                    _boostedTids.IntersectWith(seen);
+                }
+            }
+            catch { }
+            return boostedNow;
         }
-        catch { }
-        return new MuseSinkSnapshot(mmpcm, hwCompr);
     }
 
     private static readonly object _dec0ChLock = new();
@@ -196,7 +379,7 @@ public static class OutputDetector
         try
         {
             DateTime startedUtc = DateTime.UtcNow;
-            int? spk = TryGetFastSpeakerSelection();
+            int? spk = TryGetFastSpeakerSelection(forceRefresh: true);
             if (!spk.HasValue)
             {
                 var vconfRes = RunShellResult("vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null", 1500);
