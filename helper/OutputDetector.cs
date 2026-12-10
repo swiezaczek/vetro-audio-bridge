@@ -40,7 +40,7 @@ public sealed record AudioOutputState(
     int? AlsaSoundMode = null)
 {
     public static bool IsSymphonySelection(int? sel) =>
-        sel is 8 or 9 or 10 or 11 or 12 or 16 or 17 or 18;
+        sel is 8 or 10 or 12 or 16 or 17;
 
     public static bool IsBluetoothSelection(int? sel) =>
         sel is 5 or 6;
@@ -58,13 +58,16 @@ public sealed record AudioOutputState(
     public string Summary()
     {
         if (!Ok) return "unknown";
+        // #77, #81: Optical combos (1=optical, 9=TV+optical, 11=optical centre, 18=TV+optical) are S/PDIF 2.0 PCM max
+        if (SpeakerSelection is 1 or 9 or 11 or 18) return "optical";
         if (SymphonyOn || IsSymphonySelection(SpeakerSelection)) return "symphony";
         if (IsBluetoothSelection(SpeakerSelection)) return "bluetooth";
-        if (SpeakerSelection.HasValue && SpeakerSelection.Value != 0 && SpeakerSelection.Value != 2)
+        // #77: Explicit SpeakerSelection == 0 is authoritative tv-speakers (never let lingering earcOn/arcOn/bt/wifi lock out TV Parity Gain or TvDspGuard)
+        if (SpeakerSelection == 0) return ExternalSpeaker ? "external(spk=0)" : "tv-speakers";
+        if (SpeakerSelection.HasValue && SpeakerSelection.Value != 2)
         {
             return SpeakerSelection.Value switch
             {
-                1 => "optical",
                 3 => "sound-share",
                 4 => "wifi-speaker",
                 13 => "headphones",
@@ -79,7 +82,6 @@ public sealed record AudioOutputState(
         if (BtKernelOut) return "bluetooth";
         if (WifiConnected) return "wifi-speaker";
         if (SpeakerSelection == 2) return "hdmi";
-        if (SpeakerSelection == 0) return ExternalSpeaker ? "external(spk=0)" : "tv-speakers";
         if (ExternalSpeaker) return "external";
         return "tv-speakers";
     }
@@ -125,7 +127,7 @@ public static class OutputDetector
     public static int? TryGetFastSpeakerSelection(bool forceRefresh = false)
     {
         if (FastSpeakerSelectionOverride != null) return FastSpeakerSelectionOverride(forceRefresh);
-        if (!OperatingSystem.IsLinux()) return null;
+        if (!Compat.IsLinux()) return null;
         DateTime now = DateTime.UtcNow;
         if (!forceRefresh)
         {
@@ -188,7 +190,7 @@ public static class OutputDetector
 
     public static MuseSinkSnapshot ProbeMuseSinks(int musePid, bool forceFullScan = false)
     {
-        if (!OperatingSystem.IsLinux() || musePid <= 1)
+        if (!Compat.IsLinux() || musePid <= 1)
             return new MuseSinkSnapshot(false, false);
 
         lock (_sinkCacheLock)
@@ -271,7 +273,7 @@ public static class OutputDetector
 
     public static int BoostHttpStreamingThreads(int musePid, bool forceFullScan = false)
     {
-        if (!OperatingSystem.IsLinux() || musePid <= 1) return 0;
+        if (!Compat.IsLinux() || musePid <= 1) return 0;
         lock (_boostLock)
         {
             if (_boostedPid != musePid)
@@ -347,7 +349,7 @@ public static class OutputDetector
         {
             if (_dec0ChProbed) return _dec0ChControl;
         }
-        if (!OperatingSystem.IsLinux())
+        if (!Compat.IsLinux())
         {
             lock (_dec0ChLock) { _dec0ChProbed = true; _dec0ChControl = null; }
             return null;
@@ -373,7 +375,7 @@ public static class OutputDetector
 
     private static AudioOutputState? TryProbeNative()
     {
-        if (!OperatingSystem.IsLinux() || !NativeAlsa.IsAvailable)
+        if (!Compat.IsLinux() || !NativeAlsa.IsAvailable)
             return null;
 
         try
@@ -554,11 +556,44 @@ public static class OutputDetector
         return null;
     }
 
-    private static int? ParseVconfInt(string? s)
+    public static int? ParseVconfInt(string? s)
     {
         if (string.IsNullOrWhiteSpace(s)) return null;
-        var m = Regex.Match(s, @"value\s*=\s*(-?\d+)\b");
+        var m = Regex.Match(s, @"(?:value\s*=\s*|:\s*Int32:\s*|Int32:\s*)(-?\d+)\b", RegexOptions.IgnoreCase);
         return m.Success && int.TryParse(m.Groups[1].Value, out int v) ? v : null;
+    }
+
+    // #79: Card-agnostic /dev/snd/comprC*D* and /dev/snd/pcmC*D*p matcher
+    public static bool IsCardAgnosticAudioSinkPath(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        return Regex.IsMatch(path, @"^/dev/snd/(?:comprC\d+D\d+|pcmC\d+D\d+p)$");
+    }
+
+    // #79: Fallback PlusPlayer/system playback activity check via /proc/asound/card*/pcm*p/sub*/status
+    public static bool HasActiveAlsaPcmRunning()
+    {
+        if (!Compat.IsLinux()) return false;
+        try
+        {
+            if (!Directory.Exists("/proc/asound")) return false;
+            foreach (var cardDir in Directory.GetDirectories("/proc/asound", "card*"))
+            {
+                foreach (var pcmDir in Directory.GetDirectories(cardDir, "pcm*p"))
+                {
+                    foreach (var subDir in Directory.GetDirectories(pcmDir, "sub*"))
+                    {
+                        string statusPath = Path.Combine(subDir, "status");
+                        if (!File.Exists(statusPath)) continue;
+                        string txt = File.ReadAllText(statusPath);
+                        if (txt.IndexOf("state: RUNNING", StringComparison.Ordinal) >= 0)
+                            return true;
+                    }
+                }
+            }
+        }
+        catch { }
+        return false;
     }
 
     private static bool? ParseAlsaBool(string? s)

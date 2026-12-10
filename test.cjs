@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.1.0-beta.1 identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.5.0-beta.1 identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.1.0-beta.1');
+            assert.strictEqual(m.version, '1.5.0-beta.1');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
         });
@@ -141,7 +141,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.1.0-beta.1.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.5.0-beta.1.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
             assert(res.helperInfo && res.helperInfo.dllBytes > 8000, 'helper DLL too small');
@@ -149,9 +149,9 @@ function runAll() {
     });
 
     chain = chain.then(function () {
-        return test('.NET 6 helper --self-test passes (Trampoline, Option 2a, 3-step hdrSeq seqlock, CodeProbe, OutputDetector)', function () {
+        return test('.NET Core 3.1 (rollForward Major) helper --self-test passes (Trampoline, Breakthrough B, ELF32/64, OutputDetector)', function () {
             var dotnet = pack.resolveDotnetExe();
-            var dll = path.join(__dirname, 'helper', 'bin', 'Release', 'net6.0', 'audio-bridge.dll');
+            var dll = path.join(__dirname, 'helper', 'bin', 'Release', 'netcoreapp3.1', 'audio-bridge.dll');
             var r = childProcess.spawnSync(dotnet, ['--roll-forward', 'Major', dll, '--self-test'], {
                 encoding: 'utf8'
             });
@@ -196,7 +196,7 @@ function runAll() {
                 '    print("CAPSTONE_MISSING"); sys.exit(2)',
                 'src = open(sys.argv[1], "r", encoding="utf-8").read()',
                 'def parse_arr(name):',
-                '    m = re.search(r"byte\\[\\]\\s+" + name + r"\\s*=\\s*Convert\\.FromHexString\\(([^;]+)\\);", src, re.S)',
+                '    m = re.search(r"byte\\[\\]\\s+" + name + r"\\s*=\\s*(?:Convert|Compat)\\.FromHexString\\(([^;]+)\\);", src, re.S)',
                 '    assert m, f"missing {name}"',
                 '    hex_str = "".join(re.findall(r"\\"([0-9A-Fa-f]+)\\"", m.group(1)))',
                 '    return bytes.fromhex(hex_str)',

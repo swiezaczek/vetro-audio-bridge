@@ -428,9 +428,9 @@ public static class Program
         var spkExpected = new (int spk, string name)[]
         {
             (0, "tv-speakers"), (1, "optical"), (2, "hdmi"), (3, "sound-share"), (4, "wifi-speaker"),
-            (5, "bluetooth"), (6, "bluetooth"), (8, "symphony"), (9, "symphony"), (10, "symphony"),
-            (11, "symphony"), (12, "symphony"), (13, "headphones"), (14, "line-out"), (15, "usb-headset"),
-            (16, "symphony"), (17, "symphony"), (18, "symphony"), (19, "auracast")
+            (5, "bluetooth"), (6, "bluetooth"), (8, "symphony"), (9, "optical"), (10, "symphony"),
+            (11, "optical"), (12, "symphony"), (13, "headphones"), (14, "line-out"), (15, "usb-headset"),
+            (16, "symphony"), (17, "symphony"), (18, "optical"), (19, "auracast")
         };
         foreach (var (spkVal, expName) in spkExpected)
         {
@@ -623,7 +623,7 @@ public static class Program
         Assert(TvDspGuard.IsOutputFreshSinceApply(staleSameRef, null, DateTime.MinValue), "Before any apply, output is fresh");
 
         // On non-Linux hosts, also exercise TvDspGuard.Update() Atmos tv3dActive=false (HW) vs true (stale Atmos on SW mmpcmsink) & AutoVolActive snapshot transitions
-        if (!OperatingSystem.IsLinux())
+        if (!Compat.IsLinux())
         {
             var hwAtmosOut = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", true, 6, false, 0, true);
             var hwDdOut = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 0, true);
@@ -1330,7 +1330,7 @@ public static class Program
             Assert(errPropOk.Ok && errPropOk.ExitCode == 0, $"POSIX err=0/exit $err ok path failed: {errPropOk}");
         }
 
-        if (OperatingSystem.IsWindows())
+        if (Compat.IsWindows())
         {
             string cmdExe = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
             var rOk = OutputDetector.RunProcessResult(cmdExe, new[] { "/c", "echo PROC_OK" }, 3000);
@@ -1362,15 +1362,101 @@ public static class Program
             Assert(!mon.IsActive, "FileOpenMonitor must be inactive on non-Linux");
         }
 
+        // === 1.5.0-beta Cross-Tizen & Breakthrough B Self-Tests ===
+        // 1. ELF32 & ELF64 parser synthetic tests
+        var elf32 = new byte[64];
+        elf32[0] = 0x7f; elf32[1] = (byte)'E'; elf32[2] = (byte)'L'; elf32[3] = (byte)'F';
+        elf32[4] = 1; elf32[5] = 1; // ELF32 LE
+        elf32[18] = 40; elf32[19] = 0; // EM_ARM
+        var parsed32 = ElfInspector.ParseBytes(elf32);
+        Assert(parsed32 != null && !parsed32.Is64Bit && parsed32.Machine == ElfMachine.Arm, "ELF32 EM_ARM parse failed");
+
+        var elf64 = new byte[64];
+        elf64[0] = 0x7f; elf64[1] = (byte)'E'; elf64[2] = (byte)'L'; elf64[3] = (byte)'F';
+        elf64[4] = 2; elf64[5] = 1; // ELF64 LE
+        elf64[18] = 183; elf64[19] = 0; // EM_AARCH64
+        var parsed64 = ElfInspector.ParseBytes(elf64);
+        Assert(parsed64 != null && parsed64.Is64Bit && parsed64.Machine == ElfMachine.AArch64, "ELF64 EM_AARCH64 parse failed");
+
+        // 2. Multi-VMA /proc/<pid>/maps parsing + anonymous .bss coalescing (#83)
+        var mapsSample =
+            "b6000000-b6030000 r--p 00000000 b3:01 123 /usr/lib/libmmfplayer.so.0.0.0\n" +
+            "b6030000-b6160000 r-xp 00030000 b3:01 123 /usr/lib/libmmfplayer.so.0.0.0\n" +
+            "b6160000-b6190000 r--p 00160000 b3:01 123 /usr/lib/libmmfplayer.so.0.0.0\n" +
+            "b6190000-b61a0000 rw-p 00190000 b3:01 123 /usr/lib/libmmfplayer.so.0.0.0\n" +
+            "b61a0000-b61a4000 rw-p 00000000 00:00 0 \n";
+        var vmas = ElfInspector.ParseProcMaps(mapsSample);
+        Assert(vmas.Count == 5, $"Expected 5 VMAs, got {vmas.Count}");
+        var rwVma = vmas[3];
+        Assert(rwVma.EffectiveEnd == 0xb61a4000UL, $"Anonymous .bss tail must coalesce to 0xb61a4000, got 0x{rwVma.EffectiveEnd:x}");
+        var rodataVma = ElfInspector.FindVmaForSegment(vmas, "libmmfplayer.so", 0x160000UL, false, false);
+        Assert(rodataVma != null && rodataVma.Start == 0xb6160000UL, "PT_LOAD[2] r--p .rodata lookup by (Path, FileOffset) failed");
+
+        // 3. Thumb-2 branch encoder (±16 MiB)
+        var br = MusePatcher.EncodeThumb2Branch(0x10000UL, 0x10104UL, isLink: true);
+        Assert(br.Length == 4, "Thumb-2 BL must be 4 bytes");
+
+        // 4. Breakthrough B exports, probe flag 0x50, Mono 1.0 unity fast-path, & channel-mask matrices (#60, #61, #65, #70)
+        Assert(BreakthroughB.GST_PAD_PROBE_TYPE_EXACT == 0x50u, "Breakthrough B probe flag must be 0x50");
+        Assert(BreakthroughB.RequiredGStreamerExports.Length == 21, "Must require 21 GStreamer exports");
+        Assert(BreakthroughB.RequiredGLibExports.Length == 4, "Must require 4 GLib exports");
+        Assert(BreakthroughB.ComputeFcIndex(1, 0x4UL) == -1, "Mono 1.0 mask=0x4 must force fcIndex=-1 (no +15 dB boost)");
+        Assert(BreakthroughB.ComputeFcIndex(2, 0x3UL) == -1, "Stereo 2.0 must have fcIndex=-1");
+        Assert(BreakthroughB.ComputeFcIndex(3, 0x7UL) == 2, "3.0 (0x7) must have fcIndex=2");
+        Assert(BreakthroughB.ComputeFcIndex(3, 0x0bUL) == -1, "2.1 (0x0b) has no FC -> fcIndex=-1");
+        Assert(BreakthroughB.ComputeFcIndex(4, 0x0fUL) == 2, "3.1 (0x0f) must have fcIndex=2");
+        Assert(BreakthroughB.ComputeFcIndex(4, 0x33UL) == -1, "4.0 quad (0x33) has no FC -> fcIndex=-1");
+        Assert(BreakthroughB.ComputeFcIndex(6, 0x3fUL) == 2, "5.1 (0x3f) must have fcIndex=2");
+        var mx30 = BreakthroughB.BuildFloatTypedMixMatrix(3, 0x7UL, false, 0.0, 6.0);
+        Assert(mx30.Contains("(float)"), "Breakthrough B mix-matrix must be (float)-typed for GStreamer < 1.20");
+        var mxDown = BreakthroughB.BuildFloatTypedMixMatrix(6, 0x3fUL, true, 0.0, 3.0);
+        Assert(mxDown.Contains("(float)") && mxDown.StartsWith("<<"), "Breakthrough B stereo downmix matrix invalid");
+
+        // 5. OutputDetector authoritative SpeakerSelection==0, optical combos 1/9/11/18, buxton2ctl Int32 (#57, #77, #81)
+        Assert(OutputDetector.ParseVconfInt("[system] file/private/sound/feature/SpeakerSelection = Int32: 0") == 0, "buxton2ctl Int32 parse failed");
+        Assert(OutputDetector.ParseVconfInt("file/private/sound/feature/SpeakerSelection, value = 2 (int)") == 2, "vconftool int parse failed");
+        var spk0WithEarc = new AudioOutputState(true, 0, true, false, false, false, false, false);
+        Assert(spk0WithEarc.Summary() == "tv-speakers", $"SpeakerSelection==0 must be authoritative tv-speakers even if EarcOn=true, got {spk0WithEarc.Summary()}");
+        foreach (int optSel in new[] { 1, 9, 11, 18 })
+        {
+            var optState = new AudioOutputState(true, optSel, false, false, false, false, false, true);
+            Assert(optState.Summary() == "optical", $"SpeakerSelection=={optSel} must classify as optical, got {optState.Summary()}");
+        }
+        Assert(OutputDetector.IsCardAgnosticAudioSinkPath("/dev/snd/comprC0D7") && OutputDetector.IsCardAgnosticAudioSinkPath("/dev/snd/pcmC1D0p"), "Card-agnostic sink path matcher failed");
+
+        // 6. TvDspGuard Game Mode & PM State gating (#80) + cgroup 300 MiB ring buffer cap (#82)
+        Assert(TvDspGuard.ShouldDisengageForPowerOrGameMode(true, 1), "Game Mode must disengage TvDspGuard");
+        Assert(TvDspGuard.ShouldDisengageForPowerOrGameMode(false, 4), "pm/state=4 (Standby) must disengage TvDspGuard");
+        Assert(TvDspGuard.ShouldDisengageForPowerOrGameMode(false, 5), "pm/state=5 (Sleep) must disengage TvDspGuard");
+        Assert(!TvDspGuard.ShouldDisengageForPowerOrGameMode(false, 3), "pm/state=3 (Picture Off) must keep TvDspGuard active");
+        var capTest = new DeviceCapabilities { CgroupMemoryLimitBytes = 300L * 1024 * 1024 };
+        Assert(capTest.ComputeSafeRingBufferBytes(64 * 1024 * 1024) == 32 * 1024 * 1024, "300 MiB cgroup must cap 64 MiB ring buffer to 32 MiB");
+
+        // 7. System.Text.Json 3.1 mutable DTO round-trip (#73)
+        var samplePlan = new MusePatcher.AppliedPlan
+        {
+            Pid = 1234,
+            StartTime = 5678,
+            PatchMode = "breakthrough-b",
+            Entries = new List<MusePatcher.AppliedPatchEntry>
+            {
+                new MusePatcher.AppliedPatchEntry { Label = "test", Address = 0x1000UL, OriginalHex = "AABBCCDD" }
+            }
+        };
+        var roundTrip = JsonSerializer.Deserialize<MusePatcher.AppliedPlan>(JsonSerializer.Serialize(samplePlan));
+        Assert(roundTrip != null && roundTrip.Pid == 1234 && roundTrip.Entries.Count == 1 && roundTrip.Entries[0].OriginalHex == "AABBCCDD", "AppliedPlan JSON 3.1 round-trip failed");
+
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             ok = true,
             selfTest = "PASS",
+            version = "1.5.0-beta.1",
             patches = patches.Count,
             regionBytes = Trampoline.REGION_LEN,
             hdrBytes = Trampoline.HDR_LEN,
             singlePageHdr = true,
             tier1LiveProbe = true,
+            breakthroughB = true,
             option2a = true
         }, JsonOpts));
         return 0;
@@ -1568,7 +1654,7 @@ public static class Program
 
     private static void SetWorldReadableSmackFloor(string path)
     {
-        if (!OperatingSystem.IsLinux()) return;
+        if (!Compat.IsLinux()) return;
         try { NativeChmod(path, 0x1A4u); } catch { } // 0644
         try { NativeSetXattr(path, "security.SMACK64", SmackFloorBytes, (IntPtr)SmackFloorBytes.Length, 0); } catch { }
     }
@@ -1589,14 +1675,20 @@ public static class Program
         }
 
         using var stopCts = new CancellationTokenSource();
+        using var teardownDone = new ManualResetEventSlim(false);
         void RequestStop(string why)
         {
             Console.WriteLine($"[audio-bridge] stop requested: {why}");
             try { stopCts.Cancel(); } catch { }
         }
 
-        using var sigTerm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; RequestStop("SIGTERM"); });
-        using var sigInt  = PosixSignalRegistration.Create(PosixSignal.SIGINT,  ctx => { ctx.Cancel = true; RequestStop("SIGINT"); });
+        // #67: Reflection-based PosixSignalRegistration on .NET 6/8/10+, plus ProcessExit + Unloading barrier for .NET Core 3.1
+        var posixRegs = RegisterPosixSignals(RequestStop);
+        ConsoleCancelEventHandler cancelHandler = (_, e) => { e.Cancel = true; RequestStop("SIGINT"); };
+        EventHandler exitHandler = (_, _) => { RequestStop("ProcessExit"); teardownDone.Wait(6000); };
+        Console.CancelKeyPress += cancelHandler;
+        AppDomain.CurrentDomain.ProcessExit += exitHandler;
+        System.Runtime.Loader.AssemblyLoadContext.Default.Unloading += _ => { RequestStop("ALCUnloading"); teardownDone.Wait(6000); };
 
         object stateLock = new();
         int patchedPid = 0;
@@ -1731,7 +1823,7 @@ public static class Program
                     AlsaWakeKind evKind = alsaMonitor.WaitForEvents(500);
                     if (evKind != AlsaWakeKind.None)
                     {
-                        Interlocked.Or(ref alsaWakeMask, (int)evKind);
+                        Compat.InterlockedOr(ref alsaWakeMask, (int)evKind);
                         // Wake the 250 ms main loop immediately for Stream/Routing/Dsp events;
                         // pure Telemetry (dnse scene info) rides the normal tick so bursts cannot spin the main thread.
                         if ((evKind & ~AlsaWakeKind.Telemetry) != AlsaWakeKind.None)
@@ -2266,7 +2358,7 @@ public static class Program
             lock (stateLock)
             {
                 targetPid = patchedPid > 1 ? patchedPid : MusePatcher.FindMuseServerPid();
-                shouldRestore = targetPid > 1 && (corePatched || !otaBlocked);
+                shouldRestore = targetPid > 1 && (corePatched || MusePatcher.HasAppliedPlanForPid(targetPid));
             }
             if (shouldRestore)
             {
@@ -2298,8 +2390,49 @@ public static class Program
                 mmpcmPatched = false;
                 WriteStatusUnlocked();
             }
+            try { Console.CancelKeyPress -= cancelHandler; } catch { }
+            try { AppDomain.CurrentDomain.ProcessExit -= exitHandler; } catch { }
+            foreach (var reg in posixRegs) { try { reg.Dispose(); } catch { } }
+            try { teardownDone.Set(); } catch { }
         }
         return 0;
+    }
+
+    private static List<IDisposable> RegisterPosixSignals(Action<string> requestStop)
+    {
+        var list = new List<IDisposable>();
+        try
+        {
+            var regType = Type.GetType("System.Runtime.InteropServices.PosixSignalRegistration, System.Runtime.InteropServices.RuntimeInformation")
+                ?? Type.GetType("System.Runtime.InteropServices.PosixSignalRegistration, System.Runtime");
+            var sigEnum = Type.GetType("System.Runtime.InteropServices.PosixSignal, System.Runtime.InteropServices.RuntimeInformation")
+                ?? Type.GetType("System.Runtime.InteropServices.PosixSignal, System.Runtime");
+            var ctxType = Type.GetType("System.Runtime.InteropServices.PosixSignalContext, System.Runtime.InteropServices.RuntimeInformation")
+                ?? Type.GetType("System.Runtime.InteropServices.PosixSignalContext, System.Runtime");
+            if (regType == null || sigEnum == null || ctxType == null) return list;
+
+            var createMethod = regType.GetMethod("Create", new[] { sigEnum, typeof(Action<>).MakeGenericType(ctxType) });
+            var cancelProp = ctxType.GetProperty("Cancel");
+            if (createMethod == null || cancelProp == null) return list;
+
+            foreach (var name in new[] { "SIGTERM", "SIGINT" })
+            {
+                object sigVal = Enum.Parse(sigEnum, name);
+                var param = System.Linq.Expressions.Expression.Parameter(ctxType, "ctx");
+                var setCancel = System.Linq.Expressions.Expression.Assign(
+                    System.Linq.Expressions.Expression.Property(param, cancelProp),
+                    System.Linq.Expressions.Expression.Constant(true));
+                var callStop = System.Linq.Expressions.Expression.Invoke(
+                    System.Linq.Expressions.Expression.Constant(requestStop),
+                    System.Linq.Expressions.Expression.Constant(name));
+                var body = System.Linq.Expressions.Expression.Block(setCancel, callStop);
+                var del = System.Linq.Expressions.Expression.Lambda(typeof(Action<>).MakeGenericType(ctxType), body, param).Compile();
+                if (createMethod.Invoke(null, new[] { sigVal, del }) is IDisposable disp)
+                    list.Add(disp);
+            }
+        }
+        catch { }
+        return list;
     }
 
     private static DspConfig LoadConfig(string path, ref string lastRaw)

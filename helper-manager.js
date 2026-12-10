@@ -22,10 +22,17 @@ function toBuf(str, enc) {
 
 var RUNTIME_CONFIG_JSON = '{\n' +
     '  "runtimeOptions": {\n' +
-    '    "tfm": "net6.0",\n' +
+    '    "tfm": "netcoreapp3.1",\n' +
+    '    "rollForward": "Major",\n' +
     '    "framework": {\n' +
     '      "name": "Microsoft.NETCore.App",\n' +
-    '      "version": "6.0.0"\n' +
+    '      "version": "3.1.0"\n' +
+    '    },\n' +
+    '    "configProperties": {\n' +
+    '      "System.Globalization.Invariant": true,\n' +
+    '      "System.GC.Concurrent": false,\n' +
+    '      "System.Reflection.Metadata.MetadataUpdater.IsSupported": false,\n' +
+    '      "System.Resources.UseSystemResourceKeys": true\n' +
     '    }\n' +
     '  }\n' +
     '}\n';
@@ -73,7 +80,7 @@ function buildRestoreTvDspSnippet() {
         'g(){ set -- x $(f $*);[ x$4 = x0 ]&&echo $3||echo x;};' +
         't=0;k=SoundMode;d=$(g Get$k u 1);l=$(g Get$k u 0);' +
         'case $d in [0-9]|[0-9][0-9]) [ $d != $l ]&&{ f Set$k uu $d 0;t=1;};;esac;' +
-        '[ $t = 1 ]&&sleep 0.35;' +
+        '[ $t = 1 ]&&(sleep 0.35 2>/dev/null||sleep 1);' +
         'k=AutoVolume;d=$(g Get$k u 1);l=$(g Get$k u 0);' +
         'case $d in 0|1|2) [ $t$d != 0$l ]&&f Set$k uu $d 0;;esac;' +
         'ai=$(g GetAiAudioSceneBased);' +
@@ -163,7 +170,7 @@ function createHelperManager(opts) {
         var cmd = 'set -e; mkdir -p ' + WORK_DIR + '; chmod 0755 ' + WORK_DIR + '; ' +
             'chsmack -a "_" ' + WORK_DIR + ' >/dev/null 2>&1 || true; ' +
             'printf %s ' + shellQuote(b64) +
-            ' | base64 -d > ' + HELPER_CFG_PATH + '.tmp && mv -f ' + HELPER_CFG_PATH + '.tmp ' + HELPER_CFG_PATH;
+            ' | base64 -d > ' + HELPER_CFG_PATH + '.tmp && chmod 0644 ' + HELPER_CFG_PATH + '.tmp && (chsmack -a _ ' + HELPER_CFG_PATH + '.tmp 2>/dev/null || true) && mv -f ' + HELPER_CFG_PATH + '.tmp ' + HELPER_CFG_PATH;
         return execChecked(cmd, 5000, 'writeHelperConfig');
     }
 
@@ -173,7 +180,7 @@ function createHelperManager(opts) {
             'st=$(systemctl is-active ' + UNIT_NAME + '.service 2>/dev/null); ' +
             '[ -n "$st" ] || st=inactive; ' +
             'case "$st" in inactive*|failed*|unknown*) break ;; esac; ' +
-            'sleep 0.2; i=$((i+1)); done; ' +
+            '(sleep 0.2 2>/dev/null || sleep 1); i=$((i+1)); done; ' +
             'systemctl reset-failed ' + UNIT_NAME + '.service >/dev/null 2>&1 || true; ' +
             'echo "UNIT_STOPPED=$st"';
         return execChecked(cmd, 12000, 'stopUnitOnly');
@@ -190,15 +197,15 @@ function createHelperManager(opts) {
             // UEP-safe signed /bin/sh -c ExecStopPost safety net (zero unsigned .sh files!)
             // Unmounts pp-whitelist RAM bind-mount and runs --restore-only (with shell AVOC DB fallback) so a sudden crash leaves zero dangling mounts or TV DSP overrides.
             var stopPostCmd = '/bin/sh -c "' + ppWhitelist.buildExecStopPostSnippet() +
-                ';d=' + DLL_PATH + ';([ -f $d ]&&DOTNET_EnableDiagnostics=0 ' + DOTNET_BIN +
+                ';d=' + DLL_PATH + ';([ -f $d ]&&' + DOTNET_BIN +
                 ' $d --restore-only)||{ ' + buildRestoreTvDspSnippet() + ';};true"';
             var args = [
                 'systemd-run',
                 '--unit=' + UNIT_NAME,
-                '--collect',
                 '-p', 'Restart=no',
                 '-p', 'TimeoutStopSec=8s',
                 '-p', 'Environment=DOTNET_EnableDiagnostics=0',
+                '-p', 'Environment=COMPlus_EnableDiagnostics=0',
                 '-p', 'StandardOutput=null',
                 '-p', 'StandardError=null',
                 '-p', 'ExecStopPost=' + stopPostCmd,
@@ -244,7 +251,7 @@ function createHelperManager(opts) {
 
     function restoreNow() {
         return ensureExec().then(function () {
-            var cmd = 'if [ -f ' + DLL_PATH + ' ]; then DOTNET_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --restore-only; else ' + buildRestoreTvDspSnippet() + '; echo \'{"ok":true,"message":"helper-not-staged"}\'; fi';
+            var cmd = 'if [ -f ' + DLL_PATH + ' ]; then DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --restore-only; else ' + buildRestoreTvDspSnippet() + '; echo \'{"ok":true,"message":"helper-not-staged"}\'; fi';
             return execFn(cmd, 10000).then(function (r) {
                 return parseJsonLine(r && r.stdout) || { ok: false, raw: String((r && r.stdout) || '') };
             });
@@ -253,7 +260,7 @@ function createHelperManager(opts) {
 
     function verifyStock() {
         return ensureExec().then(function () {
-            var cmd = 'if [ -f ' + DLL_PATH + ' ]; then DOTNET_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --verify-stock; else echo \'{"ok":false,"message":"helper-not-staged"}\'; fi';
+            var cmd = 'if [ -f ' + DLL_PATH + ' ]; then DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --verify-stock; else echo \'{"ok":false,"message":"helper-not-staged"}\'; fi';
             return execFn(cmd, 10000).then(function (r) {
                 var parsed = parseJsonLine(r && r.stdout);
                 if (parsed && parsed.message === 'helper-not-staged') {

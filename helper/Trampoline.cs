@@ -95,7 +95,7 @@ public sealed class DspConfig
     }
 
     public string Fingerprint() =>
-        string.Create(CultureInfo.InvariantCulture,
+        Compat.Invariant(
             $"{Enabled}|{SoundMode}|{CinemaStyle}|{TvParityGainDb:F2}|{DialogBoostDb:F2}|{ExtraDialog}|{LimiterEnabled}|{NightMode}|{EarcDspMode}|{OutputMode}|{TvDspGuardMode}|{FastRenderingMs}|{VodBufferTuning}|{HttpMaxRingBufferBytes}|{HttpBufferingTimeSec:F2}|{Ac3DialogBoost}|{Eac3DialogBoost}");
 }
 
@@ -158,10 +158,10 @@ public static class Trampoline
     // strictly before glibc dl-minimal-malloc @ 0x14c778; restored byte-for-byte to disk bytes on RestoreToStock!)
     public const uint OFF_SW_CHANNELS_RW    = 0x14c430;
     public const uint OFF_SW_CHANNELS_DISK  = 0x13c430;
-    public static readonly byte[] EXPECTED_SW_CHANNELS_STOCK = Convert.FromHexString("44D50100");
+    public static readonly byte[] EXPECTED_SW_CHANNELS_STOCK = Compat.FromHexString("44D50100");
 
     // Capstone-verified Thumb-2 machine code (Tier 1 + Option 2a live DSP + 3-step hdrSeq seqlock + 3.0/4.0/5.0->5.1 + swChPtr)
-    public static readonly byte[] Code3B = Convert.FromHexString(
+    public static readonly byte[] Code3B = Compat.FromHexString(
         "2DE9F04F85B004460D4616462AF79AFC03900FF2AC1732208046D7F88CA0BFF3" +
         "5B8F1AF0010F09D0D7F8883033B164209847A8F20108B8F1000FEED178680028" +
         "00F03780D7F8088007F25809B8F1000F10D0D9F80020D9F80430D9F808000090" +
@@ -173,13 +173,13 @@ public static class Trampoline
     // void CodeSetArgDup(GObject *obj, const char *prop, const char *val, uint32 *hdr)
     // Always g_strdup's val into writable heap before gst_util_set_object_arg (because libgstreamer 1.22
     // gst_value_deserialize temporarily writes NUL over ')' in-place when parsing "(float)..."!).
-    public static readonly byte[] CodeSetArgDup = Convert.FromHexString(
+    public static readonly byte[] CodeSetArgDup = Compat.FromHexString(
         "F8B504460D461E461046336998470746204629463A4633689847384673699847F8BD");
 
     // Capstone-verified Thumb-2 helper @ 0x139ae4 (180 B):
     // Writes live in_ch into *swChPtr (rw-p), dispatches ch 6/8/5/3/4/other to explicit (mx, vol, slot9Pad6),
     // sets slot 9 override for 3/4/5ch (3.0/4.0/5.0 -> 5.1 zero-LFE pad), sets slot 4 & slot 8, then calls AttachProbe.
-    public static readonly byte[] Code3BHelper = Convert.FromHexString(
+    public static readonly byte[] Code3BHelper = Compat.FromHexString(
         "2DE9F04704460D4616469A46D5F8083103B11E6000208146062E03D12F6AD5F8" +
         "288020E0082E03D16F6AD5F828801AE0052E02D1D5F80C7103E0032E06D1D5F8" +
         "1871D5F82880D5F814910CE0042E06D1D5F81C71D5F81081D5F8149103E0D5F8" +
@@ -187,7 +187,7 @@ public static class Trampoline
         "20B1296B3A462B46FFF7A8FFB8F1000F06D0606C20B1696B42462B46FFF79EFF" +
         "204629465246002E00D1002200F004F8BDE8F087");
 
-    public static readonly byte[] Code3A = Convert.FromHexString(
+    public static readonly byte[] Code3A = Compat.FromHexString(
         "0CF40F8E99F8020070284CF42E8999F8030063284CF429892DE9905028A7BA69" +
         "002A05D0686E002802D0F9693B68984700F002B88CF749BE");
 
@@ -196,7 +196,7 @@ public static class Trampoline
     //   bit 0 (0x1): match "x-ac3"  with [r0+5] != '_' (rejects DRM audio/x-ac3_tz)
     //   bit 1 (0x2): match "x-eac3" with [r0+6] != '_' (rejects DRM audio/x-eac3_tz)
     // Exits via b.w 0xb85b8 (r7=2, skip OMX -> ffdec_ac3/ffdec_eac3) or b.w 0xb860c (allow OMX).
-    public static readonly byte[] CodeAutoplugAc3 = Convert.FromHexString(
+    public static readonly byte[] CodeAutoplugAc3 = Compat.FromHexString(
         "1F46FA0707D530460AA1E9F610EA10B141795F2909D1BA070AD5304607A1E9F6" +
         "06EA28B181795F2902D002277FF776B87FF79EB8782D616333000000782D6561" +
         "63330000");
@@ -204,22 +204,22 @@ public static class Trampoline
     // Capstone-verified Thumb-2 stub @ 0x139518 (38 B), entered from Code3A right after mmpcmsink is created:
     // If HDR+0x54 (mmpcmReady) == 0 on cold boot, yields in 1 ms steps via g_usleep (HDR+0x88) up to 150 ms
     // so inotify+ApplyMmpcmIfMapped finishes BEFORE mmpcmsink enters PAUSED -> set_caps -> alloc_ringbuffer -> FirstFeed.
-    public static readonly byte[] CodeWaitMmpcm = Convert.FromHexString(
+    public static readonly byte[] CodeWaitMmpcm = Compat.FromHexString(
         "786D60B960B4D7F888503DB19626786D20B94FF47A70A847013EF8D160BCBDE890508CF736BE");
 
-    public static readonly byte[] CodeIni = Convert.FromHexString(
+    public static readonly byte[] CodeIni = Compat.FromHexString(
         "17A18A6B002A16D004F628238A6C1A60CA6C5A600A6D9A60CA6B002A02D042F2" +
         "6863E2504A6C002A05D042F280632344086C18605A600020BDE8F08F");
 
-    public static readonly byte[] CodeTrackCap = Convert.FromHexString(
+    public static readonly byte[] CodeTrackCap = Compat.FromHexString(
         "034620B92A68202A01DD20222A60206D7047");
 
-    public static readonly byte[] CodeTrackInfoCap = Convert.FromHexString(
+    public static readonly byte[] CodeTrackInfoCap = Compat.FromHexString(
         "D8F8D03D202BC8BF20237047");
 
     // Capstone-verified Thumb-2 helper @ 0x139b9c (112 B): allocates ProbeState via g_malloc0(0x20)
     // and attaches GST_PAD_PROBE_TYPE_BUFFER (4) on slot 4 ("audioconvert") "sink" pad with GDestroyNotify = g_free.
-    public static readonly byte[] AttachProbe = Convert.FromHexString(
+    public static readonly byte[] AttachProbe = Compat.FromHexString(
         "2DE9F04182B004460D461646606A60B3D5F8E010D5F8C0309847074628B32020" +
         "D5F8DC3098478046D8B106604560616A8160616CC160E16C0161D4F88C104161" +
         "D5F8F810002E01D14FF0FF3181616969009138460421D5F8FC204346D5F8C4C0" +
@@ -231,7 +231,7 @@ public static class Trampoline
     // writes live in_ch into *swChPtr (rw-p), dispatches ch 6/8/5/3/4/other (explicit 6x3/6x4/6x5/6x6/8x8),
     // updates slot 8 ("volume"), slot 17 ("enabled"), slot 4 ("mix-matrix") via CodeSetArgDup + direct klass->set_caps
     // (or slot 9 "caps" on outputMode switch).
-    public static readonly byte[] CodeProbe = Convert.FromHexString(
+    public static readonly byte[] CodeProbe = Compat.FromHexString(
         "5368D3F88C10D2F800C0614501D1012070472DE9F04F8DB0044615460E461F46" +
         "16F0010F40F0A580BFF35B8F386A0290786A0390D7F80C010490B86A0590F86A" +
         "0690D7F810010790D7F814010890D7F818010A90D7F81C010B90D7F8F480D7F8" +
@@ -245,7 +245,7 @@ public static class Trampoline
         "A868D0F8BC0080B1D7F8CC309847804658B1A8680368D3F80C3113B159464246" +
         "98474046D7F8D83098475846D7F8D830984701200DB0BDE8F08F");
 
-    public static readonly byte[] MmpcmCave = Convert.FromHexString(
+    public static readonly byte[] MmpcmCave = Compat.FromHexString(
         "06EB46094FEA092970470000" +
         "D5F81032DB08022B38BF022307FB03F707EE907A70470000" +
         "D4F81032DB08022B38BF0223D4F82412002908BF4BF6803103FB01F303FB02F340F2E831B3FBF1F3012B38BF01237047");
@@ -793,5 +793,184 @@ public static class Trampoline
         return buf;
     }
 
-    private static byte[] H(string hex) => Convert.FromHexString(hex);
+    private static byte[] H(string hex) => Compat.FromHexString(hex);
+}
+
+public static class BreakthroughB
+{
+    // #61: Exact GST_PAD_PROBE_TYPE_BUFFER (0x10) | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM (0x40)
+    // Never pass 0x04 (DATA_DOWNSTREAM), which expands to 0x6f0 on S90C and fires on GstQuery*/GstBufferList*.
+    public const uint GST_PAD_PROBE_TYPE_EXACT = 0x50u;
+    public const uint GST_PAD_PROBE_REMOVE = 0u;
+    public const uint GST_PAD_PROBE_OK = 1u;
+    public const int TEARDOWN_DRAIN_MS = 220; // >= 200 ms (> CodeWaitMmpcm 150 ms g_usleep)
+
+    // #60: 21/21 public libgstreamer-1.0.so.0 exports
+    public static readonly string[] RequiredGStreamerExports =
+    {
+        "gst_mini_object_make_writable",
+        "gst_buffer_map",
+        "gst_buffer_unmap",
+        "gst_bin_add",
+        "gst_pad_get_peer",
+        "gst_element_get_static_pad",
+        "gst_pad_add_probe",
+        "gst_pad_remove_probe",
+        "gst_structure_get_value",
+        "gst_value_get_bitmask",
+        "gst_event_parse_caps",
+        "gst_caps_get_structure",
+        "gst_structure_get_int",
+        "gst_util_set_object_arg",
+        "gst_element_factory_make",
+        "gst_element_link_many",
+        "gst_pad_unlink",
+        "gst_pad_link",
+        "gst_element_sync_state_with_parent",
+        "gst_object_unref",
+        "gst_mini_object_unref"
+    };
+
+    // #60: 4/4 public libglib-2.0.so.0 exports
+    public static readonly string[] RequiredGLibExports =
+    {
+        "g_strdup",
+        "g_free",
+        "g_usleep",
+        "g_malloc0"
+    };
+
+    // #65, #70: Mono 1.0 (channels < 3) ALWAYS forces fcIndex = -1 (0-copy unity 0 dB fast-path).
+    // For channels >= 3, compute exact FC index from channel-mask bit 2 (0x4) + popcount(mask & 0x3).
+    public static int ComputeFcIndex(int channels, ulong channelMask)
+    {
+        if (channels < 3) return -1;
+        if ((channelMask & 0x4UL) == 0) return -1;
+        int idx = 0;
+        if ((channelMask & 0x1UL) != 0) idx++;
+        if ((channelMask & 0x2UL) != 0) idx++;
+        return idx < channels ? idx : -1;
+    }
+
+    public static bool HasDiscreteCenter(int channels, ulong channelMask)
+    {
+        return ComputeFcIndex(channels, channelMask) >= 0;
+    }
+
+    // #70: (float)-typed GStreamer mix-matrix for 2.1, 3.0, 3.1, 4.0, 5.0, 5.1, 6.1, 7.1 + Stereo Downmix
+    public static string BuildFloatTypedMixMatrix(int channels, ulong channelMask, bool stereoDownmix, double baseGainDb, double dialogBoostDb)
+    {
+        if (channels <= 2) return "<>";
+        double baseLin = Math.Pow(10.0, baseGainDb / 20.0);
+        int fcIdx = ComputeFcIndex(channels, channelMask);
+        double fcLin = fcIdx >= 0 ? Math.Pow(10.0, (baseGainDb + dialogBoostDb) / 20.0) : baseLin;
+
+        int outCh = stereoDownmix ? 2 : (channels < 6 ? 6 : channels);
+        var rows = new List<string>(outCh);
+
+        if (stereoDownmix)
+        {
+            // 2xN downmix: L = FL + 0.7071*FC + 0.7071*SL, R = FR + 0.7071*FC + 0.7071*SR
+            double cWeight = 0.70710678 * fcLin;
+            double sWeight = 0.70710678 * baseLin;
+            for (int r = 0; r < 2; r++)
+            {
+                var cols = new string[channels];
+                for (int c = 0; c < channels; c++)
+                {
+                    double w = 0.0;
+                    if (c == r) w = baseLin;
+                    else if (c == fcIdx) w = cWeight;
+                    else if (c >= 2 && c != fcIdx)
+                    {
+                        bool isLfe = (channelMask & 0x8UL) != 0 && IsChannelBitAtIndex(channelMask, 0x8UL, c);
+                        if (!isLfe)
+                        {
+                            // Even surround -> L (row 0), odd surround -> R (row 1)
+                            bool isLeftSurr = ((c - (fcIdx >= 0 ? 1 : 0)) % 2) == 0;
+                            if ((r == 0 && isLeftSurr) || (r == 1 && !isLeftSurr)) w = sWeight;
+                        }
+                    }
+                    cols[c] = FormatFloatCell(w);
+                }
+                rows.Add("<" + string.Join(",", cols) + ">");
+            }
+            return "<" + string.Join(",", rows) + ">";
+        }
+
+        // Auto MCH: map input channels to 6ch (5.1) or native Nch with zero-LFE padding for 3.0/4.0/5.0
+        for (int r = 0; r < outCh; r++)
+        {
+            var cols = new string[channels];
+            for (int c = 0; c < channels; c++)
+            {
+                double w = 0.0;
+                if (channels == outCh)
+                {
+                    if (c == r) w = (c == fcIdx) ? fcLin : baseLin;
+                }
+                else
+                {
+                    // Padding 2.1 / 3.0 / 3.1 / 4.0 / 5.0 into 6ch (FL, FR, FC, LFE, SL, SR)
+                    int targetSlot = MapInputChannelTo51Slot(channels, channelMask, c);
+                    if (targetSlot == r) w = (c == fcIdx) ? fcLin : baseLin;
+                }
+                cols[c] = FormatFloatCell(w);
+            }
+            rows.Add("<" + string.Join(",", cols) + ">");
+        }
+        return "<" + string.Join(",", rows) + ">";
+    }
+
+    private static bool IsChannelBitAtIndex(ulong mask, ulong targetBit, int index)
+    {
+        int cur = 0;
+        for (int b = 0; b < 64; b++)
+        {
+            ulong bit = 1UL << b;
+            if ((mask & bit) == 0) continue;
+            if (cur == index) return bit == targetBit;
+            cur++;
+        }
+        return false;
+    }
+
+    private static int MapInputChannelTo51Slot(int channels, ulong mask, int inIdx)
+    {
+        // Standard 5.1 slots: 0=FL(0x1), 1=FR(0x2), 2=FC(0x4), 3=LFE(0x8), 4=SL/BL(0x10|0x400), 5=SR/BR(0x20|0x800)
+        if (mask == 0)
+        {
+            if (channels == 3) return inIdx; // 3.0: FL,FR,FC
+            if (channels == 4) return inIdx < 2 ? inIdx : inIdx + 2; // 4.0: FL,FR,SL,SR
+            if (channels == 5) return inIdx < 3 ? inIdx : inIdx + 1; // 5.0: FL,FR,FC,SL,SR
+            return inIdx;
+        }
+        int cur = 0;
+        for (int b = 0; b < 64; b++)
+        {
+            ulong bit = 1UL << b;
+            if ((mask & bit) == 0) continue;
+            if (cur == inIdx)
+            {
+                return bit switch
+                {
+                    0x1UL => 0,
+                    0x2UL => 1,
+                    0x4UL => 2,
+                    0x8UL => 3,
+                    0x10UL or 0x400UL => 4,
+                    0x20UL or 0x800UL => 5,
+                    _ => inIdx < 6 ? inIdx : 5
+                };
+            }
+            cur++;
+        }
+        return inIdx < 6 ? inIdx : 5;
+    }
+
+    private static string FormatFloatCell(double v)
+    {
+        if (Math.Abs(v) < 1e-6) return "(float)0.0";
+        return "(float)" + v.ToString("0.0000", CultureInfo.InvariantCulture);
+    }
 }

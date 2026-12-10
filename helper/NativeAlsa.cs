@@ -248,7 +248,7 @@ public static class NativeAlsa
     {
         get
         {
-            if (!OperatingSystem.IsLinux()) return false;
+            if (!Compat.IsLinux()) return false;
             lock (_ctlLock)
             {
                 if (_ctl != IntPtr.Zero) return true;
@@ -470,7 +470,7 @@ public static class NativeAlsa
     public static bool TryReadBool(string name, out bool value)
     {
         value = false;
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_ctlLock)
         {
             if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0)
@@ -489,7 +489,7 @@ public static class NativeAlsa
     public static bool TryReadInt(string name, out int value)
     {
         value = 0;
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_ctlLock)
         {
             if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0)
@@ -515,7 +515,7 @@ public static class NativeAlsa
     {
         itemName = "unknown";
         index = -1;
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_ctlLock)
         {
             if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0)
@@ -551,7 +551,7 @@ public static class NativeAlsa
     public static bool TryReadIntVector(string name, out string csv)
     {
         csv = "";
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_ctlLock)
         {
             if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0 || meta.Type != SND_CTL_ELEM_TYPE_INTEGER)
@@ -572,7 +572,7 @@ public static class NativeAlsa
 
     public static bool TryWriteBool(string name, bool value)
     {
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_ctlLock)
         {
             for (int attempt = 0; attempt < 2; attempt++)
@@ -619,7 +619,7 @@ public static class NativeAlsa
 
     public static bool TryWriteIntVector(string name, int[] values)
     {
-        if (!OperatingSystem.IsLinux() || values == null || values.Length == 0) return false;
+        if (!Compat.IsLinux() || values == null || values.Length == 0) return false;
         lock (_ctlLock)
         {
             for (int attempt = 0; attempt < 2; attempt++)
@@ -708,7 +708,7 @@ public static class NativeAlsa
 
         public AlsaEventMonitor()
         {
-            if (!OperatingSystem.IsLinux()) return;
+            if (!Compat.IsLinux()) return;
             try
             {
                 if (snd_ctl_open(out IntPtr h, "hw:0", SND_CTL_NONBLOCK) != 0 || h == IntPtr.Zero)

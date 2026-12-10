@@ -35,7 +35,7 @@ function buildInjectedDocumentScript() {
         'mc.decodingInfo=function(cfg){' +
         'return origDi(cfg).then(function(res){' +
         'try{' +
-        'if(res&&!res.supported&&cfg&&cfg.audio&&typeof cfg.audio.contentType==="string"&&CODEC_RE.test(cfg.audio.contentType)){' +
+        'if(res&&!res.supported&&cfg&&cfg.type==="file"&&cfg.audio&&typeof cfg.audio.contentType==="string"&&CODEC_RE.test(cfg.audio.contentType)){' +
         'if(!cfg.video)return {supported:true,smooth:true,powerEfficient:true};' +
         'return origDi({type:cfg.type,video:cfg.video}).then(function(vr){return vr&&vr.supported?vr:res;},function(){return res;});' +
         '}' +
@@ -101,7 +101,7 @@ function patchRuntimeSource(stockText) {
         'const u=String(args[0]||"");' +
         'if(!_warmed&&u&&u!=="about:blank"&&!_selfApp._vabInspectorActive&&!t._vabInspectorActive){' +
         '_warmed=true;t._vabWarmingBlank=true;t._vabNeedsClearHistory=true;' +
-        'try{_origLoad("about:blank");}catch(_be){}' +
+        'try{Promise.resolve(_origLoad("about:blank")).catch(function(){});}catch(_be){}' +
         'const _p=_ensureCdp();' +
         'const _to=new Promise((res)=>setTimeout(()=>res("timeout"),1500));' +
         'return Promise.race([_p,_to]).then(()=>_origLoad(...args));' +

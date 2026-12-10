@@ -163,8 +163,18 @@ public static class TvDspGuard
     private static long _eventSeq;
 
     internal static Func<string, int, ShellResult>? ShellRunnerOverride;
-    private static bool UseShellPath => OperatingSystem.IsLinux() || ShellRunnerOverride != null;
-    private static bool UseNativePath => OperatingSystem.IsLinux() && ShellRunnerOverride == null && NativeAvoc.IsAvailable && NativeAlsa.IsAvailable;
+    private static bool UseShellPath => Compat.IsLinux() || ShellRunnerOverride != null;
+    private static bool UseNativeAvocPath => Compat.IsLinux() && ShellRunnerOverride == null && NativeAvoc.IsAvailable;
+    private static bool UseNativeAlsaPath => Compat.IsLinux() && ShellRunnerOverride == null && NativeAlsa.IsAvailable;
+    private static bool UseNativePath => UseNativeAvocPath && UseNativeAlsaPath;
+
+    // #80: Power state & Game Mode guard helper (disengage on Game Mode or pm/state == 4|5; keep active on Picture Off == 3)
+    public static bool ShouldDisengageForPowerOrGameMode(bool gameModeActive, int? pmState)
+    {
+        if (gameModeActive) return true;
+        if (pmState is 4 or 5) return true; // Standby / Sleep
+        return false; // pmState == 3 (Picture Off) keeps Guard active
+    }
 
     private static ShellResult RunGuardShell(string cmd, int timeoutMs) =>
         ShellRunnerOverride != null ? ShellRunnerOverride(cmd, timeoutMs) : OutputDetector.RunShellResult(cmd, timeoutMs);
@@ -1080,7 +1090,7 @@ public static class TvDspGuard
                 bool throttledRetry = _applyDirty && !targetsChangedSinceLastAttempt && now < _retryApplyAfterUtc;
                 bool checkFreshSpk = (needApply && !throttledRetry) || _restoreDirty;
                 if (checkFreshSpk &&
-                    ((OperatingSystem.IsLinux() && ShellRunnerOverride == null) || OutputDetector.FastSpeakerSelectionOverride != null))
+                    ((Compat.IsLinux() && ShellRunnerOverride == null) || OutputDetector.FastSpeakerSelectionOverride != null))
                 {
                     int? freshSpk = OutputDetector.TryGetFastSpeakerSelection(forceRefresh: true);
                     if (freshSpk.HasValue && freshSpk.Value != 0)

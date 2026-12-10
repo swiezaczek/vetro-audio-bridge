@@ -54,7 +54,7 @@ public static class NativeAvoc
     {
         get
         {
-            if (!OperatingSystem.IsLinux()) return false;
+            if (!Compat.IsLinux()) return false;
             lock (_busLock)
             {
                 if (_bus != IntPtr.Zero) return true;
@@ -160,7 +160,7 @@ public static class NativeAvoc
     {
         int outVal = -1;
         value = -1;
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_busLock)
         {
             bool ok = CallLocked(
@@ -183,7 +183,7 @@ public static class NativeAvoc
     {
         int outVal = -1;
         value = -1;
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_busLock)
         {
             bool ok = CallLocked(
@@ -206,7 +206,7 @@ public static class NativeAvoc
     {
         int outVal = -1;
         value = -1;
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_busLock)
         {
             bool ok = CallLocked(
@@ -229,7 +229,7 @@ public static class NativeAvoc
     {
         int outVal = -1;
         value = -1;
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_busLock)
         {
             bool ok = CallLocked(
@@ -255,7 +255,7 @@ public static class NativeAvoc
 
     public static bool TrySetSoundMode(uint mode, uint saveType)
     {
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_busLock)
         {
             return CallLocked(
@@ -272,7 +272,7 @@ public static class NativeAvoc
 
     public static bool TrySetAutoVolume(uint av, uint saveType)
     {
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_busLock)
         {
             return CallLocked(
@@ -289,7 +289,7 @@ public static class NativeAvoc
 
     public static bool TrySetAiAudioSceneBased(int ai, int saveType)
     {
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_busLock)
         {
             return CallLocked(
@@ -306,7 +306,7 @@ public static class NativeAvoc
 
     public static bool TrySet7bandEqualizer(int band, int value, int saveType)
     {
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!Compat.IsLinux()) return false;
         lock (_busLock)
         {
             return CallLocked(
@@ -320,5 +320,95 @@ public static class NativeAvoc
                 },
                 r => sd_bus_message_read_i32(r, (byte)'i', out int rc) > 0 && rc == 0);
         }
+    }
+
+    // #63: Probe supported SoundMode (returns 1 for supported, 2 for unsupported)
+    public static bool TryCheckSoundModeByMode(uint mode, out bool supported)
+    {
+        supported = false;
+        if (!Compat.IsLinux()) return false;
+        int res = 0;
+        lock (_busLock)
+        {
+            bool ok = CallLocked(
+                "CheckSoundModeByMode",
+                m =>
+                {
+                    uint a0 = mode;
+                    return sd_bus_message_append_u32(m, (byte)'u', ref a0) >= 0;
+                },
+                r => sd_bus_message_read_i32(r, (byte)'i', out res) > 0);
+            if (!ok) return false;
+            supported = res == 1;
+            return true;
+        }
+    }
+
+    // #76: AVOC eARC fallback for non-Pontus TVs (Kant/MediaTek Crystal UHD, Tizen 6.0)
+    public static bool TryGetEarcEnable(out bool enabled)
+    {
+        enabled = false;
+        if (!Compat.IsLinux()) return false;
+        int val = 0, rc = -1;
+        lock (_busLock)
+        {
+            bool ok = CallLocked(
+                "GetEarcEnable",
+                _ => true,
+                r => sd_bus_message_read_i32(r, (byte)'i', out val) > 0 &&
+                     sd_bus_message_read_i32(r, (byte)'i', out rc) > 0 &&
+                     rc == 0);
+            if (!ok) return false;
+            enabled = val != 0;
+            return true;
+        }
+    }
+
+    // #76: AVOC digital audio output format fallback (pass-through detection)
+    public static bool TryGetNordigUserDigitalAudioOutputFormat(out int format)
+    {
+        format = 0;
+        if (!Compat.IsLinux()) return false;
+        int val = 0, rc = -1;
+        lock (_busLock)
+        {
+            bool ok = CallLocked(
+                "GetNordigUserDigitalAudioOutputFormat",
+                _ => true,
+                r => sd_bus_message_read_i32(r, (byte)'i', out val) > 0 &&
+                     sd_bus_message_read_i32(r, (byte)'i', out rc) > 0 &&
+                     rc == 0);
+            if (!ok) return false;
+            format = val;
+            return true;
+        }
+    }
+
+    // #80: Game Mode detection (GetRealGameMode / GetGameMode / GetCloudGameMode)
+    public static bool TryGetGameMode(out bool gameModeActive)
+    {
+        gameModeActive = false;
+        if (!Compat.IsLinux()) return false;
+        string[] methods = { "GetRealGameMode", "GetGameMode", "GetCloudGameMode" };
+        bool anyOk = false;
+        lock (_busLock)
+        {
+            foreach (var method in methods)
+            {
+                int val = 0, rc = -1;
+                bool ok = CallLocked(
+                    method,
+                    _ => true,
+                    r => sd_bus_message_read_i32(r, (byte)'i', out val) > 0 &&
+                         sd_bus_message_read_i32(r, (byte)'i', out rc) > 0 &&
+                         rc == 0);
+                if (ok)
+                {
+                    anyOk = true;
+                    if (val == 1) { gameModeActive = true; return true; }
+                }
+            }
+        }
+        return anyOk;
     }
 }

@@ -41,7 +41,7 @@ function buildHelper(rootDir) {
     if (res.status !== 0) {
         throw new Error('dotnet build failed:\n' + (res.stdout || '') + '\n' + (res.stderr || ''));
     }
-    var dllPath = path.join(rootDir, 'helper', 'bin', 'Release', 'net6.0', 'audio-bridge.dll');
+    var dllPath = path.join(rootDir, 'helper', 'bin', 'Release', 'netcoreapp3.1', 'audio-bridge.dll');
     var dllBuf = fs.readFileSync(dllPath);
     var gzBuf = zlib.gzipSync(dllBuf, { level: 9 });
     var b64 = gzBuf.toString('base64') + '\n';
@@ -90,6 +90,16 @@ function buildBundle(rootDir, opts) {
     if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
     var outFile = path.join(outDir, manifest.id + '-' + manifest.version + '.vplugin');
     var serialized = JSON.stringify(bundle) + '\n';
+    var bundleBytes = Buffer.byteLength(serialized, 'utf8');
+    if (checkedNames.length > 20) {
+        throw new Error('Vetro plugin file count exceeded: ' + checkedNames.length + ' > 20');
+    }
+    if (totalBytes >= 524288) {
+        throw new Error('Vetro plugin raw payload exceeded: ' + totalBytes + ' >= 524288');
+    }
+    if (bundleBytes >= 528384) {
+        throw new Error('Vetro plugin serialized bundle exceeded: ' + bundleBytes + ' >= 528384');
+    }
     fs.writeFileSync(outFile, serialized, 'utf8');
 
     var sha256 = crypto.createHash('sha256').update(serialized, 'utf8').digest('hex');
@@ -97,7 +107,7 @@ function buildBundle(rootDir, opts) {
         outFile: outFile,
         fileCount: checkedNames.length,
         filesBytes: totalBytes,
-        bundleBytes: Buffer.byteLength(serialized, 'utf8'),
+        bundleBytes: bundleBytes,
         sha256: sha256,
         helperInfo: helperInfo
     };

@@ -77,7 +77,7 @@ public static unsafe class MusePatcher
 
         public FileOpenMonitor(string path)
         {
-            if (!OperatingSystem.IsLinux()) return;
+            if (!Compat.IsLinux()) return;
             try
             {
                 int fd = inotify_init1(0);
@@ -191,7 +191,7 @@ public static unsafe class MusePatcher
 
     public static int? ReadSwChannels(int musePid, uint mmfBase)
     {
-        if (!OperatingSystem.IsLinux() || musePid <= 1 || mmfBase == 0) return null;
+        if (!Compat.IsLinux() || musePid <= 1 || mmfBase == 0) return null;
         int fd = open($"/proc/{musePid}/mem", O_RDONLY);
         if (fd < 0) return null;
         try
@@ -215,7 +215,7 @@ public static unsafe class MusePatcher
     {
         using var fs = File.OpenRead(path);
         using var sha = SHA256.Create();
-        return Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
+        return Compat.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
     }
 
     public static (bool Ok, string Detail) VerifyFirmwareDiskBaselines()
@@ -335,7 +335,7 @@ public static unsafe class MusePatcher
     {
         IntPtr h = NativeLibrary.Load(libPath);
         IntPtr sym = NativeLibrary.GetExport(h, symName);
-        var selfMap = FindRxpMapping(Environment.ProcessId, libSubstr)
+        var selfMap = FindRxpMapping(Compat.ProcessId, libSubstr)
             ?? throw new InvalidOperationException($"self map missing for {libSubstr}");
         var museMap = FindRxpMapping(musePid, libSubstr)
             ?? throw new InvalidOperationException($"muse map missing for {libSubstr}");
@@ -479,7 +479,7 @@ public static unsafe class MusePatcher
                 }
                 else
                     return new PatchApplyResult(false, true, musePid, 0, false, false,
-                        $"sig-mismatch:{p.Label}:got={Convert.ToHexString(cur.Take(8).ToArray())}");
+                        $"sig-mismatch:{p.Label}:got={Compat.ToHexString(cur.Take(8).ToArray())}");
             }
 
             if (mmpcmMap != null && mmpcmCaveIsStock && hasPatchedMmpcmCallSite)
@@ -620,7 +620,7 @@ public static unsafe class MusePatcher
                     }
                     else
                         return new PatchMmpcmResult(false, true, true, 0,
-                            $"sig-mismatch:{p.Label}:got={Convert.ToHexString(cur.Take(8).ToArray())}");
+                            $"sig-mismatch:{p.Label}:got={Compat.ToHexString(cur.Take(8).ToArray())}");
                 }
 
                 if (caveIsStock && hasPatchedCallSite)
@@ -836,28 +836,32 @@ public static unsafe class MusePatcher
     public static List<RxpVerifyEntry> VerifyStockRxp(int musePid)
     {
         var results = new List<RxpVerifyEntry>();
-        var libs = new (string Path, string Sub, int Len)[]
-        {
-            (Trampoline.LIB_MMF,   "libmmfplayer.so.0.0.0", Trampoline.MMF_RXP_BYTES),
-            (Trampoline.LIB_FF,    "libgstffmpeg.so",       Trampoline.FF_RXP_BYTES),
-            (Trampoline.LIB_OMX,   "libgstomx.so",          Trampoline.OMX_RXP_BYTES),
-            (Trampoline.LIB_MMPCM, "libgstmmpcmsink.so",    Trampoline.MMPCM_RXP_BYTES),
-        };
-        int fd = open($"/proc/{musePid}/mem", O_RDONLY);
+        // #56, #62, #66, #83: Drop libgstomx.so, match libmmfplayer.so by prefix, use map.Path, clamp to fileLen - FileOffset
+        var prefixes = new[] { "libmmfplayer.so", "libgstffmpeg.so", "libgstmmpcmsink.so" };
+        var maps = ElfInspector.ReadProcMaps(musePid);
+        int fd = open($"/proc/{musePid}/mem", O_RDONLY | 0x80000);
         if (fd < 0) return results;
         try
         {
-            foreach (var (path, sub, expectedLen) in libs)
+            foreach (var prefix in prefixes)
             {
-                var map = FindRxpMapping(musePid, sub);
-                if (map == null) continue;
-                int len = (int)Math.Min((long)(map.End - map.Start), expectedLen);
-                byte[] memBuf = new byte[len];
-                byte[] diskBuf = ReadDiskBytes(path, map.FileOffset, len) ?? Array.Empty<byte>();
-                if (!ReadMem(fd, map.Start, memBuf) || diskBuf.Length != len) continue;
-                string diskH = Convert.ToHexString(SHA256.HashData(diskBuf)).ToLowerInvariant();
-                string memH = Convert.ToHexString(SHA256.HashData(memBuf)).ToLowerInvariant();
-                results.Add(new RxpVerifyEntry(path, len, diskH, memH, diskH == memH));
+                foreach (var map in maps)
+                {
+                    if (!ElfInspector.MatchesLibPrefix(map.Path, prefix)) continue;
+                    if (!map.IsRead || map.IsWrite) continue; // Verify both r-xp and r--p (.rodata)
+                    if (!File.Exists(map.Path)) continue;
+                    long fileLen = new FileInfo(map.Path).Length;
+                    if ((long)map.FileOffset >= fileLen) continue;
+                    long avail = Math.Min((long)(map.End - map.Start), fileLen - (long)map.FileOffset);
+                    if (avail <= 0 || avail > 64L * 1024 * 1024) continue;
+                    int len = (int)avail;
+                    byte[] memBuf = new byte[len];
+                    byte[] diskBuf = ReadDiskBytes(map.Path, (uint)map.FileOffset, len) ?? Array.Empty<byte>();
+                    if (!ReadMem(fd, (uint)map.Start, memBuf) || diskBuf.Length != len) continue;
+                    string diskH = Compat.Sha256HexLower(diskBuf);
+                    string memH = Compat.Sha256HexLower(memBuf);
+                    results.Add(new RxpVerifyEntry($"{map.Path}[{map.Perms}@0x{map.FileOffset:x}]", len, diskH, memH, diskH == memH));
+                }
             }
         }
         finally
@@ -865,6 +869,195 @@ public static unsafe class MusePatcher
             close(fd);
         }
         return results;
+    }
+
+    // #85: SMP-safe SIGSTOP/SIGCONT bracket (< 3 ms) for multi-instruction live /proc/<pid>/mem writes
+    private const int SIGSTOP = 19;
+    private const int SIGCONT = 18;
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+    private static extern int KillNative(int pid, int sig);
+
+    public static bool RunUnderSigStopBracket(int pid, Func<bool> action)
+    {
+        if (!Compat.IsLinux() || pid <= 1) return action();
+        bool alreadyStopped = IsProcessState(pid, 'T') || IsProcessState(pid, 't');
+        bool sentStop = false;
+        try
+        {
+            if (!alreadyStopped)
+            {
+                if (KillNative(pid, SIGSTOP) == 0)
+                {
+                    sentStop = true;
+                    long deadline = Compat.MonotonicMs() + 15;
+                    while (Compat.MonotonicMs() < deadline)
+                    {
+                        if (IsProcessState(pid, 'T') || IsProcessState(pid, 't')) break;
+                        Thread.Sleep(1);
+                    }
+                }
+            }
+            return action();
+        }
+        finally
+        {
+            if (sentStop)
+            {
+                try { KillNative(pid, SIGCONT); } catch { }
+            }
+        }
+    }
+
+    public static bool IsProcessState(int pid, char stateChar)
+    {
+        try
+        {
+            string stat = File.ReadAllText($"/proc/{pid}/stat");
+            int rp = stat.LastIndexOf(')');
+            if (rp < 0 || rp + 2 >= stat.Length) return false;
+            return stat[rp + 2] == stateChar;
+        }
+        catch { return false; }
+    }
+
+    // #4 Atomic Rollback: applied-plan.json (mutable DTO for System.Text.Json 3.1)
+    public sealed class AppliedPatchEntry
+    {
+        public string Label { get; set; } = "";
+        public ulong Address { get; set; }
+        public string OriginalHex { get; set; } = "";
+    }
+
+    public sealed class AppliedPlan
+    {
+        public int Pid { get; set; }
+        public long StartTime { get; set; }
+        public string PatchMode { get; set; } = "";
+        public List<AppliedPatchEntry> Entries { get; set; } = new();
+    }
+
+    public const string APPLIED_PLAN_PATH = "/tmp/vetro-audio-bridge/applied-plan.json";
+
+    public static bool HasAppliedPlanForPid(int pid)
+    {
+        var plan = LoadAppliedPlan();
+        return plan != null && plan.Pid == pid;
+    }
+
+    public static AppliedPlan? LoadAppliedPlan(string? path = null)
+    {
+        string p = path ?? APPLIED_PLAN_PATH;
+        try
+        {
+            if (!File.Exists(p)) return null;
+            return System.Text.Json.JsonSerializer.Deserialize<AppliedPlan>(File.ReadAllText(p));
+        }
+        catch { return null; }
+    }
+
+    public static void SaveAppliedPlan(AppliedPlan plan, string? path = null)
+    {
+        string p = path ?? APPLIED_PLAN_PATH;
+        try
+        {
+            var dir = Path.GetDirectoryName(p);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            string tmp = p + ".tmp";
+            File.WriteAllText(tmp, System.Text.Json.JsonSerializer.Serialize(plan));
+            File.Move(tmp, p, true);
+        }
+        catch { }
+    }
+
+    public static void ClearAppliedPlan(string? path = null)
+    {
+        string p = path ?? APPLIED_PLAN_PATH;
+        try { if (File.Exists(p)) File.Delete(p); } catch { }
+    }
+
+    // Dynamic Thumb-2 B.W / BL re-encoder (±16 MiB range)
+    public static byte[] EncodeThumb2Branch(ulong pcAddr, ulong targetAddr, bool isLink)
+    {
+        long delta = (long)(targetAddr & ~1UL) - (long)((pcAddr & ~1UL) + 4);
+        if (delta < -16777216 || delta > 16777214 || (delta & 1) != 0)
+            throw new ArgumentOutOfRangeException(nameof(targetAddr), $"Thumb-2 branch out of ±16 MiB range: delta={delta}");
+        uint imm = (uint)(delta >> 1);
+        uint s = (imm >> 23) & 1;
+        uint i1 = (imm >> 22) & 1;
+        uint i2 = (imm >> 21) & 1;
+        uint j1 = (~(i1 ^ s)) & 1;
+        uint j2 = (~(i2 ^ s)) & 1;
+        uint imm10 = (imm >> 11) & 0x3ff;
+        uint imm11 = imm & 0x7ff;
+
+        ushort hw1 = (ushort)(0xF000 | (s << 10) | imm10);
+        ushort hw2 = (ushort)((isLink ? 0xD000u : 0x9000u) | (j1 << 13) | (j2 << 11) | imm11);
+        return new byte[] { (byte)(hw1 & 0xff), (byte)(hw1 >> 8), (byte)(hw2 & 0xff), (byte)(hw2 >> 8) };
+    }
+
+    // Check muse-server architecture & capabilities (fail-closed to tv-dsp-only on aarch64 or missing mmpcmsink)
+    public static DeviceCapabilities ProbeDeviceCapabilities(int musePid)
+    {
+        var caps = DeviceCapabilities.CreateDefault();
+        caps.CgroupMemoryLimitBytes = DeviceCapabilities.ReadCgroupMemoryLimitBytes();
+        caps.MemTotalBytes = DeviceCapabilities.ReadMemTotalBytes();
+        if (!Compat.IsLinux() || musePid <= 1) return caps;
+
+        var exeMach = ElfInspector.ReadExeMachine(musePid);
+        caps.MuseArch = exeMach switch
+        {
+            ElfMachine.Arm => "armv7l",
+            ElfMachine.AArch64 => "aarch64",
+            ElfMachine.X86_64 => "x86_64",
+            ElfMachine.X86 => "x86",
+            _ => caps.Arch
+        };
+
+        var maps = ElfInspector.ReadProcMaps(musePid);
+        var avc = ElfInspector.ProbeLibAvCodec(maps);
+        caps.Codecs = new CodecCapabilities
+        {
+            Probed = avc.Probed,
+            LibAvCodecPath = avc.LibAvCodecPath,
+            TrueHd = avc.HasTrueHd,
+            Dca = avc.HasDca,
+            DcaXll = avc.HasDcaXll,
+            Ac3 = avc.HasAc3,
+            Eac3 = avc.HasEac3
+        };
+
+        if (exeMach == ElfMachine.AArch64)
+        {
+            caps.PatchMode = "tv-dsp-only";
+            caps.FailClosedReason = "aarch64-fail-closed";
+            return caps;
+        }
+
+        // #68: Pre-scan libgstmmpcmsink.so on disk before patching
+        bool hasMmpcm = File.Exists("/usr/lib/gstreamer-1.0/libgstmmpcmsink.so")
+            || File.Exists("/usr/lib64/gstreamer-1.0/libgstmmpcmsink.so");
+        if (!hasMmpcm)
+        {
+            caps.PatchMode = "tv-dsp-only";
+            caps.FailClosedReason = "mmpcmsink-absent";
+            return caps;
+        }
+
+        var mmfMap = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, "libmmfplayer.so") && m.IsExec);
+        if (mmfMap == null)
+        {
+            caps.PatchMode = "tv-dsp-only";
+            caps.FailClosedReason = "libmmfplayer-not-mapped";
+            return caps;
+        }
+
+        caps.PatchMode = "breakthrough-b";
+        caps.CoreUnlock = true;
+        caps.LiveDspTier1 = true;
+        caps.MmpcmS24Align = true;
+        caps.TrackCap32 = true;
+        return caps;
     }
 
     private static bool IsZeroSlice(byte[] buf, int offset, int length)
