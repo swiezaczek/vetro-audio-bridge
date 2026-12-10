@@ -76,8 +76,8 @@ function shellQuote(s) {
 function buildRestoreTvDspSnippet() {
     return 'm(){ amixer -c 0 $*;};' +
         'c(){ s=$(m controls|grep -m1 $1);case $s in n*) m cset ${s%%,*} $2;;esac;};' +
-        'c dnse.3d.sound.enable.$ off;' +
         'set -- x $(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null);case $5 in 0) ' +
+        'c dnse.3d.sound.enable.$ off;' +
         'a=org.tizen.tv.avoc;f(){ busctl --timeout=1 call $a /org/tizen/tv/avoc $a.AvOutputControl $*;};' +
         'g(){ set -- x $(f $*);[ x$4 = x0 ]&&echo $3||echo x;};' +
         't=0;k=SoundMode;d=$(g Get$k u 1);l=$(g Get$k u 0);' +
@@ -90,8 +90,8 @@ function buildRestoreTvDspSnippet() {
         'case $s in n*) set -- x $(m cget ${s%%,*}|grep :.values=);sc=${3:-x};;esac;' +
         'case $ai$t:$sc in 11:*|10:*=0*|10:x|01:*|00:*=[1-9]*) f SetAiAudioSceneBased ii $ai 0;;esac;;esac;' +
         'for b in 0 1 2 3 4 5 6;do de=$(g Get7bandEqualizer uu $b 1);le=$(g Get7bandEqualizer uu $b 0);' +
-        'case $de in [0-9]|[0-9][0-9]|100) [ $de != $le ]&&f Set7bandEqualizer iii $b $de 0;;esac;done;;esac;' +
-        'c dnse.ai.sound.$ 0,0,0,0,0,0,0,0';
+        'case $de in [0-9]|[0-9][0-9]|100) [ $de != $le ]&&f Set7bandEqualizer iii $b $de 0;;esac;done;' +
+        'c dnse.ai.sound.$ 0,0,0,0,0,0,0,0;;esac';
 }
 
 function createHelperManager(opts) {

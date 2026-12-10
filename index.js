@@ -576,6 +576,7 @@ module.exports = function (ctx) {
         if (s === 'optical') return 'Optical';
         if (s === 'bluetooth') return 'Bluetooth';
         if (s === 'symphony') return 'Q-Symphony';
+        if (s === 'wifi-symphony') return 'Q-Symphony (Wi-Fi)';
         if (s === 'wifi-speaker') return 'Wi-Fi';
         if (s === 'sound-share') return 'SoundShare';
         if (s === 'headphones') return 'Headphones';
@@ -593,7 +594,7 @@ module.exports = function (ctx) {
         if (s === 'hdmi') return 'HDMI';
         if (s === 'optical') return 'Optical';
         if (s === 'bluetooth') return 'BT';
-        if (s === 'symphony') return 'Q-Sym';
+        if (s === 'symphony' || s === 'wifi-symphony') return 'Q-Sym';
         if (s === 'wifi-speaker') return 'Wi-Fi';
         if (s === 'sound-share') return 'Share';
         if (s === 'headphones') return 'HP';

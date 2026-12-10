@@ -113,6 +113,7 @@ function isExternalOutput(output) {
         return Boolean(s && s !== 'tv-speakers' && s !== 'unknown');
     }
     if (typeof output === 'object') {
+        if (output.speakerSelection === 0) return false;
         return Boolean(output.earcOn || output.arcOn || output.symphonyOn || output.wifiConnected || output.btKernelOut || output.externalSpeaker);
     }
     return false;

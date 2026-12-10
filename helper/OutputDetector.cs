@@ -40,7 +40,10 @@ public sealed record AudioOutputState(
     int? AlsaSoundMode = null)
 {
     public static bool IsSymphonySelection(int? sel) =>
-        sel is 8 or 10 or 12 or 16 or 17;
+        sel is 8 or 12 or 17;
+
+    public static bool IsWifiSymphonySelection(int? sel) =>
+        sel is 10 or 16;
 
     public static bool IsBluetoothSelection(int? sel) =>
         sel is 5 or 6;
@@ -58,12 +61,13 @@ public sealed record AudioOutputState(
     public string Summary()
     {
         if (!Ok) return "unknown";
+        // #77: Explicit SpeakerSelection == 0 is authoritative tv-speakers (never let lingering symphonyOn/earcOn/arcOn/bt/wifi lock out TV Parity Gain or TvDspGuard)
+        if (SpeakerSelection == 0) return ExternalSpeaker ? "external(spk=0)" : "tv-speakers";
         // #77, #81: Optical combos (1=optical, 9=TV+optical, 11=optical centre, 18=TV+optical) are S/PDIF 2.0 PCM max
         if (SpeakerSelection is 1 or 9 or 11 or 18) return "optical";
-        if (SymphonyOn || IsSymphonySelection(SpeakerSelection)) return "symphony";
+        if (IsWifiSymphonySelection(SpeakerSelection)) return "wifi-symphony";
+        if (IsSymphonySelection(SpeakerSelection) || SymphonyOn) return "symphony";
         if (IsBluetoothSelection(SpeakerSelection)) return "bluetooth";
-        // #77: Explicit SpeakerSelection == 0 is authoritative tv-speakers (never let lingering earcOn/arcOn/bt/wifi lock out TV Parity Gain or TvDspGuard)
-        if (SpeakerSelection == 0) return ExternalSpeaker ? "external(spk=0)" : "tv-speakers";
         if (SpeakerSelection.HasValue && SpeakerSelection.Value != 2)
         {
             return SpeakerSelection.Value switch
@@ -398,7 +402,7 @@ public static class OutputDetector
             int? spk = TryGetFastSpeakerSelection(forceRefresh: true);
             if (!spk.HasValue)
             {
-                var vconfRes = RunShellResult("vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null", 1500);
+                var vconfRes = RunShellResult("vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null || buxton2ctl get-int32 system file/private/sound/feature/SpeakerSelection 2>/dev/null", 1500);
                 if (vconfRes.Ok) spk = ParseVconfInt(vconfRes.Stdout);
             }
 
@@ -425,7 +429,7 @@ public static class OutputDetector
 
             bool earcOn = earcOk && earcVal;
             bool arcOn = arcOk && arcVal;
-            bool externalSpk = (spk.HasValue && spk.Value != 0) || earcOn || arcOn || symphOn || wifiOn || btOn;
+            bool externalSpk = spk.HasValue ? (spk.Value != 0) : (earcOn || arcOn || symphOn || wifiOn || btOn);
 
             return new AudioOutputState(
                 true, spk, earcOn, arcOn, symphOn, wifiOn, btOn, externalSpk,
@@ -452,7 +456,7 @@ public static class OutputDetector
                 : "echo \"DEC0CH|\"";
 
             string script =
-                "echo \"SPK|$(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null)\"; " +
+                "echo \"SPK|$(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null || buxton2ctl get-int32 system file/private/sound/feature/SpeakerSelection 2>/dev/null)\"; " +
                 "echo \"EARC|$(amixer -c 0 cget 'name=earc out enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"ARC|$(amixer -c 0 cget 'name=arc out enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"SYMPH|$(amixer -c 0 cget 'name=symphony sound enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
@@ -526,7 +530,7 @@ public static class OutputDetector
         bool symphOn = symph == true;
         bool wifiOn = wifi.HasValue && wifi.Value != 0;
         bool btOn = bt == true;
-        bool externalSpk = (spk.HasValue && spk.Value != 0) || earcOn || arcOn || symphOn || wifiOn || btOn;
+        bool externalSpk = spk.HasValue ? (spk.Value != 0) : (earcOn || arcOn || symphOn || wifiOn || btOn);
 
         return new AudioOutputState(
             ok, spk, earcOn, arcOn, symphOn, wifiOn, btOn, externalSpk,

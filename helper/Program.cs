@@ -431,9 +431,9 @@ public static class Program
         var spkExpected = new (int spk, string name)[]
         {
             (0, "tv-speakers"), (1, "optical"), (2, "hdmi"), (3, "sound-share"), (4, "wifi-speaker"),
-            (5, "bluetooth"), (6, "bluetooth"), (8, "symphony"), (9, "optical"), (10, "symphony"),
+            (5, "bluetooth"), (6, "bluetooth"), (8, "symphony"), (9, "optical"), (10, "wifi-symphony"),
             (11, "optical"), (12, "symphony"), (13, "headphones"), (14, "line-out"), (15, "usb-headset"),
-            (16, "symphony"), (17, "symphony"), (18, "optical"), (19, "auracast")
+            (16, "wifi-symphony"), (17, "symphony"), (18, "optical"), (19, "auracast")
         };
         foreach (var (spkVal, expName) in spkExpected)
         {
@@ -446,6 +446,37 @@ public static class Program
         Assert(parsedSymphEarc.Summary() == "symphony" && !parsedSymphEarc.IsStandaloneTvSpeakers, "Symphony + eARC reports symphony");
         var parsedBtEarc = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 5\nEARC|  : values=on\nPT|  : values=on");
         Assert(parsedBtEarc.Summary() == "bluetooth" && !parsedBtEarc.IsEffectivePassThrough, "Bluetooth + lingering eARC/PT reports bluetooth and NOT Pass-Through");
+
+        // Q-Symphony & stale ALSA flag fixes (v1.5.0-beta.1):
+        // 1) Authoritative SpeakerSelection == 0 beats stale SYMPH/EARC/ARC/WIFI/BT flags
+        var parsedTvStale = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection: Int32: 0\nSYMPH|  : values=on\nEARC|  : values=on\nARC|  : values=on\nWIFI|  : values=1\nBT|  : values=on");
+        Assert(parsedTvStale.Ok && parsedTvStale.SpeakerSelection == 0 && !parsedTvStale.ExternalSpeaker && parsedTvStale.IsStandaloneTvSpeakers && parsedTvStale.Summary() == "tv-speakers",
+            $"SpeakerSelection=0 with stale ALSA flags must be tv-speakers standalone, got summary={parsedTvStale.Summary()} ext={parsedTvStale.ExternalSpeaker}");
+        var tvStaleDspCfg = new DspConfig { Enabled = true, SoundMode = "cinema", TvParityGainDb = 6.0, Ac3DialogBoost = true };
+        var tvStalePlan = Trampoline.ComputeEffectiveDsp(tvStaleDspCfg, parsedTvStale);
+        Assert(Math.Abs(tvStalePlan.BaseGainDb - 6.0) < 0.01, $"SpeakerSelection=0 with stale ALSA flags must still apply TV Parity Gain 6.0 dB, got {tvStalePlan.BaseGainDb}");
+        Assert(Trampoline.ComputeForceSwAc3(tvStaleDspCfg, parsedTvStale), "SpeakerSelection=0 with stale ALSA flags must allow ComputeForceSwAc3");
+
+        // 2) Optical Q-Symphony (9, 18), HDMI Q-Symphony (8, 12, 17), Wi-Fi Q-Symphony (10, 16) with stale EARC=on & keep-dsp must NOT force SW AC3
+        var keepDspAc3Cfg = new DspConfig { Enabled = true, SoundMode = "dialog", DialogBoostDb = 6.0, Ac3DialogBoost = true, EarcDspMode = "keep-dsp" };
+        foreach (int qSpk in new[] { 8, 9, 10, 12, 16, 17, 18 })
+        {
+            var pQ = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {qSpk}\nEARC|  : values=on\nPT|  : values=off");
+            Assert(!Trampoline.ComputeForceSwAc3(keepDspAc3Cfg, pQ), $"SpeakerSelection={qSpk} + stale EARC=on must NOT force SW AC3");
+        }
+        var pRealEarc = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 2\nEARC|  : values=on\nPT|  : values=off");
+        Assert(Trampoline.ComputeForceSwAc3(keepDspAc3Cfg, pRealEarc), "Real eARC (SpeakerSelection=2 + EARC=on) with keep-dsp MUST allow ComputeForceSwAc3");
+
+        // 3) Wi-Fi Q-Symphony (10, 16) is excluded from IsDigitalPassThroughOutput / IsEffectivePassThrough; HDMI Q-Symphony (8) is included
+        foreach (int wSpk in new[] { 10, 16 })
+        {
+            var pWifiSymph = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {wSpk}\nPT|  : values=on");
+            Assert(pWifiSymph.Summary() == "wifi-symphony" && !pWifiSymph.IsDigitalPassThroughOutput && !pWifiSymph.IsEffectivePassThrough,
+                $"Wi-Fi Q-Symphony SpeakerSelection={wSpk} must NOT report Pass-Through");
+        }
+        var pHdmiSymphPt = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 8\nPT|  : values=on");
+        Assert(pHdmiSymphPt.Summary() == "symphony" && pHdmiSymphPt.IsDigitalPassThroughOutput && pHdmiSymphPt.IsEffectivePassThrough,
+            "HDMI Q-Symphony SpeakerSelection=8 with PT=on MUST report Pass-Through");
 
         // Bug #1 & Bug C: ShouldAllow7BandEq uses live swChannels (when present) to allow full vocal EQ on SW 1.0/2.0/4.0 (no discrete FC)
         // while keeping SW 3.0/5.0/5.1/7.1 (with discrete FC) on SM=5 + FC / non-vocal Night EQ
@@ -1174,6 +1205,18 @@ public static class Program
             Assert(!snapExt3.Engaged && snapExt3.State == "standby" && snapExt3.Detail == "standby-external" && executedScripts.Count == scriptsBeforeUnengExt,
                 $"Unengaged pre-apply freshSpk!=0 must abort with 0 AVOC calls: engaged={snapExt3.Engaged} state={snapExt3.State} scriptsDelta={executedScripts.Count - scriptsBeforeUnengExt}");
             OutputDetector.FastSpeakerSelectionOverride = null;
+
+            // 4) Q-Symphony DNSE gating (v1.5.0-beta.1): on SpeakerSelection=8 with DnseScene=1 & Dnse3dOn=true,
+            //    neither TvDspGuard.Update() nor unengaged RestoreUnconditional() may touch DNSE 3D or AI sound!
+            int scriptsBeforeQsymph = executedScripts.Count;
+            var tQsymph = tExt3.AddSeconds(2);
+            var outQsymph = new AudioOutputState(true, 8, true, false, true, false, false, true, "PCM", "on", 10, true, "EAC3", false, 6, false, 1, true, tQsymph, TvDspGuard.StockAiSoundValue, 0, 5);
+            OutputDetector.FastSpeakerSelectionOverride = _ => 8;
+            var snapQsymph = TvDspGuard.Update(nightBaseCfg, outQsymph, Trampoline.ComputeEffectiveDsp(nightBaseCfg, outQsymph), new MuseSinkSnapshot(false, true), tQsymph);
+            bool qsymphRestoreOk = TvDspGuard.RestoreUnconditional(tQsymph.AddMilliseconds(100));
+            OutputDetector.FastSpeakerSelectionOverride = null;
+            Assert(!snapQsymph.Engaged && qsymphRestoreOk && executedScripts.Count == scriptsBeforeQsymph,
+                $"Q-Symphony DNSE gating failed: engaged={snapQsymph.Engaged} restoreOk={qsymphRestoreOk} scriptsDelta={executedScripts.Count - scriptsBeforeQsymph}");
 
             // Scenario J: Failed standby-idle hysteresis restore stays in retrying across 1000ms cooldown (never flickers back to hysteresis-hold),
             // and resuming playback on TV speakers after a failed restore triggers resume-after-restore-fail re-apply!

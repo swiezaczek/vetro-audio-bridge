@@ -882,7 +882,8 @@ public static class TvDspGuard
 
             // Hard Safety Interlock: if live Adaptive Sound+ (dnse scene info > 0) ever collides with 3D=on,
             // kill dnse 3d sound enable IMMEDIATELY to prevent -38..-50 dB surround cancellation!
-            bool liveAiCollision = outputFresh && output.DnseScene.HasValue && output.DnseScene.Value > 0 && output.Dnse3dOn == true;
+            // Gate on standalone TV speakers so Q-Symphony (route 8/9/10/16/17/18) DNSE is never disturbed.
+            bool liveAiCollision = standalone && outputFresh && output.DnseScene.HasValue && output.DnseScene.Value > 0 && output.Dnse3dOn == true;
             if (liveAiCollision && UseShellPath)
             {
                 bool ilOk = UseNativePath && NativeAlsa.IsAvailable
@@ -1943,16 +1944,15 @@ public static class TvDspGuard
 
             if (!standalone && !_engaged && !_anyWriteAttempted && !_restoreDirty)
             {
-                bool unconditional = !standaloneHint.HasValue;
-                if (unconditional || _3dForced || _aiSoundForced)
+                if (_3dForced || _aiSoundForced)
                 {
                     var extSb = new StringBuilder();
-                    if (unconditional || _3dForced)
+                    if (_3dForced)
                     {
                         extSb.Append("amixer -c 0 cset 'name=dnse 3d sound enable' off >/dev/null 2>&1 || true; ");
                         _3dForced = false;
                     }
-                    if (unconditional || _aiSoundForced)
+                    if (_aiSoundForced)
                     {
                         extSb.Append($"amixer -c 0 cset 'name=dnse ai sound' {StockAiSoundValue} >/dev/null 2>&1 || true; ");
                         _aiSoundForced = false;

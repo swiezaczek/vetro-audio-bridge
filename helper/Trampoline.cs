@@ -332,9 +332,8 @@ public static class Trampoline
         if (!cfg.Enabled || !cfg.Ac3DialogBoost || !output.Ok) return false;
         if (cfg.SoundMode == "original") return false;
         if (output.IsEffectivePassThrough) return false;
-        if (output.SpeakerSelection == 1 || (output.ArcOn && !output.EarcOn)) return false;
         if (output.IsStandaloneTvSpeakers) return true;
-        if (output.EarcOn && cfg.EarcDspMode != "bit-exact") return true;
+        if (output.Summary() == "earc" && cfg.EarcDspMode != "bit-exact") return true;
         return false;
     }
 
@@ -365,7 +364,7 @@ public static class Trampoline
         // Fail-safe: when output detection has never succeeded (output.Ok == false),
         // treat as external so an eARC AVR never gets unexpected TV parity gain.
         bool isUnknown = !output.Ok;
-        bool isExternal = output.EarcOn || output.ArcOn || output.ExternalSpeaker || isUnknown;
+        bool isExternal = !output.IsStandaloneTvSpeakers;
         double baseGainDb = isExternal ? 0.0 : cfg.TvParityGainDb;
         double dialogDb = cfg.EffectiveSwDialogBoostDb();
         bool limiter = cfg.LimiterEnabled;

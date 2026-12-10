@@ -362,6 +362,12 @@ function runAll() {
             var earcOrig = configLib.normalize(configLib.presetForId('preset.original', { output: 'earc' }));
             assert.strictEqual(earcOrig.earcDspMode, 'bit-exact');
             assert.strictEqual(configLib.activePresetId(earcOrig), 'preset.original');
+
+            // isExternalOutput: authoritative speakerSelection === 0 beats stale ALSA flags; wifi-symphony is external
+            assert.strictEqual(configLib.isExternalOutput({ speakerSelection: 0, symphonyOn: true, earcOn: true, arcOn: true, wifiConnected: true, btKernelOut: true, externalSpeaker: true }), false);
+            assert.strictEqual(configLib.isExternalOutput({ speakerSelection: 8, symphonyOn: true }), true);
+            assert.strictEqual(configLib.isExternalOutput('wifi-symphony'), true);
+            assert.strictEqual(configLib.isExternalOutput('tv-speakers'), false);
         });
     });
 
@@ -480,7 +486,11 @@ function runAll() {
 
                 var outExt = runSnipMock(2, 1);
                 assert.strictEqual(outExt.indexOf('CALL:'), -1, 'external SpeakerSelection=2 must make ZERO AVOC calls');
-                assert(outExt.indexOf('AMIXER_CSET:numid=172:0,0,0,0,0,0,0,0') >= 0, 'even on external speaker, ExecStopPost must reset numid=172 to stock');
+                assert.strictEqual(outExt.indexOf('AMIXER_CSET:'), -1, 'external SpeakerSelection=2 must make ZERO DNSE amixer calls');
+
+                var outQsymph = runSnipMock(8, 1);
+                assert.strictEqual(outQsymph.indexOf('CALL:'), -1, 'Q-Symphony SpeakerSelection=8 must make ZERO AVOC calls');
+                assert.strictEqual(outQsymph.indexOf('AMIXER_CSET:'), -1, 'Q-Symphony SpeakerSelection=8 must NOT touch DNSE 3d or ai sound');
             }
 
             // Verify ZERO forbidden AVOC/ALSA calls exist anywhere in source code (excluding comments that say NEVER)

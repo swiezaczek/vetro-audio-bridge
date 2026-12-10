@@ -16,6 +16,7 @@ All notable changes to `vetro-audio-bridge` are documented in this file.
 - **Accurate Multi-Track Channel Detection**: Prevented secondary audio tracks from overwriting the active stream's channel count.
 - **Low Idle CPU & Coalesced ALSA Updates**: Cached ALSA control IDs, coalesced wakeups (10x fewer kernel ALSA writes), optimized file-descriptor/map scanning, and gated fallback polling when `inotify` is active (`0.0%` idle CPU).
 - **Complete HAL Telemetry in `Export Fingerprint`**: Populated live ALSA, AVOC, eARC, 3D, AI Sound, 7-band EQ, Amplify, and Game Mode capabilities in `status.json` and plugin status so `Export Fingerprint` reports full hardware diagnostics.
+- **Q-Symphony & Stale ALSA Routing Hardening**: Made `SpeakerSelection == 0` authoritative over lingering `symphony`/`earc`/`arc`/`wifi`/`bt` ALSA flags (with `buxton2ctl` fallback), prevented SW AC-3 forcing on Optical/HDMI/Wi-Fi Q-Symphony routes, excluded Wi-Fi Q-Symphony (`10`/`16` -> `wifi-symphony`) from digital Pass-Through, and gated `TvDspGuard` & `ExecStopPost` DNSE writes on standalone TV speakers so Q-Symphony DNSE is never disturbed.
 
 ## [1.1.0-beta.1] - 2026-12-10
 
