@@ -1128,6 +1128,7 @@ public static unsafe class MusePatcher
         {
             caps.PatchMode = "tv-dsp-only";
             caps.FailClosedReason = "aarch64-fail-closed";
+            caps.PopulateHalCapabilities();
             return caps;
         }
 
@@ -1138,6 +1139,7 @@ public static unsafe class MusePatcher
         {
             caps.PatchMode = "tv-dsp-only";
             caps.FailClosedReason = "mmpcmsink-absent";
+            caps.PopulateHalCapabilities();
             return caps;
         }
 
@@ -1146,6 +1148,7 @@ public static unsafe class MusePatcher
         {
             caps.PatchMode = "tv-dsp-only";
             caps.FailClosedReason = "libmmfplayer-not-mapped";
+            caps.PopulateHalCapabilities();
             return caps;
         }
 
@@ -1154,6 +1157,7 @@ public static unsafe class MusePatcher
         caps.LiveDspTier1 = true;
         caps.MmpcmS24Align = true;
         caps.TrackCap32 = true;
+        caps.PopulateHalCapabilities();
         return caps;
     }
 

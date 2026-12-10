@@ -171,9 +171,13 @@ function createHelperManager(opts) {
         var b64 = toBuf(json, 'utf8').toString('base64');
         var ppid = process.pid;
         var pstart = readParentStartTicks(ppid);
+        var pstartInit = pstart > 0
+            ? ('ps=' + String(pstart) + '; ')
+            : ('ps=$(awk -F") " \'{split($2,a);print a[20]}\' /proc/' + ppid + '/stat 2>/dev/null); ps=${ps:--1}; ');
         var cmd = 'set -e; mkdir -p ' + WORK_DIR + '; chmod 0755 ' + WORK_DIR + '; ' +
             'chsmack -a "_" ' + WORK_DIR + ' >/dev/null 2>&1 || true; ' +
-            'printf %s ' + shellQuote(String(ppid) + ' ' + String(pstart)) + ' > ' + PARENT_PID_PATH + '; ' +
+            pstartInit +
+            'printf "%s %s" ' + String(ppid) + ' "$ps" > ' + PARENT_PID_PATH + '; ' +
             'printf %s ' + shellQuote(b64) +
             ' | base64 -d > ' + HELPER_CFG_PATH + '.tmp && chmod 0644 ' + HELPER_CFG_PATH + '.tmp && (chsmack -a _ ' + HELPER_CFG_PATH + '.tmp 2>/dev/null || true) && mv -f ' + HELPER_CFG_PATH + '.tmp ' + HELPER_CFG_PATH;
         return execChecked(cmd, 5000, 'writeHelperConfig');

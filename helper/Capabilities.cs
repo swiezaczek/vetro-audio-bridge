@@ -99,16 +99,61 @@ public sealed class DeviceCapabilities
         return 0;
     }
 
-    // #82: Cap HttpMaxRingBufferBytes when cgroup <= 320 MiB or MemTotal < 2.5 GiB
+    // #82: Cap HttpMaxRingBufferBytes when cgroup <= 320 MiB or MemTotal < 1.2 GiB
+    // (S90C 3 GiB TVs expose ~1.73 GiB Linux MemTotal due to GPU/TZ carveout and must keep 64 MiB)
     public int ComputeSafeRingBufferBytes(int requestedBytes)
     {
         if (requestedBytes <= 0) return 0;
         bool constrained = (CgroupMemoryLimitBytes > 0 && CgroupMemoryLimitBytes <= 320L * 1024 * 1024)
-            || (MemTotalBytes > 0 && MemTotalBytes < (long)(2.5 * 1024 * 1024 * 1024));
+            || (MemTotalBytes > 0 && MemTotalBytes < (long)(1.2 * 1024 * 1024 * 1024));
         const int cap32MiB = 32 * 1024 * 1024;
         if (constrained && requestedBytes > cap32MiB)
             return cap32MiB;
         return requestedBytes;
+    }
+
+    public void PopulateHalCapabilities()
+    {
+        if (!Compat.IsLinux())
+        {
+            Fingerprint = BuildFingerprintSummary();
+            return;
+        }
+        try
+        {
+            HasAlsa = NativeAlsa.IsAvailable;
+            AlsaCardIndex = HasAlsa ? 0 : -1;
+            if (HasAlsa)
+            {
+                HasEarc = NativeAlsa.TryReadBool("earc out enable", out _);
+                HasDnse3d = NativeAlsa.TryReadBool("dnse 3d sound enable", out _);
+                HasAiSound = NativeAlsa.TryReadIntVector("dnse ai sound", out _)
+                    || NativeAlsa.TryReadIntVector("dnse scene info", out _);
+            }
+        }
+        catch { }
+
+        try
+        {
+            HasAvoc = NativeAvoc.IsAvailable;
+            if (HasAvoc)
+            {
+                if (!HasEarc) HasEarc = NativeAvoc.TryGetEarcEnable(out _);
+                Has7BandEq = NativeAvoc.TryGet7bandEqualizer(0, 1, out _);
+                HasGameMode = NativeAvoc.TryGetGameMode(out _);
+                if (NativeAvoc.TryCheckSoundModeByMode(5, out bool ampSup))
+                    HasAmplify = ampSup;
+                else
+                    HasAmplify = NativeAvoc.TryGetSoundMode(1, out _);
+                if (NativeAvoc.TryCheckSoundModeByMode(2, out bool b2) && b2) BounceSoundMode = 2;
+                else if (NativeAvoc.TryCheckSoundModeByMode(4, out bool b4) && b4) BounceSoundMode = 4;
+                else if (NativeAvoc.TryCheckSoundModeByMode(1, out bool b1) && b1) BounceSoundMode = 1;
+                Cinema3dComp = HasDnse3d && Has7BandEq;
+            }
+        }
+        catch { }
+
+        Fingerprint = BuildFingerprintSummary();
     }
 
     public string BuildFingerprintSummary()
@@ -119,7 +164,11 @@ public sealed class DeviceCapabilities
             try
             {
                 if (File.Exists("/etc/tizen-release"))
-                    tizenRel = File.ReadAllText("/etc/tizen-release").Trim().Replace('\n', ' ');
+                {
+                    var parts = File.ReadAllText("/etc/tizen-release")
+                        .Split(new[] { '\r', '\n', '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length > 0) tizenRel = string.Join(" ", parts);
+                }
             }
             catch { }
         }
