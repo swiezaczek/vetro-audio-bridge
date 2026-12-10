@@ -12,7 +12,7 @@ var DEFAULTS = {
     earcDspMode: 'bit-exact',
     outputMode: 'auto-mch',
     tvDspGuardMode: 'full',
-    fastRenderingMs: 0,
+    fastRenderingMs: 60,
     vodBufferTuning: true,
     httpMaxRingBufferBytes: 67108864,
     httpBufferingTimeSec: 5.0,

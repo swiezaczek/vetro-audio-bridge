@@ -67,7 +67,7 @@ public static class Program
 
         // 2. Verify all 27 code patches have matching Expected/Replacement lengths & safe ordering
         var patches = Trampoline.BuildCodePatches();
-        Assert(patches.Count == 27, $"Expected 27 patches, got {patches.Count}");
+        Assert(patches.Count == 36, $"Expected 36 patches, got {patches.Count}");
         var labels = new HashSet<string>();
         int idxInfoCap = -1, idxCountCap = -1;
         for (int i = 0; i < patches.Count; i++)
@@ -235,7 +235,7 @@ public static class Program
         Assert(badCfg.SoundMode == "cinema" && badCfg.CinemaStyle == "spatial-ai", "invalid SoundMode/CinemaStyle reset to defaults (cinema / spatial-ai)");
         var defCfg = new DspConfig();
         Assert(defCfg.CinemaStyle == "spatial-ai" && defCfg.Ac3DialogBoost && !defCfg.Eac3DialogBoost, "Default DspConfig uses Spatial Cinema (spatial-ai), ac3DialogBoost=true, eac3DialogBoost=false");
-        Assert(defCfg.FastRenderingMs == 0 && defCfg.HttpMaxRingBufferBytes == 67108864u && Math.Abs(defCfg.HttpBufferingTimeSec - 5.0) < 1e-6, "Default DspConfig uses FastRenderingMs=0, 64 MB ring buffer, 5.0 s buffering");
+        Assert(defCfg.FastRenderingMs == 60 && defCfg.HttpMaxRingBufferBytes == 67108864u && Math.Abs(defCfg.HttpBufferingTimeSec - 5.0) < 1e-6, "Default DspConfig uses FastRenderingMs=60, 64 MB ring buffer, 5.0 s buffering");
         Assert(OutputDetector.IsHttpStreamingThreadComm("mmhttpsrc_task\n") && OutputDetector.IsHttpStreamingThreadComm("http_streaming_") && OutputDetector.IsHttpStreamingThreadComm("queue2-0:src"), "HTTP streaming comm matcher accepts mmhttpsrc/http_streaming/queue2");
         Assert(!OutputDetector.IsHttpStreamingThreadComm("ffdemux_matrosk") && !OutputDetector.IsHttpStreamingThreadComm("multiqueue60-sr") && !OutputDetector.IsHttpStreamingThreadComm(null), "HTTP streaming comm matcher rejects non-HTTP threads");
         Assert(TvDspGuard.NativeDriftCheckIntervalMs == 15000 && OutputDetector.FastSpeakerSelectionCacheMs == 2000, "Native polling cadence constants");
@@ -287,9 +287,12 @@ public static class Program
         Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x100)) == "<>", "emptyMxPtr == <>");
         Assert(BitConverter.ToUInt32(hdr, 0x104) == 1u, "HDR+0x104 forceSwMask == 1 by default on TV speakers (Ac3DialogBoost=true, Eac3DialogBoost=false)");
 
-        // Verify Cinema (0 dB dialog, +6 dB parity, default FastRenderingMs=0): volBase == 1.000000 (for 2.0), volDialog == 1.995262 (for 5.0/5.1/7.1)!
+        // Verify Cinema (0 dB dialog, +6 dB parity, default FastRenderingMs=60): volBase == 1.000000 (for 2.0), volDialog == 1.995262 (for 5.0/5.1/7.1)!
         byte[] hdrCin = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, livingCinemaCfg, pLiving, mmpcmReady: true, hdrSeq: 2u);
-        Assert(BitConverter.ToUInt32(hdrCin, 0x18) == 0u, "frValPtr == 0 when FastRenderingMs == 0 (stock unlimited max-lateness)");
+        Assert(BitConverter.ToUInt32(hdrCin, 0x18) != 0u && ReadCString(hdrCin, BitConverter.ToUInt32(hdrCin, 0x18)) == "60000000", "frValPtr == 60000000 ns when FastRenderingMs == 60 (default DEC0 pre-buffer)");
+        var frZeroCfg = new DspConfig { Enabled = true, SoundMode = "cinema", FastRenderingMs = 0 };
+        byte[] hdrFrZero = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, frZeroCfg, pLiving, mmpcmReady: true, hdrSeq: 2u);
+        Assert(BitConverter.ToUInt32(hdrFrZero, 0x18) == 0u, "frValPtr == 0 when FastRenderingMs == 0");
         Assert(ReadCString(hdrCin, BitConverter.ToUInt32(hdrCin, 0x2c)) == "1.000000", "Cinema volBasePtr == 1.000000 for SW 1.0/2.0");
         Assert(ReadCString(hdrCin, BitConverter.ToUInt32(hdrCin, 0x28)) == "1.995262", "Cinema volDialogPtr == 1.995262 (+6 dB) for SW 5.0/5.1/7.1 even when dialog==0");
         Assert(ReadCString(hdrCin, BitConverter.ToUInt32(hdrCin, 0x10c)) == Trampoline.BuildMixMatrix(5, 0.0), "Cinema mx5Ptr uses explicit bit-exact 6x5 zero-LFE matrix (never GStreamer <> default)");
@@ -2199,7 +2202,7 @@ public static class Program
                         int boosted = OutputDetector.BoostHttpStreamingThreads(curMusePid, forceFullScan: forceHttpFull);
                         if (boosted > 0)
                         {
-                            Console.WriteLine($"[audio-bridge] boosted {boosted} HTTP streaming thread(s) to nice {OutputDetector.HttpThreadNice} (pid={curMusePid})");
+                            Console.WriteLine($"[audio-bridge] boosted {boosted} HTTP streaming thread(s) to SCHED_RR rtprio {OutputDetector.HttpThreadRtPrio} (fallback nice {OutputDetector.HttpThreadNice}, pid={curMusePid})");
                         }
                     }
                 }

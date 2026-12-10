@@ -89,7 +89,7 @@ function renderPage(version) {
         '    <div class="row"><div><div class="lbl">SW TV Parity Gain (<span id="valGain">6</span> dB) <span class="chip ok">Live</span></div><div class="hint">Exclusively for SW mmpcmsink on TV speakers (never HW/PlusPlayer or external outputs)</div></div><input type="range" id="cfgGain" min="0" max="9" step="1"></div>\n' +
         '    <div class="row"><div><div class="lbl">SW Output Mode <span class="chip ok">Live</span></div><div class="hint">SW muse-server only: Auto Multi-Channel or 2x6/2x8 Stereo Downmix</div></div><select id="cfgOutputMode"><option value="auto-mch">Auto Multi-Channel (5.1/7.1)</option><option value="stereo-downmix">Stereo 2.0 Downmix</option></select></div>\n' +
         '    <div class="row"><div><div class="lbl">Route HTTP WebApps to muse-server</div><div class="hint">RAM bind-mount flips pp_allow_all_HTTP_apps to false (HLS/DASH/SS untouched)</div></div><input type="checkbox" id="cfgHttpRoute"></div>\n' +
-        '    <div class="row"><div><div class="lbl">Fast Rendering <span class="chip warn">Next stream</span></div><div class="hint">0 ms keeps stock unlimited max-lateness for clean rebuffer recovery; 40/80 ms sets strict lateness cap (next stream start)</div></div><select id="cfgFr"><option value="0">0 ms (Stock, Recommended)</option><option value="40">40 ms (Low Latency)</option><option value="80">80 ms (Max)</option></select></div>\n' +
+        '    <div class="row"><div><div class="lbl">Fast Rendering <span class="chip warn">Next stream</span></div><div class="hint">Pre-buffers kernel DEC0 via ts-offset (max-lateness stays unlimited so late frames are never dropped; next stream start)</div></div><select id="cfgFr"><option value="0">0 ms (No Pre-Buffer)</option><option value="40">40 ms</option><option value="60">60 ms (Recommended)</option><option value="80">80 ms (Max)</option></select></div>\n' +
         '    <div class="row"><div><div class="lbl">VOD HTTP Buffer Tuning <span class="chip warn">Next stream</span></div><div class="hint">In-RAM override via code_ini (applies on next stream start)</div></div><input type="checkbox" id="cfgVod"></div>\n' +
         '    <div class="row"><div><div class="lbl">VOD Ring Buffer (MB) <span class="chip warn">Next stream</span></div><div class="hint">5 .. 128 MB (default 64 MB, next stream start)</div></div><input type="number" id="cfgRingMb" min="5" max="128" step="1" value="64"></div>\n' +
         '    <div class="row"><div><div class="lbl">VOD Buffering Time (s) <span class="chip warn">Next stream</span></div><div class="hint">1.0 .. 15.0 s (default 5.0 s, next stream start)</div></div><input type="number" id="cfgBufSec" min="1" max="15" step="0.5" value="5.0"></div>\n' +
@@ -258,7 +258,7 @@ function renderPage(version) {
         '      $("cfgDialog").value=String(c.dialogBoostDb||0);$("valDialog").textContent=String(c.dialogBoostDb||0);\n' +
         '      $("cfgLimiter").checked=c.limiterEnabled!==false;\n' +
         '      $("cfgEarc").value=c.earcDspMode||"bit-exact";\n' +
-        '      $("cfgFr").value=String(c.fastRenderingMs!=null?c.fastRenderingMs:0);\n' +
+        '      $("cfgFr").value=String(c.fastRenderingMs!=null?c.fastRenderingMs:60);\n' +
         '      $("cfgVod").checked=c.vodBufferTuning!==false;\n' +
         '      var ringMb=Math.round((c.httpMaxRingBufferBytes||67108864)/1048576);\n' +
         '      $("cfgRingMb").value=String(ringMb);\n' +

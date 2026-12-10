@@ -115,9 +115,20 @@ public static class OutputDetector
     [DllImport("libc", EntryPoint = "setpriority", SetLastError = true)]
     private static extern int NativeSetPriority(int which, uint who, int prio);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SchedParam
+    {
+        public int sched_priority;
+    }
+
+    [DllImport("libc", EntryPoint = "sched_setscheduler", SetLastError = true)]
+    private static extern int NativeSchedSetScheduler(int pid, int policy, ref SchedParam param);
+
     private const int PRIO_PROCESS = 0;
+    private const int SCHED_RR = 2;
     public const int FastSpeakerSelectionCacheMs = 2000;
     public const int HttpThreadNice = -10;
+    public const int HttpThreadRtPrio = 36;
 
     private static readonly object _fastSpkLock = new();
     private static int? _cachedFastSpk;
@@ -322,7 +333,10 @@ public static class OutputDetector
                     }
                     if (!IsHttpStreamingThreadComm(comm)) continue;
 
-                    if (NativeSetPriority(PRIO_PROCESS, (uint)tid, HttpThreadNice) == 0)
+                    var sp = new SchedParam { sched_priority = HttpThreadRtPrio };
+                    bool ok = NativeSchedSetScheduler(tid, SCHED_RR, ref sp) == 0 ||
+                              NativeSetPriority(PRIO_PROCESS, (uint)tid, HttpThreadNice) == 0;
+                    if (ok)
                     {
                         _boostedTids.Add(tid);
                         seen?.Add(tid);

@@ -474,7 +474,7 @@ public static unsafe class MusePatcher
                 {
                     patchedCount++;
                     needsWrite[i] = false;
-                    if (p.TargetLib == Trampoline.LIB_MMPCM && p.Label != "mmpcm_alloc_ringbuf")
+                    if (p.TargetLib == Trampoline.LIB_MMPCM && p.Label != "mmpcm_alloc_ringbuf" && !p.Label.StartsWith("mmpcm_no_maxlat_", StringComparison.Ordinal))
                         hasPatchedMmpcmCallSite = true;
                 }
                 else
@@ -665,7 +665,7 @@ public static unsafe class MusePatcher
                     {
                         needsWrite[i] = false;
                         patchedCount++;
-                        if (p.Label != "mmpcm_alloc_ringbuf") hasPatchedCallSite = true;
+                        if (p.Label != "mmpcm_alloc_ringbuf" && !p.Label.StartsWith("mmpcm_no_maxlat_", StringComparison.Ordinal)) hasPatchedCallSite = true;
                     }
                     else
                         return new PatchMmpcmResult(false, true, true, 0,
