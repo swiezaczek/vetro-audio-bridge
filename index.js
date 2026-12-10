@@ -9,7 +9,7 @@ var ppWhitelist = require('./pp-whitelist.js');
 var wrtProfile = require('./wrt-profile.js');
 var ui = require('./ui.js');
 
-var VERSION = '1.0.0';
+var VERSION = '1.1.0-beta.1';
 var MAX_BODY = 16384;
 
 function readJsonBody(req, maxBytes) {

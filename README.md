@@ -1,6 +1,6 @@
 # Lossless Audio Bridge (`vetro-audio-bridge`)
 
-System-wide Layer 0A Vetro Shard (`v1.0.0`) for Samsung Tizen 9 (`QE65S90CATXXH`, `armv7l`, `SELP_ENABLE=20227876`) that unlocks native `muse-server` (`libmmfplayer.so.0.0.0` + `libgstffmpeg.so` + `mmpcmsink` on `DEC1` `Card 2, Device 7`) via 100% reversible private RAM COW (`pwrite64(/proc/<pid>/mem)`), with **Tier 1 + Option 2a live mid-stream DSP updates**.
+System-wide Layer 0A Vetro Shard (`v1.1.0-beta.1`) for Samsung Tizen 9 (`QE65S90CATXXH`, `armv7l`, `SELP_ENABLE=20227876`) that unlocks native `muse-server` (`libmmfplayer.so.0.0.0` + `libgstffmpeg.so` + `mmpcmsink` on `DEC1` `Card 2, Device 7`) via 100% reversible private RAM COW (`pwrite64(/proc/<pid>/mem)`), with **Tier 1 + Option 2a live mid-stream DSP updates**.
 
 *(The legacy standalone DEC1 engine `v0.2.0-beta.2` is preserved on local branch `legacy/dec1-0.2.0` and `beta`.)*
 
@@ -15,6 +15,9 @@ System-wide Layer 0A Vetro Shard (`v1.0.0`) for Samsung Tizen 9 (`QE65S90CATXXH`
 - **Fail-Closed OTA & Teardown Safety**:
   - Verifies exact on-disk SHA-256 of `libmmfplayer.so.0.0.0`, `libgstffmpeg.so`, `libgstomx.so`, and `libgstmmpcmsink.so` before touching `/proc/<pid>/mem`.
   - Restores stock bytes 1:1 from disk and restores AVOC TV Speaker DSP Guard (`save_type=0` RAM-only) on `SIGTERM`, parent exit, `ExecStopPost`, `POST /restore`, or Shard `stop()`.
+- **Zero-Fork Native TV Speaker DSP Guard & Pre-Roll Arming**:
+  - Uses in-process `libasound.so.2` (`NativeAlsa.cs` + `AlsaEventMonitor`) and non-variadic `libsystemd.so.0` `sd_bus` (`NativeAvoc.cs`, with shell fallback) to eliminate subprocess fork stalls under playback startup load, plus `PreRollWindowMs = 3000` muted `DEC0` pre-roll arming so trailers/PlusPlayer engage `Night`/`Dialog`/`Cinema` before unmute.
+  - Includes ALSA-vs-AVOC desync bounce-healing (`bounceSm`/`bounceAv`), `+600 ms` stream-open settle recheck, 20-entry `tvDspGuardEvents` diagnostics in `status.json`, and read-only `--bench-native` CLI benchmarking.
 
 ## Build & Verify
 

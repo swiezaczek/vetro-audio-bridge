@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.0.0 identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.1.0-beta.1 identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.0.0');
+            assert.strictEqual(m.version, '1.1.0-beta.1');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
         });
@@ -141,7 +141,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.0.0.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.1.0-beta.1.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
             assert(res.helperInfo && res.helperInfo.dllBytes > 8000, 'helper DLL too small');
@@ -527,7 +527,7 @@ function runAll() {
 
     chain = chain.then(function () {
         return test('ui.js inline script executes cleanly in mock DOM (live vs next-stream labels, VOD fields, dirty-guard, 403 expiry)', function () {
-            var html = ui.renderPage('1.0.0');
+            var html = ui.renderPage('1.1.0-beta.1');
             var mScript = /<script>([\s\S]*?)<\/script>/.exec(html);
             assert(mScript && mScript[1], 'inline <script> missing from ui.renderPage()');
             var scriptSrc = mScript[1];
