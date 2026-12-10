@@ -578,12 +578,10 @@ public static class TvDspGuard
     public static int ComputeTargetAutoVolume(DspConfig cfg, TvDspGuardMode mode, bool allow7BandEq)
     {
         cfg.Clamp();
-        if (!cfg.Enabled || cfg.SoundMode == "original")
+        if (!cfg.Enabled || cfg.SoundMode == "original" || mode == TvDspGuardMode.Off)
             return -1;
         if (cfg.SoundMode == "night" || cfg.NightMode)
             return 1;
-        if (mode == TvDspGuardMode.Off)
-            return -1;
         return 0;
     }
 
@@ -660,10 +658,10 @@ public static class TvDspGuard
     ///   (Open Cinema EQ for Warm/3D, null for Clear/Max Dialog on SM=5 Amplify, Soft Night Bass-Cut).
     /// Returns null when stock DB EQ should be preserved/restored (Original, Cinema Pure @ 0 dB, Cinema Loud amplify-3d, SW MCH Dialog).
     /// </summary>
-    public static int[]? ComputeTargetEqDeltasDb(DspConfig cfg, bool allow7BandEq)
+    public static int[]? ComputeTargetEqDeltasDb(DspConfig cfg, bool allow7BandEq, TvDspGuardMode mode = TvDspGuardMode.Full)
     {
         cfg.Clamp();
-        if (!cfg.Enabled || cfg.SoundMode == "original")
+        if (!cfg.Enabled || cfg.SoundMode == "original" || mode == TvDspGuardMode.Off)
             return null;
 
         int[]? deltas = null;
@@ -784,7 +782,7 @@ public static class TvDspGuard
         {
             return (currentlyEngaged ? "restore-now" : "noop", "bypass", "original-bypass");
         }
-        if (!hasAnyAvocWork)
+        if (mode == TvDspGuardMode.Off || !hasAnyAvocWork)
         {
             return (currentlyEngaged ? "restore-now" : "noop", "off", "mode-off");
         }
@@ -916,15 +914,15 @@ public static class TvDspGuard
             // Never double-stack vocal EQ / numid=172 with CodeProbe discrete FC mix-matrix (SW 3.0/5.0/5.1/7.1)!
             // Allow vocal filter / C500 EQ on HW mmaudiosink, PlusPlayer, and SW 1.0/2.0/4.0 Quad.
             bool allow7BandEq = ShouldAllow7BandEq(sinks, output, plan, swChannels);
-            int[]? targetEqDeltas = ComputeTargetEqDeltasDb(cfg, allow7BandEq);
+            int[]? targetEqDeltas = ComputeTargetEqDeltasDb(cfg, allow7BandEq, mode);
             int targetAi = ComputeTargetAiScene(cfg, mode, allow7BandEq);
             int targetSm = ComputeTargetSoundMode(cfg, mode, allow7BandEq);
             int targetAv = ComputeTargetAutoVolume(cfg, mode, allow7BandEq);
             bool target3d = ComputeTarget3dSound(cfg, mode, targetAi);
             string? targetAiSound = ComputeTargetAiSoundFilter(cfg, mode, allow7BandEq, targetAi);
-            bool wantNight = cfg.SoundMode == "night" || cfg.NightMode;
+            bool wantNight = mode != TvDspGuardMode.Off && (cfg.SoundMode == "night" || cfg.NightMode);
             bool wantGuardOverrides = mode != TvDspGuardMode.Off;
-            bool hasAnyAvocWork = wantGuardOverrides || wantNight || targetEqDeltas != null || targetAi >= 0 || targetSm >= 0 || targetAv >= 0 || target3d || targetAiSound != null;
+            bool hasAnyAvocWork = wantGuardOverrides && (wantNight || targetEqDeltas != null || targetAi >= 0 || targetSm >= 0 || targetAv >= 0 || target3d || targetAiSound != null || wantGuardOverrides);
 
             var (action, nextState, detail) = EvaluateTransition(
                 cfg.Enabled, cfg.SoundMode, mode, hasAnyAvocWork,

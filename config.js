@@ -125,22 +125,22 @@ function presetForId(id, opts) {
     opts = opts || {};
     var ext = isExternalOutput(opts.output);
     if (id === 'preset.cinema') {
-        var pCin = { soundMode: 'cinema', tvParityGainDb: 6, dialogBoostDb: 0, extraDialog: false, limiterEnabled: true, nightMode: false, tvDspGuardMode: 'full' };
+        var pCin = { soundMode: 'cinema', tvParityGainDb: 6, dialogBoostDb: 0, extraDialog: false, limiterEnabled: true, nightMode: false };
         if (ext) pCin.earcDspMode = 'bit-exact';
         return pCin;
     }
     if (id === 'preset.dialog') {
-        var pDialog = { soundMode: 'dialog', tvParityGainDb: 6, dialogBoostDb: 6, extraDialog: false, limiterEnabled: true, nightMode: false, tvDspGuardMode: 'full' };
+        var pDialog = { soundMode: 'dialog', tvParityGainDb: 6, dialogBoostDb: 6, extraDialog: false, limiterEnabled: true, nightMode: false };
         if (ext) pDialog.earcDspMode = 'keep-dsp';
         return pDialog;
     }
     if (id === 'preset.maxdialog') {
-        var pMax = { soundMode: 'dialog', tvParityGainDb: 6, dialogBoostDb: 9, extraDialog: false, limiterEnabled: true, nightMode: false, tvDspGuardMode: 'full' };
+        var pMax = { soundMode: 'dialog', tvParityGainDb: 6, dialogBoostDb: 9, extraDialog: false, limiterEnabled: true, nightMode: false };
         if (ext) pMax.earcDspMode = 'keep-dsp';
         return pMax;
     }
     if (id === 'preset.night') {
-        var pNight = { soundMode: 'night', tvParityGainDb: 6, dialogBoostDb: 3, extraDialog: false, limiterEnabled: true, nightMode: true, tvDspGuardMode: 'full' };
+        var pNight = { soundMode: 'night', tvParityGainDb: 6, dialogBoostDb: 3, extraDialog: false, limiterEnabled: true, nightMode: true };
         if (ext) pNight.earcDspMode = 'keep-dsp';
         return pNight;
     }

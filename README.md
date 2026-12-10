@@ -34,9 +34,10 @@ Switch presets on the fly from the **Vetro Control Center** card or the **Audio 
 | **Clear Dialog** | Voices buried under music/effects | Boosts center-channel dialogue (`+6 dB`) with smooth peak limiting. |
 | **Max Dialog** | Whisper-quiet dialogue / noisy rooms | Maximum center-channel clarity (`+9 dB` + limiter). |
 | **Night** | Late-night viewing | Reduces loud explosions while keeping speech clear — without harsh waveshaper distortion. |
-| **Original (Music) / Bit-Exact** | Music, concerts, purist listening | Mathematically **24-bit bit-exact** PCM path with DSP bypassed. |
+| **Original (TV Stock) / Bit-Exact** | Music, concerts, stock TV sound | Unlocks DTS / TrueHD / FLAC in mathematically **24-bit bit-exact** bypass while leaving all Samsung TV sound modes, AI Sound+, AutoVolume, and EQ untouched. |
 
 Additional live controls in the Web UI:
+- **Keep Samsung Standard TV Modes (Pure Unlock Only)** checkbox — one-click live toggle that unlocks DTS / DTS-HD MA / DTS:X / TrueHD / FLAC in 24-bit bit-exact bypass while leaving all Samsung TV sound modes, AI Sound+, AutoVolume, and EQ 100% untouched (disables custom Audio Bridge presets & AC-3/E-AC-3 SW dialog boost).
 - **Extra Dialog `+3 dB`** quick boost toggle on top of the active preset.
 - **Fine DSP Sliders**: TV Parity Gain, Dialog Boost, Limiter toggle.
 - **Output Mode**: `Auto Multichannel` *(default)* or `Stereo 2.0 Downmix` (ideal for standard ARC or Optical outputs limited to 2.0 PCM).

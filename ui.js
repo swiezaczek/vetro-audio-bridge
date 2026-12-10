@@ -74,17 +74,18 @@ function renderPage(version) {
         '      <button id="btnPresetDialog" class="preset-btn">Clear Dialog</button>\n' +
         '      <button id="btnPresetMaxDialog" class="preset-btn">Max Dialog</button>\n' +
         '      <button id="btnPresetNight" class="preset-btn">Night</button>\n' +
-        '      <button id="btnPresetOriginal" class="preset-btn">Original (Music)</button>\n' +
+        '      <button id="btnPresetOriginal" class="preset-btn">Original (TV Stock)</button>\n' +
         '    </div>\n' +
-        '    <div id="modeHint" class="hint" style="margin-bottom:8px">Original (Music) keeps Layer 0A active (DTS/TrueHD still play) with instant 24-bit bypass &amp; stock TV settings restore.</div>\n' +
+        '    <div id="modeHint" class="hint" style="margin-bottom:8px">Original (TV Stock) unlocks DTS / TrueHD / FLAC in 24-bit bit-exact bypass while leaving all Samsung TV sound modes, AI Sound+, AutoVolume, and EQ untouched.</div>\n' +
+        '    <div id="rowKeepTvModes" class="row"><div><div class="lbl">Keep Samsung Standard TV Modes (Pure Unlock Only) <span class="chip ok">Live</span></div><div class="hint">Unlocks DTS / DTS-HD MA / DTS:X / TrueHD / FLAC in 24-bit bit-exact bypass and leaves all Samsung TV sound modes, AI Sound+, AutoVolume, and EQ 100% untouched (no custom Audio Bridge presets).</div></div><input type="checkbox" id="cfgKeepTvModes"></div>\n' +
         '    <div id="rowDialog" class="row"><div><div class="lbl">Dialog Boost (<span id="valDialog">0</span> dB) <span class="chip ok">Live</span></div><div class="hint">0..9 dB · Clear Dialog (6 dB) keeps Spatial AI=1 + vocal/treble filter on HW/2.0/4.0 (zero Atmos loss) and discrete +6 dB FC on SW 3.0–7.1; Max Dialog (9 dB) uses Speech Isolation C500 (AV=0, no collapse) on HW/2.0/4.0 and Spatial AI=1 +9 dB FC on SW 3.0–7.1</div></div><input type="range" id="cfgDialog" min="0" max="9" step="1"></div>\n' +
         '    <div id="rowLimiter" class="row"><div><div class="lbl">Soft Limiter (rglimiter) <span class="chip ok">Live</span></div><div class="hint">0 ms peak protection on SW streams (TV / eARC PCM / BT); Standby on HW &amp; PlusPlayer</div></div><input type="checkbox" id="cfgLimiter"></div>\n' +
         '    <div id="rowCinemaStyle" class="row"><div><div class="lbl">Cinema Style <span class="chip ok">Live</span></div><div class="hint">Spatial Cinema keeps full Original AI=1 spaciousness + Amplify (+6 dB SW parity); Smooth Spatial adds the vocal/treble filter; Cinema Loud uses AI=0 + DNSE 3D; Warm uses Open Cinema EQ; Pure uses flat Standard</div></div><select id="cfgCinemaStyle"><option value="spatial-ai">Spatial Cinema (AI=1, Recommended)</option><option value="spatial-smooth">Smooth Spatial (AI=1 + Vocal Filter)</option><option value="amplify-3d">Cinema Loud (AI=0 + 3D)</option><option value="living-room">Warm Cinema (Open Cinema EQ)</option><option value="3d-surround">3D Surround (SM=1 + 3D)</option><option value="pure">Pure (Flat Standard)</option></select></div>\n' +
         '    <div class="sep">Advanced &amp; Layer 0A Engine</div>\n' +
         '    <div class="row"><div><div class="lbl">Enable Layer 0A Engine</div><div class="hint">Independent of Original mode · Disabling stops watcher &amp; restores stock (0 MB RAM)</div></div><input type="checkbox" id="cfgEnabled"></div>\n' +
-        '    <div class="row"><div><div class="lbl">Dolby Digital (AC-3) Dialog Boost <span class="chip warn">Next stream</span></div><div class="hint">Enabled by default on TV speakers (outside Original mode): decodes plain Dolby Digital (AC-3, zero Atmos metadata) via Audio Bridge for true discrete Center-channel boost (+6/+9 dB). Keeps Original (Music) and eARC/Pass-Through on stock HW.</div></div><input type="checkbox" id="cfgAc3Boost"></div>\n' +
+        '    <div class="row"><div><div class="lbl">Dolby Digital (AC-3) Dialog Boost <span class="chip warn">Next stream</span></div><div class="hint">Enabled by default on TV speakers (outside Original mode): decodes plain Dolby Digital (AC-3, zero Atmos metadata) via Audio Bridge for true discrete Center-channel boost (+6/+9 dB). Keeps Original (TV Stock) and eARC/Pass-Through on stock HW.</div></div><input type="checkbox" id="cfgAc3Boost"></div>\n' +
         '    <div class="row"><div><div class="lbl">Dolby Digital Plus (E-AC-3) Dialog Boost <span class="chip warn">Next stream</span></div><div class="hint">Opt-in (TV speakers only, default Off, never active in Original mode): decodes E-AC-3 / Atmos via ffdec_eac3 &rarr; mmpcmsink for discrete +6/+9 dB Center-channel boost (trades native Atmos JOC object rendering on TV speakers; never active on eARC/ARC/Optical/Pass-Through or DRM).</div></div><input type="checkbox" id="cfgEac3Boost"></div>\n' +
-        '    <div id="rowGuard" class="row"><div><div class="lbl">TV DSP Guard (Spatial AI &amp; EQ) <span class="chip ok">Live</span></div><div class="hint">Full manages TV Sound Mode, AI Scene &amp; RAM-only vocal filter automatically: Spatial Amplify (AI=1) for Cinema, Clear Dialog &amp; SW 3.0–7.1 Dialog; Standard + 7-band EQ (AI=0) for Max Dialog HW/2.0/4.0, Warm Cinema &amp; Night</div></div><select id="cfgGuard"><option value="full">Auto TV Mode &amp; Spatial AI (Recommended)</option><option value="keep-tone">Keep Samsung Sound Mode</option><option value="off">Leave TV Mode &amp; AI untouched</option></select></div>\n' +
+        '    <div id="rowGuard" class="row"><div><div class="lbl">TV DSP Guard (Spatial AI &amp; EQ) <span class="chip ok">Live</span></div><div class="hint">Full manages TV Sound Mode, AI Scene &amp; RAM-only vocal filter automatically: Spatial Amplify (AI=1) for Cinema, Clear Dialog &amp; SW 3.0–7.1 Dialog; Standard + 7-band EQ (AI=0) for Max Dialog HW/2.0/4.0, Warm Cinema &amp; Night</div></div><select id="cfgGuard"><option value="full">Auto TV Mode &amp; Spatial AI (Recommended)</option><option value="keep-tone">Keep Samsung Sound Mode</option><option value="off">Off — Leave Samsung TV Sound 100% untouched</option></select></div>\n' +
         '    <div class="row"><div><div class="lbl">eARC / External DSP Mode <span class="chip ok">Live</span></div><div class="hint">Pass-Through is always Bypass; Keep-DSP allows SW Dialog/Limiter on PCM/BT</div></div><select id="cfgEarc"><option value="bit-exact">Bit-Exact Bypass</option><option value="keep-dsp">Keep Dialog/Limiter (PCM/BT)</option><option value="force-dsp">Force SW DSP (No TV Parity)</option></select></div>\n' +
         '    <div class="row"><div><div class="lbl">SW TV Parity Gain (<span id="valGain">6</span> dB) <span class="chip ok">Live</span></div><div class="hint">Exclusively for SW mmpcmsink on TV speakers (never HW/PlusPlayer or external outputs)</div></div><input type="range" id="cfgGain" min="0" max="9" step="1"></div>\n' +
         '    <div class="row"><div><div class="lbl">SW Output Mode <span class="chip ok">Live</span></div><div class="hint">SW muse-server only: Auto Multi-Channel or 2x6/2x8 Stereo Downmix</div></div><select id="cfgOutputMode"><option value="auto-mch">Auto Multi-Channel (5.1/7.1)</option><option value="stereo-downmix">Stereo 2.0 Downmix</option></select></div>\n' +
@@ -214,7 +215,7 @@ function renderPage(version) {
         '    var ext=isExtOutput(lastOutput);\n' +
         '    var dspText="-";\n' +
         '    if(c.enabled===false){dspText="Stock (Engine Off)";}\n' +
-        '    else if(lastSoundMode==="original"){dspText="Original (Music) (24-bit Bypass / Stock TV)";}\n' +
+        '    else if(lastSoundMode==="original"){dspText="Original (TV Stock) (24-bit Bypass / Stock TV)";}\n' +
         '    else if(d.helper){\n' +
         '      if(ap==="hw-mmaudiosink"||ap==="plusplayer"){\n' +
         '        var effPt=(pt==="on"||pt==="1")&&isDigitalPtOut(lastOutput);\n' +
@@ -264,6 +265,7 @@ function renderPage(version) {
         '      $("cfgRingMb").value=String(ringMb);\n' +
         '      $("cfgBufSec").value=String(c.httpBufferingTimeSec!=null?c.httpBufferingTimeSec:5.0);\n' +
         '      $("cfgWrt").checked=c.wrtDeviceProfile===true;\n' +
+        '      if($("cfgKeepTvModes")){$("cfgKeepTvModes").checked=(c.soundMode==="original"&&c.tvDspGuardMode==="off"&&c.ac3DialogBoost===false&&!c.eac3DialogBoost);}\n' +
         '      updatePresetButtons(computeActivePreset(c));\n' +
         '      var isPtOut=ext&&(pt==="on"||pt==="1")&&isDigitalPtOut(lastOutput);\n' +
         '      var modesDisabled=(c.enabled===false)||(lastSoundMode==="original")||isPtOut;\n' +
@@ -275,7 +277,7 @@ function renderPage(version) {
         '      if(mh){\n' +
         '        if(c.enabled===false)mh.textContent="Layer 0A Engine is Off — enable it below to use sound modes or DTS/TrueHD.";\n' +
         '        else if(isPtOut)mh.textContent="Digital Pass-Through active — TV sends raw bitstream directly to your AVR/soundbar.";\n' +
-        '        else if(lastSoundMode==="original")mh.textContent="Original (Music) active — stock TV sound & 24-bit bypass (DTS/TrueHD still play). Select Cinema, Dialog, or Night to adjust controls.";\n' +
+        '        else if(lastSoundMode==="original")mh.textContent="Original (TV Stock) active — unlocks DTS / TrueHD / FLAC in 24-bit bit-exact bypass while leaving all Samsung TV sound modes, AI Sound+, AutoVolume, and EQ untouched.";\n' +
         '        else{\n' +
         '          var csLbl=c.cinemaStyle==="spatial-smooth"?"Smooth Spatial":(c.cinemaStyle==="amplify-3d"?"Cinema Loud":(c.cinemaStyle==="3d-surround"?"3D Surround":(c.cinemaStyle==="living-room"?"Warm Cinema":(c.cinemaStyle==="pure"?"Pure":"Spatial Cinema"))));\n' +
         '          mh.textContent="Active mode: "+(lastSoundMode==="night"?"Night (AutoVolume + Soft Night EQ)":(lastSoundMode==="dialog"?((c.dialogBoostDb||0)+(c.extraDialog?3:0)>=9?"Max Dialog (C500 on HW/2.0/4.0; Spatial AI +9 dB FC on SW 3.0–7.1)":"Clear Dialog (Spatial AI + Vocal Filter on HW/2.0/4.0; Spatial AI +6 dB FC on SW 3.0–7.1)"):"Cinema ("+csLbl+")"))+".";\n' +
@@ -308,10 +310,10 @@ function renderPage(version) {
         '  function applyPreset(id){\n' +
         '    var ext=isExtOutput(lastOutput);\n' +
         '    var p=null;\n' +
-        '    if(id==="preset.cinema"){p={soundMode:"cinema",tvParityGainDb:6,dialogBoostDb:0,extraDialog:false,limiterEnabled:true,nightMode:false,tvDspGuardMode:"full"};if(ext)p.earcDspMode="bit-exact";}\n' +
-        '    else if(id==="preset.dialog"){p={soundMode:"dialog",tvParityGainDb:6,dialogBoostDb:6,extraDialog:false,limiterEnabled:true,nightMode:false,tvDspGuardMode:"full"};if(ext)p.earcDspMode="keep-dsp";}\n' +
-        '    else if(id==="preset.maxdialog"){p={soundMode:"dialog",tvParityGainDb:6,dialogBoostDb:9,extraDialog:false,limiterEnabled:true,nightMode:false,tvDspGuardMode:"full"};if(ext)p.earcDspMode="keep-dsp";}\n' +
-        '    else if(id==="preset.night"){p={soundMode:"night",tvParityGainDb:6,dialogBoostDb:3,extraDialog:false,limiterEnabled:true,nightMode:true,tvDspGuardMode:"full"};if(ext)p.earcDspMode="keep-dsp";}\n' +
+        '    if(id==="preset.cinema"){p={soundMode:"cinema",tvParityGainDb:6,dialogBoostDb:0,extraDialog:false,limiterEnabled:true,nightMode:false};if(ext)p.earcDspMode="bit-exact";}\n' +
+        '    else if(id==="preset.dialog"){p={soundMode:"dialog",tvParityGainDb:6,dialogBoostDb:6,extraDialog:false,limiterEnabled:true,nightMode:false};if(ext)p.earcDspMode="keep-dsp";}\n' +
+        '    else if(id==="preset.maxdialog"){p={soundMode:"dialog",tvParityGainDb:6,dialogBoostDb:9,extraDialog:false,limiterEnabled:true,nightMode:false};if(ext)p.earcDspMode="keep-dsp";}\n' +
+        '    else if(id==="preset.night"){p={soundMode:"night",tvParityGainDb:6,dialogBoostDb:3,extraDialog:false,limiterEnabled:true,nightMode:true};if(ext)p.earcDspMode="keep-dsp";}\n' +
         '    else if(id==="preset.original")p={soundMode:"original",tvParityGainDb:6,dialogBoostDb:0,extraDialog:false,limiterEnabled:false,nightMode:false,earcDspMode:"bit-exact"};\n' +
         '    if(p)postConfig(p,"Mode applied.");\n' +
         '  }\n' +
@@ -326,6 +328,12 @@ function renderPage(version) {
         '  $("btnPresetMaxDialog").addEventListener("click",function(){applyPreset("preset.maxdialog");});\n' +
         '  $("btnPresetNight").addEventListener("click",function(){applyPreset("preset.night");});\n' +
         '  $("btnPresetOriginal").addEventListener("click",function(){applyPreset("preset.original");});\n' +
+        '  if($("cfgKeepTvModes")){\n' +
+        '    $("cfgKeepTvModes").addEventListener("change",function(){\n' +
+        '      if(this.checked){postConfig({soundMode:"original",tvDspGuardMode:"off",ac3DialogBoost:false,eac3DialogBoost:false},"Pure Unlock Only enabled (Samsung TV modes untouched).");}\n' +
+        '      else{postConfig({soundMode:"cinema",tvDspGuardMode:"full",ac3DialogBoost:true},"Audio Bridge sound modes restored.");}\n' +
+        '    });\n' +
+        '  }\n' +
         '  $("btnRefresh").addEventListener("click",function(){dirty=false;refresh(false,false);});\n' +
         '  $("btnSave").addEventListener("click",function(){\n' +
         '    var ringMb=Number($("cfgRingMb").value);\n' +

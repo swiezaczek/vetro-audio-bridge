@@ -326,10 +326,10 @@ function runAll() {
             assert.strictEqual(pNgt.enabled, undefined);
             assert.strictEqual(pOrg.enabled, undefined);
             assert.strictEqual(pCin.extraDialog, false);
-            assert.strictEqual(pCin.tvDspGuardMode, 'full');
-            assert.strictEqual(pDlg.tvDspGuardMode, 'full');
-            assert.strictEqual(pMax.tvDspGuardMode, 'full');
-            assert.strictEqual(pNgt.tvDspGuardMode, 'full');
+            assert.strictEqual(pCin.tvDspGuardMode, undefined, 'presetForId must preserve tvDspGuardMode');
+            assert.strictEqual(pDlg.tvDspGuardMode, undefined, 'presetForId must preserve tvDspGuardMode');
+            assert.strictEqual(pMax.tvDspGuardMode, undefined, 'presetForId must preserve tvDspGuardMode');
+            assert.strictEqual(pNgt.tvDspGuardMode, undefined, 'presetForId must preserve tvDspGuardMode');
             assert.strictEqual(pNgt.tvParityGainDb, 6, 'Night preset must use tvParityGainDb=6 for SW/HW loudness parity');
             assert.strictEqual(pNgt.dialogBoostDb, 3);
             assert.strictEqual(pMax.dialogBoostDb, 9);
@@ -569,6 +569,8 @@ function runAll() {
             assert(html.indexOf('Lossless Audio Bridge') >= 0);
             assert(html.indexOf('Spatial Cinema (AI=1, Recommended)') >= 0, 'UI must label spatial-ai as Spatial Cinema (AI=1, Recommended)');
             assert(html.indexOf('cfgEac3Boost') >= 0, 'UI must include opt-in E-AC-3 Dialog Boost toggle');
+            assert(html.indexOf('cfgKeepTvModes') >= 0, 'UI must include Keep Samsung Standard TV Modes (Pure Unlock Only) checkbox');
+            assert(html.indexOf('Keep Samsung Standard TV Modes (Pure Unlock Only)') >= 0, 'UI must label Pure Unlock Only checkbox');
             assert(html.indexOf('live mid-stream (0 ms)') >= 0, 'UI must label live DSP updates');
             assert(html.indexOf('next stream start') >= 0, 'UI must label VOD buffer + Fast Rendering as next stream start');
 
@@ -921,6 +923,33 @@ function runAll() {
                 assert.strictEqual(sob.soundMode, 'original', 'Apply Settings must preserve Original mode');
                 assert.strictEqual(sob.vodBufferTuning, false);
 
+                // Toggle Keep Samsung Standard TV Modes (Pure Unlock Only) ON -> live POST config
+                elements.cfgKeepTvModes.checked = true;
+                elements.cfgKeepTvModes.dispatch('change');
+                return tick();
+            }).then(function () {
+                var keepOnCall = fetchCalls.filter(function (c) { return c.url === 'config'; }).pop();
+                var kob = JSON.parse(keepOnCall.opts.body);
+                assert.strictEqual(kob.soundMode, 'original', 'Pure Unlock Only ON must set soundMode=original');
+                assert.strictEqual(kob.tvDspGuardMode, 'off', 'Pure Unlock Only ON must set tvDspGuardMode=off');
+                assert.strictEqual(kob.ac3DialogBoost, false, 'Pure Unlock Only ON must disable ac3DialogBoost');
+                assert.strictEqual(kob.eac3DialogBoost, false, 'Pure Unlock Only ON must disable eac3DialogBoost');
+                assert.strictEqual(elements.cfgKeepTvModes.checked, true, 'Pure Unlock Only checkbox must stay synced ON');
+                assert.strictEqual(elements.btnPresetOriginal.className, 'preset-btn active');
+
+                // Toggle Keep Samsung Standard TV Modes (Pure Unlock Only) OFF -> restores Cinema + Full Guard + AC-3 boost
+                elements.cfgKeepTvModes.checked = false;
+                elements.cfgKeepTvModes.dispatch('change');
+                return tick();
+            }).then(function () {
+                var keepOffCall = fetchCalls.filter(function (c) { return c.url === 'config'; }).pop();
+                var kfb = JSON.parse(keepOffCall.opts.body);
+                assert.strictEqual(kfb.soundMode, 'cinema', 'Pure Unlock Only OFF must restore soundMode=cinema');
+                assert.strictEqual(kfb.tvDspGuardMode, 'full', 'Pure Unlock Only OFF must restore tvDspGuardMode=full');
+                assert.strictEqual(kfb.ac3DialogBoost, true, 'Pure Unlock Only OFF must restore ac3DialogBoost=true');
+                assert.strictEqual(elements.cfgKeepTvModes.checked, false, 'Pure Unlock Only checkbox must stay synced OFF');
+                assert.strictEqual(elements.btnPresetCinema.className, 'preset-btn active');
+
                 elements.btnVerify.dispatch('click');
                 return tick();
             }).then(function () {
@@ -1123,7 +1152,7 @@ function runAll() {
                 assert.strictEqual(c0.rows[2].id, 'preset.maxdialog');
                 assert.strictEqual(c0.rows[3].id, 'preset.night');
                 assert.strictEqual(c0.rows[4].id, 'preset.original');
-                assert.strictEqual(c0.rows[4].label, 'Original (Music)', 'Row 5 must be labeled Original (Music)');
+                assert.strictEqual(c0.rows[4].label, 'Original (TV Stock)', 'Row 5 must be labeled Original (TV Stock)');
                 var tickedCount0 = 0;
                 for (var ri = 0; ri < c0.rows.length; ri++) {
                     assert.strictEqual(c0.rows[ri].value, '', 'Preset rows must have clean empty value');
@@ -1159,7 +1188,7 @@ function runAll() {
                 assert.strictEqual(selAmp1.rows[3].ticked, true, 'toggle.amplify must keep Night ticked');
                 return plugin.cardSelect('preset.night');
             }).then(function (selNightForceFull) {
-                assert.strictEqual(savedCfg.tvDspGuardMode, 'full', 'Preset click resets tvDspGuardMode to full');
+                assert.strictEqual(savedCfg.tvDspGuardMode, 'keep-tone', 'Preset click preserves tvDspGuardMode');
                 assert.strictEqual(selNightForceFull.rows[3].ticked, true);
                 mockOutput = 'earc';
                 return plugin.cardSelect('preset.original');

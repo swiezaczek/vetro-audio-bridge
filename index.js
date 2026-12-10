@@ -740,7 +740,7 @@ module.exports = function (ctx) {
             { id: 'preset.dialog',    label: 'Clear Dialog',     value: '',        ticked: active === 'preset.dialog' },
             { id: 'preset.maxdialog', label: 'Max Dialog',       value: '',        ticked: active === 'preset.maxdialog' },
             { id: 'preset.night',     label: 'Night',            value: '',        ticked: active === 'preset.night' },
-            { id: 'preset.original',  label: 'Original (Music)', value: '',        ticked: active === 'preset.original' }
+            { id: 'preset.original',  label: 'Original (TV Stock)', value: '',        ticked: active === 'preset.original' }
         ];
 
         return {
