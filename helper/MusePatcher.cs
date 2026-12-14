@@ -34,8 +34,13 @@ public static unsafe class MusePatcher
 
     private const int O_RDWR = 2;
     private const int O_RDONLY = 0;
+    private const int O_CLOEXEC = 0x80000;
     private const int EINTR = 4;
     private const uint IN_OPEN = 0x00000020;
+    private const int IN_NONBLOCK = 0x800;
+    private const int IN_CLOEXEC = 0x80000;
+    private const int EFD_NONBLOCK = 0x800;
+    private const int EFD_CLOEXEC = 0x80000;
     private const short POLLIN = 0x0001;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -61,6 +66,12 @@ public static unsafe class MusePatcher
     [DllImport("libc", SetLastError = true)]
     private static extern IntPtr read(int fd, byte* buf, IntPtr count);
 
+    [DllImport("libc", EntryPoint = "write", SetLastError = true)]
+    private static extern IntPtr writeU64(int fd, ref ulong val, IntPtr count);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int eventfd(uint initval, int flags);
+
     [DllImport("libc", SetLastError = true)]
     private static extern int inotify_init1(int flags);
 
@@ -68,25 +79,33 @@ public static unsafe class MusePatcher
     private static extern int inotify_add_watch(int fd, string pathname, uint mask);
 
     [DllImport("libc", SetLastError = true)]
-    private static extern int poll(ref PollFd fds, uint nfds, int timeoutMs);
+    private static extern int poll([In, Out] PollFd[] fds, uint nfds, int timeoutMs);
 
     public sealed class FileOpenMonitor : IDisposable
     {
         private int _fd = -1;
+        private int _stopEventFd = -1;
+        private int _stopSignaled;
+        private readonly PollFd[] _pfds = new PollFd[2];
         public bool IsActive => _fd >= 0;
+        public bool SupportsEventFdWake => _fd >= 0 && _stopEventFd >= 0;
 
         public FileOpenMonitor(string path)
         {
             if (!Compat.IsLinux()) return;
             try
             {
-                int fd = inotify_init1(0);
+                int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
                 if (fd >= 0)
                 {
                     int wd = inotify_add_watch(fd, path, IN_OPEN);
                     if (wd >= 0)
                     {
                         _fd = fd;
+                        int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                        if (efd >= 0) _stopEventFd = efd;
+                        _pfds[0] = new PollFd { fd = _fd, events = POLLIN, revents = 0 };
+                        _pfds[1] = new PollFd { fd = _stopEventFd, events = POLLIN, revents = 0 };
                         return;
                     }
                     close(fd);
@@ -95,30 +114,60 @@ public static unsafe class MusePatcher
             catch { }
         }
 
+        public void SignalStop()
+        {
+            if (Interlocked.Exchange(ref _stopSignaled, 1) != 0) return;
+            int efd = _stopEventFd;
+            if (efd >= 0)
+            {
+                try
+                {
+                    ulong one = 1;
+                    writeU64(efd, ref one, (IntPtr)sizeof(ulong));
+                }
+                catch { }
+            }
+        }
+
         public bool WaitForOpen(int timeoutMs)
         {
+            if (Volatile.Read(ref _stopSignaled) != 0) return false;
             if (_fd < 0)
             {
-                Thread.Sleep(Math.Min(timeoutMs, 10));
+                Thread.Sleep(timeoutMs < 0 ? 10 : Math.Min(timeoutMs, 10));
                 return false;
             }
-            var pfd = new PollFd { fd = _fd, events = POLLIN, revents = 0 };
-            int r = poll(ref pfd, 1, timeoutMs);
-            if (r > 0 && (pfd.revents & POLLIN) != 0)
+            uint nfds = _stopEventFd >= 0 ? 2u : 1u;
+            int effectiveTimeout = (timeoutMs < 0 && _stopEventFd < 0) ? 500 : timeoutMs;
+            _pfds[0].revents = 0;
+            _pfds[1].revents = 0;
+            int r = poll(_pfds, nfds, effectiveTimeout);
+            if (r > 0)
             {
-                byte* buf = stackalloc byte[256];
-                read(_fd, buf, (IntPtr)256);
-                return true;
+                if (nfds == 2 && (_pfds[1].revents & POLLIN) != 0)
+                    return false;
+                if ((_pfds[0].revents & POLLIN) != 0)
+                {
+                    byte* buf = stackalloc byte[512];
+                    while (read(_fd, buf, (IntPtr)512).ToInt64() > 0) { }
+                    return true;
+                }
             }
             return false;
         }
 
         public void Dispose()
         {
+            SignalStop();
             if (_fd >= 0)
             {
                 try { close(_fd); } catch { }
                 _fd = -1;
+            }
+            if (_stopEventFd >= 0)
+            {
+                try { close(_stopEventFd); } catch { }
+                _stopEventFd = -1;
             }
         }
     }
@@ -148,13 +197,56 @@ public static unsafe class MusePatcher
     public static long ReadProcessStartTime(int pid)
     {
         if (pid <= 1) return -1;
+        if (Compat.IsLinux())
+        {
+            int fd = open($"/proc/{pid}/stat", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return -1;
+            try
+            {
+                byte* buf = stackalloc byte[512];
+                int n = (int)read(fd, buf, (IntPtr)512).ToInt64();
+                if (n <= 0) return -1;
+                int rparen = -1;
+                for (int i = n - 1; i >= 0; i--)
+                {
+                    if (buf[i] == (byte)')') { rparen = i; break; }
+                }
+                if (rparen < 0 || rparen + 2 >= n) return -1;
+                // After ') ', field 0 is state (field 3), so field 22 (starttime) is index 19
+                int p = rparen + 2;
+                int fieldIdx = 0;
+                while (p < n)
+                {
+                    while (p < n && buf[p] == (byte)' ') p++;
+                    if (p >= n) break;
+                    int start = p;
+                    while (p < n && buf[p] != (byte)' ' && buf[p] != (byte)'\n' && buf[p] != (byte)'\r') p++;
+                    if (fieldIdx == 19)
+                    {
+                        long ticks = 0;
+                        bool any = false;
+                        for (int j = start; j < p; j++)
+                        {
+                            byte c = buf[j];
+                            if (c < (byte)'0' || c > (byte)'9') return -1;
+                            ticks = ticks * 10 + (c - (byte)'0');
+                            any = true;
+                        }
+                        return any ? ticks : -1;
+                    }
+                    fieldIdx++;
+                }
+                return -1;
+            }
+            catch { return -1; }
+            finally { close(fd); }
+        }
         try
         {
             string stat = File.ReadAllText($"/proc/{pid}/stat");
             int rparen = stat.LastIndexOf(')');
             if (rparen < 0 || rparen + 2 >= stat.Length) return -1;
             string[] fields = stat.Substring(rparen + 2).Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            // After ')', field 0 is state (field 3), so field 22 (starttime) is index 19
             if (fields.Length > 19 && long.TryParse(fields[19], out long ticks))
                 return ticks;
         }
@@ -224,7 +316,6 @@ public static unsafe class MusePatcher
         {
             (Trampoline.LIB_MMF,   Trampoline.EXPECTED_MMF_FILE_SHA256),
             (Trampoline.LIB_FF,    Trampoline.EXPECTED_FF_FILE_SHA256),
-            (Trampoline.LIB_OMX,   Trampoline.EXPECTED_OMX_FILE_SHA256),
             (Trampoline.LIB_MMPCM, Trampoline.EXPECTED_MMPCM_FILE_SHA256),
         };
         foreach (var (path, expected) in checks)
@@ -288,30 +379,68 @@ public static unsafe class MusePatcher
         return true;
     }
 
-    public static bool ResolveMuseSymbols(int musePid, out MuseSymbols? syms, out string err)
+    public static bool ResolveMuseSymbols(int musePid, out MuseSymbols? syms, out string err) =>
+        ResolveMuseSymbols(musePid, null, out syms, out err);
+
+    internal static bool ResolveMuseSymbols(int musePid, IReadOnlyList<ProcVma>? preParsedMaps, out MuseSymbols? syms, out string err)
     {
         syms = null;
         err = "";
         try
         {
             const string gstSub = "libgstreamer-1.0.so";
-            const string gstPath = "/usr/lib/libgstreamer-1.0.so.0";
+            const string gstDefaultPath = "/usr/lib/libgstreamer-1.0.so.0";
             const string glibSub = "libglib-2.0.so";
-            const string glibPath = "/usr/lib/libglib-2.0.so.0";
+            const string glibDefaultPath = "/usr/lib/libglib-2.0.so.0";
+
+            var maps = preParsedMaps ?? ElfInspector.ReadProcMaps(musePid);
+            string gstPath = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, gstSub) && m.IsExec)?.Path ?? gstDefaultPath;
+            string glibPath = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, glibSub) && m.IsExec)?.Path ?? glibDefaultPath;
+
+            // Resolve purely via targeted on-disk ELF .dynsym/.dynstr streaming + single-pass /proc/<musePid>/maps
+            // (never reads .text, never allocates unused symbol strings, never dlopens libgstreamer/libglib into helper!)
+            string[] gstSymNames =
+            {
+                "gst_util_set_object_arg",
+                "gst_element_get_static_pad",
+                "gst_pad_add_probe",
+                "gst_object_unref",
+                "gst_pad_get_current_caps",
+                "gst_caps_get_structure",
+                "gst_structure_get_int",
+                "gst_mini_object_unref"
+            };
+            string[] glibSymNames =
+            {
+                "g_strdup",
+                "g_free",
+                "g_usleep",
+                "g_malloc0"
+            };
+            var gstResolved = ElfInspector.ResolveSymbolsFromFile(gstPath, maps, gstSub, gstSymNames);
+            var glibResolved = ElfInspector.ResolveSymbolsFromFile(glibPath, maps, glibSub, glibSymNames);
+
+            uint ResolveSym(Dictionary<string, ulong> map, string libSubstr, string libPath, string symName)
+            {
+                if (map.TryGetValue(symName, out ulong addr) && addr != 0)
+                    return unchecked((uint)addr);
+                // Safe fallback if ELF symbol table was unusual (e.g., stripped shdr or STT_GNU_IFUNC)
+                return ResolveOne(musePid, libSubstr, libPath, symName);
+            }
 
             var resolved = new MuseSymbols(
-                FnSetArg:        ResolveOne(musePid, gstSub,  gstPath,  "gst_util_set_object_arg"),
-                FnStrdup:        ResolveOne(musePid, glibSub, glibPath, "g_strdup"),
-                FnFree:          ResolveOne(musePid, glibSub, glibPath, "g_free"),
-                FnUsleep:        ResolveOne(musePid, glibSub, glibPath, "g_usleep"),
-                FnGetStaticPad:  ResolveOne(musePid, gstSub,  gstPath,  "gst_element_get_static_pad"),
-                FnAddProbe:      ResolveOne(musePid, gstSub,  gstPath,  "gst_pad_add_probe"),
-                FnObjUnref:      ResolveOne(musePid, gstSub,  gstPath,  "gst_object_unref"),
-                FnGetCurrCaps:   ResolveOne(musePid, gstSub,  gstPath,  "gst_pad_get_current_caps"),
-                FnCapsGetStruct: ResolveOne(musePid, gstSub,  gstPath,  "gst_caps_get_structure"),
-                FnStructGetInt:  ResolveOne(musePid, gstSub,  gstPath,  "gst_structure_get_int"),
-                FnMiniObjUnref:  ResolveOne(musePid, gstSub,  gstPath,  "gst_mini_object_unref"),
-                FnMalloc0:       ResolveOne(musePid, glibSub, glibPath, "g_malloc0")
+                FnSetArg:        ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_util_set_object_arg"),
+                FnStrdup:        ResolveSym(glibResolved, glibSub, glibPath, "g_strdup"),
+                FnFree:          ResolveSym(glibResolved, glibSub, glibPath, "g_free"),
+                FnUsleep:        ResolveSym(glibResolved, glibSub, glibPath, "g_usleep"),
+                FnGetStaticPad:  ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_element_get_static_pad"),
+                FnAddProbe:      ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_pad_add_probe"),
+                FnObjUnref:      ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_object_unref"),
+                FnGetCurrCaps:   ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_pad_get_current_caps"),
+                FnCapsGetStruct: ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_caps_get_structure"),
+                FnStructGetInt:  ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_structure_get_int"),
+                FnMiniObjUnref:  ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_mini_object_unref"),
+                FnMalloc0:       ResolveSym(glibResolved, glibSub, glibPath, "g_malloc0")
             );
             if (resolved.FnSetArg == 0 || resolved.FnStrdup == 0 || resolved.FnFree == 0 || resolved.FnUsleep == 0 ||
                 resolved.FnGetStaticPad == 0 || resolved.FnAddProbe == 0 || resolved.FnObjUnref == 0 ||
@@ -344,15 +473,18 @@ public static unsafe class MusePatcher
         return unchecked(museMap.Start + offset);
     }
 
-    public static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms)
+    public static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null)
     {
         lock (PatchLock)
         {
-            return ApplyAllUnlocked(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms);
+            return ApplyAllUnlocked(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms, deviceCaps);
         }
     }
 
-    private static PatchApplyResult ApplyAllUnlocked(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms)
+    private static RxpMapping? ToRxpMapping(ProcVma? vma) =>
+        vma == null ? null : new RxpMapping((uint)vma.Start, (uint)vma.End, (uint)vma.FileOffset, vma.Path);
+
+    private static PatchApplyResult ApplyAllUnlocked(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null)
     {
         mmfBase = hdrMuseAddr = 0;
         syms = null;
@@ -362,14 +494,16 @@ public static unsafe class MusePatcher
         if (!fw.Ok)
             return new PatchApplyResult(false, true, musePid, 0, false, false, fw.Detail);
 
-        var mmfMap   = FindRxpMapping(musePid, "libmmfplayer.so.0.0.0");
-        var mmfRwMap = FindRwMapping(musePid, "libmmfplayer.so.0.0.0");
-        var ffMap    = FindRxpMapping(musePid, "libgstffmpeg.so");
-        var mmpcmMap = FindRxpMapping(musePid, "libgstmmpcmsink.so");
+        // Single-pass /proc/<musePid>/maps parse shared by core mapping lookup + ELF symbol resolution
+        var allMaps = ElfInspector.ReadProcMaps(musePid);
+        var mmfMap   = ToRxpMapping(allMaps.FirstOrDefault(m => m.Perms == "r-xp" && m.Path.Contains("libmmfplayer.so.0.0.0", StringComparison.Ordinal)));
+        var mmfRwMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.Perms == "rw-p" && m.Path.Contains("libmmfplayer.so.0.0.0", StringComparison.Ordinal)));
+        var ffMap    = ToRxpMapping(allMaps.FirstOrDefault(m => m.Perms == "r-xp" && m.Path.Contains("libgstffmpeg.so", StringComparison.Ordinal)));
+        var mmpcmMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.Perms == "r-xp" && m.Path.Contains("libgstmmpcmsink.so", StringComparison.Ordinal)));
         if (mmfMap == null || ffMap == null)
             return new PatchApplyResult(false, false, musePid, 0, false, false, "muse-maps-missing");
 
-        if (!ResolveMuseSymbols(musePid, out syms, out string symErr) || syms == null)
+        if (!ResolveMuseSymbols(musePid, allMaps, out syms, out string symErr) || syms == null)
             return new PatchApplyResult(false, false, musePid, 0, false, false, symErr);
 
         mmfBase        = mmfMap.Start - mmfMap.FileOffset;
@@ -385,7 +519,7 @@ public static unsafe class MusePatcher
         var patches = Trampoline.BuildCodePatches();
         long museStartTime = ReadProcessStartTime(musePid);
         uint initHdrSeq = NextMonotonicHdrSeq(musePid, museStartTime);
-        byte[] initHdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, hdrSeq: initHdrSeq, swChCellAvailable: swChCellOk);
+        byte[] initHdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, hdrSeq: initHdrSeq, swChCellAvailable: swChCellOk, audioBufferSplitAvailable: Trampoline.HasAudioBufferSplitPlugin(), deviceCaps: deviceCaps);
         byte[] initRegion = Trampoline.BuildInitRegion(initHdr);
 
         int fd = open($"/proc/{musePid}/mem", O_RDWR);
@@ -536,7 +670,7 @@ public static unsafe class MusePatcher
             bool patchOk;
             if (regionIsOurs)
             {
-                if (!WriteHdrSeqlock(fd, musePid, museStartTime, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, swChCellOk))
+                if (!WriteHdrSeqlock(fd, musePid, museStartTime, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, swChCellOk, deviceCaps))
                     return new PatchApplyResult(false, false, musePid, 0, false, false, "write-hdr-seqlock-failed");
 
                 if (mmpcmMap != null && mmpcmCaveIsStock)
@@ -675,7 +809,7 @@ public static unsafe class MusePatcher
         }
     }
 
-    private static bool WriteHdrSeqlock(int fd, int musePid, long museStartTime, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady, bool swChCellAvailable = true)
+    private static bool WriteHdrSeqlock(int fd, int musePid, long museStartTime, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady, bool swChCellAvailable = true, DeviceCapabilities? deviceCaps = null)
     {
         byte[] seqBytes = new byte[4];
         if (!ReadMem(fd, hdrMuseAddr + 0x8cu, seqBytes)) return false;
@@ -687,7 +821,7 @@ public static unsafe class MusePatcher
         byte[] mmpcmBytes = new byte[4];
         bool curMmpcm = ReadMem(fd, hdrMuseAddr + 0x54u, mmpcmBytes) && BitConverter.ToUInt32(mmpcmBytes, 0) != 0;
 
-        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq, swChCellAvailable: swChCellAvailable);
+        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq, swChCellAvailable: swChCellAvailable, audioBufferSplitAvailable: Trampoline.HasAudioBufferSplitPlugin(), deviceCaps: deviceCaps);
 
         // 3-step seqlock:
         //   1) odd seq+1 -> signals readers (CodeProbe / Code3B) that a write is in progress
@@ -850,7 +984,7 @@ public static unsafe class MusePatcher
         return ok;
     }
 
-    public static bool UpdateLiveHdr(int musePid, uint mmfBase, uint hdrMuseAddr, MuseSymbols? syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady = true)
+    public static bool UpdateLiveHdr(int musePid, uint mmfBase, uint hdrMuseAddr, MuseSymbols? syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady = true, DeviceCapabilities? deviceCaps = null)
     {
         if (musePid <= 1 || mmfBase == 0 || hdrMuseAddr == 0 || syms == null) return false;
         lock (PatchLock)
@@ -863,7 +997,7 @@ public static unsafe class MusePatcher
             if (fd < 0) return false;
             try
             {
-                return WriteHdrSeqlock(fd, musePid, ReadProcessStartTime(musePid), mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk);
+                return WriteHdrSeqlock(fd, musePid, ReadProcessStartTime(musePid), mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk, deviceCaps: deviceCaps);
             }
             finally
             {
@@ -1219,8 +1353,19 @@ public static unsafe class MusePatcher
     public static bool AreCoreMuseMapsReady(int musePid)
     {
         if (!Compat.IsLinux() || musePid <= 1) return false;
-        return FindRxpMapping(musePid, "libmmfplayer.so.0.0.0") != null
-            && FindRxpMapping(musePid, "libgstffmpeg.so") != null;
+        bool hasMmf = false, hasFf = false;
+        try
+        {
+            foreach (var line in File.ReadLines($"/proc/{musePid}/maps"))
+            {
+                if (!line.Contains("r-xp", StringComparison.Ordinal)) continue;
+                if (!hasMmf && line.Contains("libmmfplayer.so.0.0.0", StringComparison.Ordinal)) hasMmf = true;
+                else if (!hasFf && line.Contains("libgstffmpeg.so", StringComparison.Ordinal)) hasFf = true;
+                if (hasMmf && hasFf) return true;
+            }
+        }
+        catch { }
+        return false;
     }
 
     public const string LAST_HDR_SEQ_PATH = "/tmp/vetro-audio-bridge/last-hdr-seq";

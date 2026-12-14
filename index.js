@@ -98,6 +98,8 @@ module.exports = function (ctx) {
     var lastHelperStatus = { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: null };
     var lastHttpStatus = { mounted: false, isStock: true, ppAllowAllHttpApps: null };
     var lastWrtStatus = { mounted: false, currentSha256: '', isStock: true };
+    var lastSysStatusAt = 0;
+    var SYS_STATUS_CACHE_TTL_MS = 30000;
     var lastDiagnosticReport = '';
     var queue = Promise.resolve();
 
@@ -293,21 +295,40 @@ module.exports = function (ctx) {
         });
     }
 
-    function refreshLiveStatus() {
+    function buildLivePayload() {
+        return {
+            version: VERSION,
+            running: running,
+            config: getConfig(),
+            unitState: lastHelperStatus.unitState,
+            nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
+            nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
+            helper: lastHelperStatus.helper,
+            httpRouting: lastHttpStatus,
+            wrt: lastWrtStatus,
+            lastError: lastError,
+            logs: logs.slice()
+        };
+    }
+
+    function refreshLiveStatus(forceSystemCheck) {
         if (typeof ctx.execute !== 'function') {
-            return Promise.resolve({
-                version: VERSION,
-                running: running,
-                config: getConfig(),
-                unitState: lastHelperStatus.unitState,
-                nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
-                nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
-                helper: lastHelperStatus.helper,
-                httpRouting: lastHttpStatus,
-                wrt: lastWrtStatus,
-                lastError: lastError,
-                logs: logs.slice()
-            });
+            return Promise.resolve(buildLivePayload());
+        }
+        // Fast zero-root-FIFO path: when unit is active and system mounts were checked recently (< 30 s),
+        // read fresh /tmp/vetro-audio-bridge/status.json directly in Node instead of spawning 3 root shells every 3 s.
+        if (!forceSystemCheck && lastSysStatusAt > 0 && (Date.now() - lastSysStatusAt) < SYS_STATUS_CACHE_TTL_MS &&
+            lastHelperStatus.unitState === 'active') {
+            var diskHelper = tryReadDiskHelper();
+            if (diskHelper) {
+                lastHelperStatus = {
+                    unitState: lastHelperStatus.unitState,
+                    nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
+                    nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
+                    helper: diskHelper
+                };
+                return Promise.resolve(buildLivePayload());
+            }
         }
         return helper.readStatus().catch(function () {
             return lastHelperStatus;
@@ -323,19 +344,8 @@ module.exports = function (ctx) {
             });
         }).then(function (wr) {
             if (wr && wr.stdout) lastWrtStatus = wrtProfile.parseStatusOutput(wr.stdout);
-            return {
-                version: VERSION,
-                running: running,
-                config: getConfig(),
-                unitState: lastHelperStatus.unitState,
-                nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
-                nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
-                helper: lastHelperStatus.helper,
-                httpRouting: lastHttpStatus,
-                wrt: lastWrtStatus,
-                lastError: lastError,
-                logs: logs.slice()
-            };
+            lastSysStatusAt = Date.now();
+            return buildLivePayload();
         });
     }
 
@@ -393,6 +403,7 @@ module.exports = function (ctx) {
             return p.then(function () {
                 log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
                 var expectedFp = expectedHelperFingerprint(next);
+                lastSysStatusAt = 0;
                 function waitHelperSync(live, left) {
                     if (!next.enabled || !running || typeof ctx.execute !== 'function' || left <= 0) {
                         return live;
@@ -401,6 +412,15 @@ module.exports = function (ctx) {
                         return live;
                     }
                     return delayMs(100).then(function () {
+                        var diskHelper = tryReadDiskHelper();
+                        if (diskHelper) {
+                            return {
+                                unitState: live.unitState,
+                                nativeAudioState: live.nativeAudioState || 'inactive',
+                                nativeAudioConflict: Boolean(live.nativeAudioConflict),
+                                helper: diskHelper
+                            };
+                        }
                         return helper.readStatus().catch(function () { return lastHelperStatus; });
                     }).then(function (hs) {
                         lastHelperStatus = hs;
@@ -411,7 +431,7 @@ module.exports = function (ctx) {
                         return waitHelperSync(live, left - 1);
                     });
                 }
-                return refreshLiveStatus().then(function (live) {
+                return refreshLiveStatus(true).then(function (live) {
                     return waitHelperSync(live, 12);
                 });
             }, function (err) {
@@ -443,9 +463,11 @@ module.exports = function (ctx) {
             return null;
         }).then(function () {
             lastError = null;
-            return refreshLiveStatus();
+            lastSysStatusAt = 0;
+            return refreshLiveStatus(true);
         }, function (err) {
-            return refreshLiveStatus().catch(function () {}).then(function () {
+            lastSysStatusAt = 0;
+            return refreshLiveStatus(true).catch(function () {}).then(function () {
                 throw err;
             });
         });
@@ -560,7 +582,7 @@ module.exports = function (ctx) {
     }
 
     // Bug Fix #3: read fresh /tmp/vetro-audio-bridge/status.json (0644 + SMACK "_") directly instead of stale cached lastHelperStatus.helper
-    function readFreshHelper() {
+    function tryReadDiskHelper() {
         var statusPath = ctx.statusPath || helperLib.STATUS_PATH;
         try {
             if (statusPath && fs.existsSync(statusPath)) {
@@ -571,7 +593,11 @@ module.exports = function (ctx) {
                 }
             }
         } catch (e) {}
-        return lastHelperStatus.helper || {};
+        return null;
+    }
+
+    function readFreshHelper() {
+        return tryReadDiskHelper() || lastHelperStatus.helper || {};
     }
 
     function formatOutputLabel(outputName) {

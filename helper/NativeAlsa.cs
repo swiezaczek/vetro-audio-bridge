@@ -234,6 +234,43 @@ public static class NativeAlsa
     [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
     private static extern uint snd_ctl_event_elem_get_mask(IntPtr obj);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PollFd
+    {
+        public int fd;
+        public short events;
+        public short revents;
+    }
+
+    private const short POLLIN = 0x0001;
+    private const short POLLERR = 0x0008;
+    private const short POLLHUP = 0x0010;
+    private const short POLLNVAL = 0x0020;
+    private const int EINTR = 4;
+    private const int EFD_NONBLOCK = 0x800;
+    private const int EFD_CLOEXEC = 0x80000;
+
+    [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int snd_ctl_poll_descriptors_count(IntPtr ctl);
+
+    [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int snd_ctl_poll_descriptors(IntPtr ctl, [In, Out] PollFd[] pfds, uint space);
+
+    [DllImport(LibAsound, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int snd_ctl_poll_descriptors_revents(IntPtr ctl, [In, Out] PollFd[] pfds, uint nfds, out ushort revents);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int eventfd(uint initval, int flags);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int poll([In, Out] PollFd[] fds, uint nfds, int timeoutMs);
+
+    [DllImport("libc", EntryPoint = "write", SetLastError = true)]
+    private static extern IntPtr NativeWriteU64(int fd, ref ulong val, IntPtr count);
+
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int NativeClose(int fd);
+
     private sealed record CachedElem(uint NumId, int Type, uint Count, string[]? EnumNames);
 
     private static readonly object _ctlLock = new();
@@ -702,9 +739,14 @@ public static class NativeAlsa
 
         private IntPtr _evCtl;
         private IntPtr _ev;
+        private int _stopEventFd = -1;
+        private int _ctlFdCount;
+        private PollFd[]? _pfds;
+        private int _stopSignaled;
         private bool _disposed;
 
         public bool IsActive => !_disposed && _evCtl != IntPtr.Zero && _ev != IntPtr.Zero;
+        public bool SupportsEventFdWake => _stopEventFd >= 0 && _pfds != null && _ctlFdCount > 0;
 
         public AlsaEventMonitor()
         {
@@ -725,6 +767,35 @@ public static class NativeAlsa
                 }
                 _evCtl = h;
                 _ev = ev;
+
+                // Prefer direct poll(ctl_fds + eventfd, -1) over snd_ctl_wait(500ms) for 0 idle wakeups and S3 POLLHUP safety
+                int cnt = snd_ctl_poll_descriptors_count(h);
+                if (cnt > 0 && cnt <= 8)
+                {
+                    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                    if (efd >= 0)
+                    {
+                        var pfds = new PollFd[cnt + 1];
+                        int filled = snd_ctl_poll_descriptors(h, pfds, (uint)cnt);
+                        if (filled > 0 && filled <= cnt)
+                        {
+                            if (filled != cnt)
+                            {
+                                var trimmed = new PollFd[filled + 1];
+                                Array.Copy(pfds, trimmed, filled);
+                                pfds = trimmed;
+                            }
+                            pfds[filled] = new PollFd { fd = efd, events = POLLIN, revents = 0 };
+                            _stopEventFd = efd;
+                            _ctlFdCount = filled;
+                            _pfds = pfds;
+                        }
+                        else
+                        {
+                            try { NativeClose(efd); } catch { }
+                        }
+                    }
+                }
             }
             catch
             {
@@ -732,19 +803,65 @@ public static class NativeAlsa
             }
         }
 
+        public void SignalStop()
+        {
+            if (Interlocked.Exchange(ref _stopSignaled, 1) != 0) return;
+            int efd = _stopEventFd;
+            if (efd >= 0)
+            {
+                try
+                {
+                    ulong one = 1;
+                    NativeWriteU64(efd, ref one, (IntPtr)sizeof(ulong));
+                }
+                catch { }
+            }
+        }
+
         public AlsaWakeKind WaitForEvents(int timeoutMs, IDictionary<string, int>? rawControlCounts = null)
         {
-            if (!IsActive) return AlsaWakeKind.None;
+            if (!IsActive || Volatile.Read(ref _stopSignaled) != 0) return AlsaWakeKind.None;
             try
             {
-                int w = snd_ctl_wait(_evCtl, timeoutMs);
-                if (w < 0)
+                if (_pfds != null && _ctlFdCount > 0 && _stopEventFd >= 0)
                 {
-                    // Back off on wait errors so the AboveNormal ALSA monitor thread can never busy-spin
-                    Thread.Sleep(50);
-                    return AlsaWakeKind.None;
+                    for (int i = 0; i < _pfds.Length; i++) _pfds[i].revents = 0;
+                    int pr = poll(_pfds, (uint)_pfds.Length, timeoutMs);
+                    if (pr < 0)
+                    {
+                        if (Marshal.GetLastWin32Error() == EINTR) return AlsaWakeKind.None;
+                        Thread.Sleep(50);
+                        return AlsaWakeKind.None;
+                    }
+                    if (pr == 0) return AlsaWakeKind.None;
+                    if ((_pfds[_ctlFdCount].revents & POLLIN) != 0)
+                        return AlsaWakeKind.None;
+
+                    if (snd_ctl_poll_descriptors_revents(_evCtl, _pfds, (uint)_ctlFdCount, out ushort ctlRevents) < 0)
+                    {
+                        Thread.Sleep(50);
+                        return AlsaWakeKind.None;
+                    }
+                    if ((ctlRevents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                    {
+                        // Guard against S3 suspend/disconnect POLLHUP livelock
+                        Thread.Sleep(100);
+                        return AlsaWakeKind.None;
+                    }
+                    if ((ctlRevents & POLLIN) == 0) return AlsaWakeKind.None;
                 }
-                if (w == 0) return AlsaWakeKind.None;
+                else
+                {
+                    int effectiveTimeout = timeoutMs < 0 ? 500 : timeoutMs;
+                    int w = snd_ctl_wait(_evCtl, effectiveTimeout);
+                    if (w < 0)
+                    {
+                        // Back off on wait errors so the AboveNormal ALSA monitor thread can never busy-spin
+                        Thread.Sleep(50);
+                        return AlsaWakeKind.None;
+                    }
+                    if (w == 0) return AlsaWakeKind.None;
+                }
 
                 AlsaWakeKind combined = AlsaWakeKind.None;
                 int drained = 0;
@@ -768,7 +885,7 @@ public static class NativeAlsa
                 }
                 if (drained == 0)
                 {
-                    // Guard against POLLERR/POLLHUP where snd_ctl_wait returns >0 but snd_ctl_read yields nothing
+                    // Guard against POLLERR/POLLHUP where poll returns >0 but snd_ctl_read yields nothing
                     Thread.Sleep(50);
                 }
                 return combined;
@@ -785,6 +902,7 @@ public static class NativeAlsa
         public void Dispose()
         {
             if (_disposed) return;
+            SignalStop();
             _disposed = true;
             if (_ev != IntPtr.Zero)
             {
@@ -796,6 +914,13 @@ public static class NativeAlsa
                 try { snd_ctl_close(_evCtl); } catch { }
                 _evCtl = IntPtr.Zero;
             }
+            if (_stopEventFd >= 0)
+            {
+                try { NativeClose(_stopEventFd); } catch { }
+                _stopEventFd = -1;
+            }
+            _pfds = null;
+            _ctlFdCount = 0;
         }
     }
 }

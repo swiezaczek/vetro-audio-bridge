@@ -33,6 +33,8 @@ var RUNTIME_CONFIG_JSON = '{\n' +
     '    "configProperties": {\n' +
     '      "System.Globalization.Invariant": true,\n' +
     '      "System.GC.Concurrent": false,\n' +
+    '      "System.GC.ConserveMemory": 9,\n' +
+    '      "System.Runtime.TieredCompilation": false,\n' +
     '      "System.Reflection.Metadata.MetadataUpdater.IsSupported": false,\n' +
     '      "System.Resources.UseSystemResourceKeys": true\n' +
     '    }\n' +
@@ -330,6 +332,7 @@ module.exports = {
     STATUS_PATH: STATUS_PATH,
     UNIT_NAME: UNIT_NAME,
     LEGACY_UNIT_NAME: LEGACY_UNIT_NAME,
+    RUNTIME_CONFIG_JSON: RUNTIME_CONFIG_JSON,
     parseJsonLine: parseJsonLine,
     readParentStartTicks: readParentStartTicks,
     buildRestoreTvDspSnippet: buildRestoreTvDspSnippet,

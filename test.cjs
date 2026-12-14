@@ -209,6 +209,8 @@ function runAll() {
                 '    dec_bytes = sum(i.size for i in insns)',
                 '    assert dec_bytes == len(code_slice), f"{name} undecoded bytes {dec_bytes} != {len(code_slice)}"',
                 '    txt = "\\n".join(f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in insns)',
+                '    if name == "Code3B":',
+                '        assert "addw sb, r7, #0x4e0" in txt, "Code3B must read 5-slot CreateTable at HDR+0x4e0"',
                 '    if name == "CodeAutoplugAc3":',
                 '        assert txt.count("blx #0x228c8") == 2, "CodeAutoplugAc3 must call strstr@plt twice (x-ac3 & x-eac3)"',
                 '        assert txt.count("cmp r1, #0x5f") == 2, "CodeAutoplugAc3 must guard against both audio/x-ac3_tz and audio/x-eac3_tz"',
@@ -222,6 +224,7 @@ function runAll() {
                 '        assert "str r2, [r3, #0x10]" in txt, "CodeIni must also write http_max_size_bytes at +0x2678 ([r3, #0x10])"',
                 '    if name == "Code3BHelper":',
                 '        assert "str r6, [r3]" not in txt, "Code3BHelper must not overwrite *swChPtr (leave active-track CodeProbe as sole writer)"',
+                '        assert "movs r2, #1" in txt, "Code3BHelper must pass odd initial lastGen=1 to AttachProbe so active-track CodeProbe populates *swChPtr on buffer #1"',
                 '    if name == "AttachProbe":',
                 '        assert "movs r1, #0x10" in txt, "AttachProbe must pass GST_PAD_PROBE_TYPE_BUFFER == 0x10"',
                 '        assert "movs r1, #4" not in txt, "AttachProbe must never pass 0x04 (DATA_DOWNSTREAM)"',
@@ -422,9 +425,15 @@ function runAll() {
             assert(progSrcCheck.indexOf('alsaMonitor.IsActive ? 15000 : 3000') >= 0, 'Program.cs RunWatch must use 15s event-driven probe cadence when ALSA monitor is active');
             assert(progSrcCheck.indexOf('alsaCoalescer.Evaluate(') >= 0 && progSrcCheck.indexOf('alsaDecision.ShouldFullSinkScan') >= 0 && progSrcCheck.indexOf('alsaDecision.ShouldProbe') >= 0, 'Program.cs RunWatch must route ALSA wakes through AlsaWakeCoalescer');
             assert(progSrcCheck.indexOf('else if (needFullSinkScan || prevMmpcmOpen || prevHwComprOpen)') >= 0, 'Program.cs RunWatch must skip idle full /proc/<pid>/fd sink scans between intervals');
-            assert(progSrcCheck.indexOf('openMonitor.WaitForOpen(inotifyActive ? 500 : 100)') >= 0 && progSrcCheck.indexOf('lastFallbackScanUtc') >= 0, 'Program.cs mmpcm-watch must gate fallback /proc/<pid>/maps scans when inotify is active');
+            assert(progSrcCheck.indexOf('openMonitor.SupportsEventFdWake ? -1 : 500') >= 0 && progSrcCheck.indexOf('mmpcmWakeEvent') >= 0 && progSrcCheck.indexOf('lastFallbackScanUtc') >= 0, 'Program.cs mmpcm-watch must park on mmpcmWakeEvent / eventfd-backed infinite inotify wait');
+            assert(progSrcCheck.indexOf('System.Linq.Expressions') < 0 && progSrcCheck.indexOf('PosixSignalBridge') >= 0, 'Program.cs must register POSIX signals without System.Linq.Expressions/Reflection.Emit');
+            assert(odSrcCheck.indexOf('libvconf.so.0') >= 0 && odSrcCheck.indexOf('vconf_get_int') >= 0, 'OutputDetector must prefer libvconf.so.0 over libcapi-media-sound-manager-tv.so.0');
+            assert(odSrcCheck.indexOf('NativeReaddir64') >= 0 && odSrcCheck.indexOf('NativeReadlinkAt') >= 0 && odSrcCheck.indexOf('NativeFAccessAt') >= 0, 'OutputDetector must use zero-alloc libc opendir/readdir64/readlinkat/faccessat');
+            assert(naSrcCheck.indexOf('snd_ctl_poll_descriptors') >= 0 && naSrcCheck.indexOf('eventfd') >= 0, 'NativeAlsa AlsaEventMonitor must use poll + eventfd for zero idle wakeups');
+            assert(helperLib.RUNTIME_CONFIG_JSON.indexOf('"System.GC.ConserveMemory": 9') >= 0 && helperLib.RUNTIME_CONFIG_JSON.indexOf('"System.Runtime.TieredCompilation": false') >= 0, 'helper-manager.js must enable GC.ConserveMemory=9 and disable TieredCompilation');
             var mpSrcCheck = fs.readFileSync(path.join(__dirname, 'helper', 'MusePatcher.cs'), 'utf8');
             assert(mpSrcCheck.indexOf('File.ReadLines($"/proc/{pid}/maps")') >= 0, 'MusePatcher must stream /proc/<pid>/maps with File.ReadLines');
+            assert(mpSrcCheck.indexOf('ResolveSymbolsFromFile') >= 0, 'MusePatcher must resolve GStreamer/GLib symbols via zero-LOH ElfInspector.ResolveSymbolsFromFile without dlopen');
 
             // Execute snippet in real POSIX sh with mock vconftool/amixer/busctl (TV Speakers + External Speaker)
             var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';

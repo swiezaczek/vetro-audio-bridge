@@ -82,6 +82,7 @@ public static class TvDspGuard
     public const int PreRollWindowMs = 3000;
     public const int DriftCheckIntervalMs = 3000;
     public const int NativeDriftCheckIntervalMs = 15000;
+    public const int QuietNativeDriftCheckIntervalMs = 60000;
     public const int StreamSettleDelayMs = 600;
     public const int ApplyRetryDelayMs = 1000;
     public const int MaxRestoreRetries = 5;
@@ -161,6 +162,25 @@ public static class TvDspGuard
     private static DateTime _alsaBounceBackoffUntilUtc = DateTime.MinValue;
     private static readonly Queue<TvDspGuardEvent> _events = new(MaxEvents + 1);
     private static long _eventSeq;
+    private static TvDspGuardEvent[] _cachedEvents = Array.Empty<TvDspGuardEvent>();
+    private static long _cachedEventsSeq = -1;
+    private static TvDspGuardSnapshot? _cachedSnapshot;
+    private static int[]? _cachedSnapEqRef;
+
+    public static bool HasPendingFastWork
+    {
+        get
+        {
+            lock (_guardLock)
+            {
+                return _inactiveSinceUtc.HasValue ||
+                       _preRollActiveUntilUtc.HasValue ||
+                       _pendingStreamRecheckUtc.HasValue ||
+                       _applyDirty ||
+                       _restoreDirty;
+            }
+        }
+    }
 
     internal static Func<string, int, ShellResult>? ShellRunnerOverride;
     private static bool UseShellPath => Compat.IsLinux() || ShellRunnerOverride != null;
@@ -254,6 +274,10 @@ public static class TvDspGuard
             _alsaBounceBackoffUntilUtc = DateTime.MinValue;
             _events.Clear();
             _eventSeq = 0;
+            _cachedEvents = Array.Empty<TvDspGuardEvent>();
+            _cachedEventsSeq = -1;
+            _cachedSnapshot = null;
+            _cachedSnapEqRef = null;
         }
     }
 
@@ -818,24 +842,61 @@ public static class TvDspGuard
     public static bool ComputeReported3dActive(bool engaged, bool target3d, bool atmosPresent) =>
         engaged && target3d && !atmosPresent;
 
+    private static TvDspGuardSnapshot GetOrBuildSnapshotLocked(string modeStr, bool mmpcmActive, bool effectiveAtmos)
+    {
+        if (_cachedEventsSeq != _eventSeq)
+        {
+            _cachedEvents = _events.Count == 0 ? Array.Empty<TvDspGuardEvent>() : _events.ToArray();
+            _cachedEventsSeq = _eventSeq;
+        }
+        bool nightActive = _engaged && _engagedNight;
+        bool eqActive = _engaged && _eqActive;
+        bool aiBoostActive = _engaged && _engagedAiSoundTarget != null;
+        bool threeDActive = ComputeReported3dActive(_engaged, _engaged3d, effectiveAtmos);
+        bool autoVolActive = _engaged && _engagedAvTarget == 1;
+        int[]? eqSrc = eqActive ? _lastEqBands : null;
+
+        var cached = _cachedSnapshot;
+        if (cached != null &&
+            cached.EventSeq == _eventSeq &&
+            cached.Engaged == _engaged &&
+            cached.NightActive == nightActive &&
+            cached.MmpcmActive == mmpcmActive &&
+            cached.EqActive == eqActive &&
+            cached.AiBoostActive == aiBoostActive &&
+            cached.ThreeDActive == threeDActive &&
+            cached.AutoVolActive == autoVolActive &&
+            ReferenceEquals(_cachedSnapEqRef, eqSrc) &&
+            string.Equals(cached.State, _lastState, StringComparison.Ordinal) &&
+            string.Equals(cached.Mode, modeStr, StringComparison.Ordinal) &&
+            string.Equals(cached.Detail, _lastDetail, StringComparison.Ordinal))
+        {
+            return cached;
+        }
+
+        _cachedSnapEqRef = eqSrc;
+        _cachedSnapshot = new TvDspGuardSnapshot(
+            _lastState,
+            modeStr,
+            _lastDetail,
+            _engaged,
+            nightActive,
+            mmpcmActive,
+            eqActive,
+            eqSrc != null ? (int[])eqSrc.Clone() : null,
+            aiBoostActive,
+            threeDActive,
+            autoVolActive,
+            _cachedEvents,
+            _eventSeq);
+        return _cachedSnapshot;
+    }
+
     public static TvDspGuardSnapshot GetSnapshot()
     {
         lock (_guardLock)
         {
-            return new TvDspGuardSnapshot(
-                _lastState,
-                FormatMode(_engaged ? _engagedMode : _configuredMode),
-                _lastDetail,
-                _engaged,
-                _engaged && _engagedNight,
-                _lastMmpcmActive,
-                _engaged && _eqActive,
-                _engaged && _eqActive && _lastEqBands != null ? (int[])_lastEqBands.Clone() : null,
-                _engaged && _engagedAiSoundTarget != null,
-                ComputeReported3dActive(_engaged, _engaged3d, _lastAtmosPresent),
-                _engaged && _engagedAvTarget == 1,
-                _events.ToArray(),
-                _eventSeq);
+            return GetOrBuildSnapshotLocked(FormatMode(_engaged ? _engagedMode : _configuredMode), _lastMmpcmActive, _lastAtmosPresent);
         }
     }
 
@@ -845,7 +906,8 @@ public static class TvDspGuard
         EffectiveDspPlan plan,
         MuseSinkSnapshot sinks,
         DateTime? nowUtc = null,
-        int? swChannels = null)
+        int? swChannels = null,
+        bool alsaMonitorQuiet = false)
     {
         cfg.Clamp();
         TvDspGuardMode mode = ParseMode(cfg.TvDspGuardMode);
@@ -1052,7 +1114,7 @@ public static class TvDspGuard
                     }
                 }
                 else if (!needApply && _engaged && UseShellPath &&
-                         (now - _lastDriftCheckUtc).TotalMilliseconds >= (UseNativePath ? NativeDriftCheckIntervalMs : DriftCheckIntervalMs) &&
+                         (now - _lastDriftCheckUtc).TotalMilliseconds >= (UseNativePath ? (alsaMonitorQuiet ? QuietNativeDriftCheckIntervalMs : NativeDriftCheckIntervalMs) : DriftCheckIntervalMs) &&
                          (_engagedSmTarget >= 0 || _engagedAvTarget >= 0 || _eqActive))
                 {
                     _lastDriftCheckUtc = now;
@@ -1188,20 +1250,7 @@ public static class TvDspGuard
                 _lastDetail = _restoreDirty ? $"{detail}-restore-retry" : detail;
             }
 
-            return new TvDspGuardSnapshot(
-                _lastState,
-                FormatMode(mode),
-                _lastDetail,
-                _engaged,
-                _engaged && _engagedNight,
-                sinks.MmpcmOpen,
-                _engaged && _eqActive,
-                _engaged && _eqActive && _lastEqBands != null ? (int[])_lastEqBands.Clone() : null,
-                _engaged && _engagedAiSoundTarget != null,
-                ComputeReported3dActive(_engaged, _engaged3d, effectiveAtmos),
-                _engaged && _engagedAvTarget == 1,
-                _events.ToArray(),
-                _eventSeq);
+            return GetOrBuildSnapshotLocked(FormatMode(mode), sinks.MmpcmOpen, effectiveAtmos);
         }
     }
 
@@ -1213,6 +1262,7 @@ public static class TvDspGuard
             bool ok = RestoreUnlocked(standaloneHint: null, nowUtc: nowUtc ?? DateTime.UtcNow, reason: "unconditional");
             _lastState = "off";
             _lastDetail = "restored-stock";
+            _cachedSnapshot = null;
             return ok;
         }
     }

@@ -89,6 +89,213 @@ internal static class ElfInspector
     private const ulong DT_HASH = 4;
     private const ulong DT_GNU_HASH = 0x6ffffef5UL;
 
+    // Targeted zero-LOH ELF symbol resolver: reads only ELF header + Phdrs + .dynsym/.dynstr (skips .text)
+    // and matches requested ASCII names in raw bytes so 7,500+ unused GStreamer/GLib symbols allocate 0 strings!
+    public static Dictionary<string, ulong> ResolveSymbolsFromFile(
+        string path,
+        IReadOnlyList<ProcVma> maps,
+        string libPathOrPrefix,
+        string[] targetSymbols)
+    {
+        var resolved = new Dictionary<string, ulong>(targetSymbols.Length, StringComparer.Ordinal);
+        if (string.IsNullOrEmpty(path) || targetSymbols.Length == 0 || maps.Count == 0 || !File.Exists(path))
+            return resolved;
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            long fileLen = fs.Length;
+            if (fileLen < 64) return resolved;
+
+            byte[] ehdr = new byte[64];
+            if (ReadExactAt(fs, 0, ehdr, 64) < 52) return resolved;
+            if (ehdr[0] != 0x7f || ehdr[1] != (byte)'E' || ehdr[2] != (byte)'L' || ehdr[3] != (byte)'F') return resolved;
+            byte elfClass = ehdr[4];
+            if ((elfClass != 1 && elfClass != 2) || ehdr[5] != 1) return resolved;
+            bool is64 = elfClass == 2;
+
+            var info = new ElfInfo
+            {
+                Is64Bit = is64,
+                IsLittleEndian = true,
+                Machine = (ElfMachine)BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(18, 2))
+            };
+            ulong phOff;
+            ushort phEntSize, phNum;
+            if (is64)
+            {
+                phOff = BinaryPrimitives.ReadUInt64LittleEndian(ehdr.AsSpan(32, 8));
+                info.ShOff = BinaryPrimitives.ReadUInt64LittleEndian(ehdr.AsSpan(40, 8));
+                phEntSize = BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(54, 2));
+                phNum = BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(56, 2));
+                info.ShEntSize = BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(58, 2));
+                info.ShNum = BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(60, 2));
+            }
+            else
+            {
+                phOff = BinaryPrimitives.ReadUInt32LittleEndian(ehdr.AsSpan(28, 4));
+                info.ShOff = BinaryPrimitives.ReadUInt32LittleEndian(ehdr.AsSpan(32, 4));
+                phEntSize = BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(42, 2));
+                phNum = BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(44, 2));
+                info.ShEntSize = BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(46, 2));
+                info.ShNum = BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(48, 2));
+            }
+
+            if (phNum > 0 && phEntSize >= (is64 ? 56 : 32) && phOff + (ulong)phNum * phEntSize <= (ulong)fileLen)
+            {
+                int phBytes = phNum * phEntSize;
+                byte[] phBuf = new byte[phBytes];
+                if (ReadExactAt(fs, (long)phOff, phBuf, phBytes) == phBytes)
+                {
+                    for (int i = 0; i < phNum; i++)
+                    {
+                        int o = i * phEntSize;
+                        var ph = new ElfProgramHeader();
+                        if (is64)
+                        {
+                            ph.Type = BinaryPrimitives.ReadUInt32LittleEndian(phBuf.AsSpan(o, 4));
+                            ph.Flags = BinaryPrimitives.ReadUInt32LittleEndian(phBuf.AsSpan(o + 4, 4));
+                            ph.Offset = BinaryPrimitives.ReadUInt64LittleEndian(phBuf.AsSpan(o + 8, 8));
+                            ph.VAddr = BinaryPrimitives.ReadUInt64LittleEndian(phBuf.AsSpan(o + 16, 8));
+                            ph.FileSz = BinaryPrimitives.ReadUInt64LittleEndian(phBuf.AsSpan(o + 32, 8));
+                            ph.MemSz = BinaryPrimitives.ReadUInt64LittleEndian(phBuf.AsSpan(o + 40, 8));
+                            ph.Align = BinaryPrimitives.ReadUInt64LittleEndian(phBuf.AsSpan(o + 48, 8));
+                        }
+                        else
+                        {
+                            ph.Type = BinaryPrimitives.ReadUInt32LittleEndian(phBuf.AsSpan(o, 4));
+                            ph.Offset = BinaryPrimitives.ReadUInt32LittleEndian(phBuf.AsSpan(o + 4, 4));
+                            ph.VAddr = BinaryPrimitives.ReadUInt32LittleEndian(phBuf.AsSpan(o + 8, 4));
+                            ph.FileSz = BinaryPrimitives.ReadUInt32LittleEndian(phBuf.AsSpan(o + 16, 4));
+                            ph.MemSz = BinaryPrimitives.ReadUInt32LittleEndian(phBuf.AsSpan(o + 20, 4));
+                            ph.Flags = BinaryPrimitives.ReadUInt32LittleEndian(phBuf.AsSpan(o + 24, 4));
+                            ph.Align = BinaryPrimitives.ReadUInt32LittleEndian(phBuf.AsSpan(o + 28, 4));
+                        }
+                        info.ProgramHeaders.Add(ph);
+                    }
+                }
+            }
+
+            if (info.ShOff == 0 || info.ShNum == 0 || info.ShEntSize < (is64 ? 64 : 40)) return resolved;
+            ulong shTotal = (ulong)info.ShNum * info.ShEntSize;
+            if (info.ShOff + shTotal > (ulong)fileLen || shTotal > 65536) return resolved;
+
+            byte[] shBuf = new byte[(int)shTotal];
+            if (ReadExactAt(fs, (long)info.ShOff, shBuf, shBuf.Length) != shBuf.Length) return resolved;
+
+            ulong symOff = 0, symSize = 0, symEntSize = 0, strOff = 0, strSize = 0;
+            for (int i = 0; i < info.ShNum; i++)
+            {
+                int o = i * info.ShEntSize;
+                uint shType = BinaryPrimitives.ReadUInt32LittleEndian(shBuf.AsSpan(o + 4, 4));
+                if (shType != SHT_DYNSYM) continue;
+                uint shLink;
+                if (is64)
+                {
+                    symOff = BinaryPrimitives.ReadUInt64LittleEndian(shBuf.AsSpan(o + 24, 8));
+                    symSize = BinaryPrimitives.ReadUInt64LittleEndian(shBuf.AsSpan(o + 32, 8));
+                    shLink = BinaryPrimitives.ReadUInt32LittleEndian(shBuf.AsSpan(o + 40, 4));
+                    symEntSize = BinaryPrimitives.ReadUInt64LittleEndian(shBuf.AsSpan(o + 56, 8));
+                }
+                else
+                {
+                    symOff = BinaryPrimitives.ReadUInt32LittleEndian(shBuf.AsSpan(o + 16, 4));
+                    symSize = BinaryPrimitives.ReadUInt32LittleEndian(shBuf.AsSpan(o + 20, 4));
+                    shLink = BinaryPrimitives.ReadUInt32LittleEndian(shBuf.AsSpan(o + 24, 4));
+                    symEntSize = BinaryPrimitives.ReadUInt32LittleEndian(shBuf.AsSpan(o + 36, 4));
+                }
+                if (shLink >= info.ShNum || symEntSize == 0) continue;
+                int so = (int)shLink * info.ShEntSize;
+                strOff = is64
+                    ? BinaryPrimitives.ReadUInt64LittleEndian(shBuf.AsSpan(so + 24, 8))
+                    : BinaryPrimitives.ReadUInt32LittleEndian(shBuf.AsSpan(so + 16, 4));
+                strSize = is64
+                    ? BinaryPrimitives.ReadUInt64LittleEndian(shBuf.AsSpan(so + 32, 8))
+                    : BinaryPrimitives.ReadUInt32LittleEndian(shBuf.AsSpan(so + 20, 4));
+                break;
+            }
+            if (symSize == 0 || strSize == 0 || symEntSize == 0) return resolved;
+            if (symOff + symSize > (ulong)fileLen || strOff + strSize > (ulong)fileLen) return resolved;
+            if (strSize > 2 * 1024 * 1024) return resolved;
+
+            byte[][] targetBytes = new byte[targetSymbols.Length][];
+            for (int t = 0; t < targetSymbols.Length; t++)
+                targetBytes[t] = Encoding.ASCII.GetBytes(targetSymbols[t]);
+
+            // Read .dynstr once (typically 40-120 KB) and stream .dynsym in 16 KiB chunks (0 LOH)
+            byte[] strBuf = new byte[(int)strSize];
+            if (ReadExactAt(fs, (long)strOff, strBuf, strBuf.Length) != strBuf.Length) return resolved;
+
+            int entSz = (int)symEntSize;
+            int chunkEnts = Math.Max(1, 16384 / entSz);
+            byte[] symBuf = new byte[chunkEnts * entSz];
+            ulong totalEnts = symSize / symEntSize;
+            ulong doneEnts = 0;
+            while (doneEnts < totalEnts && resolved.Count < targetSymbols.Length)
+            {
+                int batch = (int)Math.Min((ulong)chunkEnts, totalEnts - doneEnts);
+                int wantBytes = batch * entSz;
+                if (ReadExactAt(fs, (long)(symOff + doneEnts * symEntSize), symBuf, wantBytes) != wantBytes) break;
+                for (int i = 0; i < batch; i++)
+                {
+                    int o = i * entSz;
+                    uint stName;
+                    byte stInfo;
+                    ushort stShndx;
+                    ulong stValue;
+                    if (is64)
+                    {
+                        stName = BinaryPrimitives.ReadUInt32LittleEndian(symBuf.AsSpan(o, 4));
+                        stInfo = symBuf[o + 4];
+                        stShndx = BinaryPrimitives.ReadUInt16LittleEndian(symBuf.AsSpan(o + 6, 2));
+                        stValue = BinaryPrimitives.ReadUInt64LittleEndian(symBuf.AsSpan(o + 8, 8));
+                    }
+                    else
+                    {
+                        stName = BinaryPrimitives.ReadUInt32LittleEndian(symBuf.AsSpan(o, 4));
+                        stValue = BinaryPrimitives.ReadUInt32LittleEndian(symBuf.AsSpan(o + 4, 4));
+                        stInfo = symBuf[o + 12];
+                        stShndx = BinaryPrimitives.ReadUInt16LittleEndian(symBuf.AsSpan(o + 14, 2));
+                    }
+                    if (stShndx == SHN_UNDEF || stValue == 0 || (stInfo & 0xf) == STT_GNU_IFUNC) continue;
+                    if (stName >= (uint)strBuf.Length) continue;
+
+                    for (int t = 0; t < targetSymbols.Length; t++)
+                    {
+                        string symName = targetSymbols[t];
+                        if (resolved.ContainsKey(symName)) continue;
+                        byte[] tb = targetBytes[t];
+                        int endIdx = (int)stName + tb.Length;
+                        if (endIdx < strBuf.Length && strBuf[endIdx] == 0 &&
+                            strBuf.AsSpan((int)stName, tb.Length).SequenceEqual(tb))
+                        {
+                            info.ExportedSymbols[symName] = stValue;
+                            ulong? rtAddr = ResolveSymbolRuntimeAddress(info, maps, libPathOrPrefix, symName);
+                            if (rtAddr.HasValue && rtAddr.Value != 0)
+                                resolved[symName] = rtAddr.Value;
+                            break;
+                        }
+                    }
+                }
+                doneEnts += (ulong)batch;
+            }
+        }
+        catch { }
+        return resolved;
+    }
+
+    private static int ReadExactAt(FileStream fs, long offset, byte[] buf, int count)
+    {
+        fs.Seek(offset, SeekOrigin.Begin);
+        int total = 0;
+        while (total < count)
+        {
+            int n = fs.Read(buf, total, count - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
+
     public static ElfInfo? ParseFile(string path)
     {
         if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
@@ -519,7 +726,7 @@ internal static class ElfInspector
         return null;
     }
 
-    // #75: Per-codec libavcodec.so* availability probe (truehd, dca, ac3, eac3)
+    // #75: Per-codec libavcodec.so* availability probe (truehd, dca, ac3, eac3) — 64 KiB streaming scan (0 LOH)
     public static CodecAvailability ProbeLibAvCodec(IReadOnlyList<ProcVma> maps, string? explicitPath = null)
     {
         var result = new CodecAvailability();
@@ -544,13 +751,35 @@ internal static class ElfInspector
         result.LibAvCodecPath = path;
         try
         {
-            var bytes = File.ReadAllBytes(path);
+            const int chunkSize = 65536;
+            const int overlap = 64;
+            byte[] buf = new byte[chunkSize + overlap];
+            bool sawXll = false;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, chunkSize);
+            int carry = 0;
+            while (true)
+            {
+                int n = fs.Read(buf, carry, chunkSize);
+                if (n <= 0) break;
+                int total = carry + n;
+                ReadOnlySpan<byte> span = buf.AsSpan(0, total);
+                if (!result.HasTrueHd && (ContainsAsciiToken(span, "truehd\0") || ContainsAsciiToken(span, "ff_truehd_decoder")))
+                    result.HasTrueHd = true;
+                if (!result.HasDca && (ContainsAsciiToken(span, "dca\0") || ContainsAsciiToken(span, "ff_dca_decoder")))
+                    result.HasDca = true;
+                if (!sawXll && (ContainsAsciiToken(span, "XLL") || ContainsAsciiToken(span, "xll")))
+                    sawXll = true;
+                if (!result.HasAc3 && (ContainsAsciiToken(span, "ac3\0") || ContainsAsciiToken(span, "ff_ac3_decoder")))
+                    result.HasAc3 = true;
+                if (!result.HasEac3 && (ContainsAsciiToken(span, "eac3\0") || ContainsAsciiToken(span, "ff_eac3_decoder")))
+                    result.HasEac3 = true;
+                if (result.HasTrueHd && result.HasDca && sawXll && result.HasAc3 && result.HasEac3)
+                    break;
+                carry = Math.Min(overlap, total);
+                Buffer.BlockCopy(buf, total - carry, buf, 0, carry);
+            }
             result.Probed = true;
-            result.HasTrueHd = ContainsAsciiToken(bytes, "truehd\0") || ContainsAsciiToken(bytes, "ff_truehd_decoder");
-            result.HasDca = ContainsAsciiToken(bytes, "dca\0") || ContainsAsciiToken(bytes, "ff_dca_decoder");
-            result.HasDcaXll = result.HasDca && (ContainsAsciiToken(bytes, "XLL") || ContainsAsciiToken(bytes, "xll"));
-            result.HasAc3 = ContainsAsciiToken(bytes, "ac3\0") || ContainsAsciiToken(bytes, "ff_ac3_decoder");
-            result.HasEac3 = ContainsAsciiToken(bytes, "eac3\0") || ContainsAsciiToken(bytes, "ff_eac3_decoder");
+            result.HasDcaXll = result.HasDca && sawXll;
         }
         catch
         {

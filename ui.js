@@ -456,7 +456,8 @@ function renderPage(version) {
         '  }\n' +
         '  if($("btnCopyBundleUrl")){$("btnCopyBundleUrl").addEventListener("click",function(){copyBox($("bundleUrl"),"Bundle download URL");});}\n' +
         '  if($("btnCopyBundleCurl")){$("btnCopyBundleCurl").addEventListener("click",function(){copyBox($("bundleCurl"),"curl command");});}\n' +
-        '  if(typeof setInterval==="function"){pollTimer=setInterval(function(){refresh(true,true);},3000);}\n' +
+        '  if(typeof setInterval==="function"){pollTimer=setInterval(function(){if(typeof document!=="undefined"&&document.hidden)return;refresh(true,true);},3000);}\n' +
+        '  if(typeof document!=="undefined"&&typeof document.addEventListener==="function"){document.addEventListener("visibilitychange",function(){if(!document.hidden&&pollTimer)refresh(true,true);});}\n' +
         '  refresh(false,false);\n' +
         '})();\n' +
         '</script>\n' +

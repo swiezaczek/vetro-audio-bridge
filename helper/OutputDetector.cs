@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace AudioBridge;
 
-public sealed record MuseSinkSnapshot(bool MmpcmOpen, bool HwComprOpen);
+public readonly record struct MuseSinkSnapshot(bool MmpcmOpen, bool HwComprOpen);
 
 public sealed record ShellResult(
     bool Ok,
@@ -100,7 +100,7 @@ public sealed record AudioOutputState(
         $"{Fingerprint()}|{SpdifFormat}|{PassThrough}|{MainOutSource}|{Dec0Locked}|{Dec0Codec}|{AtmosPresent}|{Dec0Channels}|{MainOutMuted}|{DnseScene}|{Dnse3dOn}|{DnseAiSound}|{AlsaAutoVol}|{AlsaSoundMode}";
 }
 
-public static class OutputDetector
+public static unsafe class OutputDetector
 {
     public static string ClassifyActivePath(AudioOutputState output, MuseSinkSnapshot sinks)
     {
@@ -110,11 +110,46 @@ public static class OutputDetector
         if (output.MainOutSource == 11) return "dec1";
         return "idle";
     }
+    private const string SpeakerSelectionVconfKey = "file/private/sound/feature/SpeakerSelection";
+
+    [DllImport("libvconf.so.0", EntryPoint = "vconf_get_int", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int NativeVconfGetInt([MarshalAs(UnmanagedType.LPUTF8Str)] string key, out int intval);
+
     [DllImport("libcapi-media-sound-manager-tv.so.0", EntryPoint = "sound_manager_get_speaker_selection", CallingConvention = CallingConvention.Cdecl)]
     private static extern int NativeGetSpeakerSelection(out int speakerSelection);
 
     [DllImport("libc", EntryPoint = "readlink", SetLastError = true)]
     private static extern nint NativeReadlink([MarshalAs(UnmanagedType.LPUTF8Str)] string path, byte[] buf, nuint bufsiz);
+
+    [DllImport("libc", EntryPoint = "readlinkat", SetLastError = true)]
+    private static extern nint NativeReadlinkAt(int dirfd, byte* pathname, byte[] buf, nuint bufsiz);
+
+    [DllImport("libc", EntryPoint = "opendir", SetLastError = true)]
+    private static extern IntPtr NativeOpendir([MarshalAs(UnmanagedType.LPUTF8Str)] string name);
+
+    [DllImport("libc", EntryPoint = "readdir64", SetLastError = true)]
+    private static extern byte* NativeReaddir64(IntPtr dirp);
+
+    [DllImport("libc", EntryPoint = "closedir", SetLastError = true)]
+    private static extern int NativeClosedir(IntPtr dirp);
+
+    [DllImport("libc", EntryPoint = "dirfd", SetLastError = true)]
+    private static extern int NativeDirfd(IntPtr dirp);
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int NativeOpen([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int NativeOpenAt(int dirfd, byte* pathname, int flags);
+
+    [DllImport("libc", EntryPoint = "faccessat", SetLastError = true)]
+    private static extern int NativeFAccessAt(int dirfd, byte* pathname, int mode, int flags);
+
+    [DllImport("libc", EntryPoint = "read", SetLastError = true)]
+    private static extern nint NativeRead(int fd, byte* buf, nuint count);
+
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int NativeClose(int fd);
 
     [DllImport("libc", EntryPoint = "setpriority", SetLastError = true)]
     private static extern int NativeSetPriority(int which, uint who, int prio);
@@ -128,6 +163,11 @@ public static class OutputDetector
     [DllImport("libc", EntryPoint = "sched_setscheduler", SetLastError = true)]
     private static extern int NativeSchedSetScheduler(int pid, int policy, ref SchedParam param);
 
+    private const int O_RDONLY = 0;
+    private const int O_DIRECTORY = 0x10000;
+    private const int O_CLOEXEC = 0x80000;
+    private const int F_OK = 0;
+    private const int DIRENT64_NAME_OFFSET = 19;
     private const int PRIO_PROCESS = 0;
     private const int SCHED_RR = 2;
     public const int FastSpeakerSelectionCacheMs = 2000;
@@ -137,6 +177,8 @@ public static class OutputDetector
     private static readonly object _fastSpkLock = new();
     private static int? _cachedFastSpk;
     private static DateTime _cachedFastSpkUtc = DateTime.MinValue;
+    private static bool _vconfUnavailable;
+    private static bool _capiUnavailable;
     internal static Func<bool, int?>? FastSpeakerSelectionOverride;
 
     public static int? TryGetFastSpeakerSelection(bool forceRefresh = false)
@@ -156,13 +198,48 @@ public static class OutputDetector
             }
         }
         int? fresh = null;
-        try
+        // Prefer direct libvconf.so.0 P/Invoke (57 KB, 0 threads) so libcapi-media-sound-manager-tv.so.0
+        // and its 71 transitive deps + 3 GLib/GDBus threads (gmain/gkdbus/pool-spawner) are never loaded!
+        if (!Volatile.Read(ref _vconfUnavailable))
         {
-            fresh = NativeGetSpeakerSelection(out int sel) == 0 ? sel : null;
+            try
+            {
+                if (NativeVconfGetInt(SpeakerSelectionVconfKey, out int vconfSel) == 0)
+                    fresh = vconfSel;
+            }
+            catch (DllNotFoundException)
+            {
+                Volatile.Write(ref _vconfUnavailable, true);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                Volatile.Write(ref _vconfUnavailable, true);
+            }
+            catch
+            {
+                fresh = null;
+            }
         }
-        catch
+        if (!fresh.HasValue && !Volatile.Read(ref _capiUnavailable))
         {
-            fresh = null;
+            try
+            {
+                fresh = NativeGetSpeakerSelection(out int sel) == 0 ? sel : null;
+            }
+            catch (DllNotFoundException)
+            {
+                Volatile.Write(ref _capiUnavailable, true);
+                fresh = null;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                Volatile.Write(ref _capiUnavailable, true);
+                fresh = null;
+            }
+            catch
+            {
+                fresh = null;
+            }
         }
         lock (_fastSpkLock)
         {
@@ -202,6 +279,53 @@ public static class OutputDetector
         target.StartsWith(HwCompr10Prefix) ||
         target.SequenceEqual(HwCompr1Exact) ||
         target.SequenceEqual(HwCompr2Exact);
+
+    private static readonly byte[] CommMmHttpSrcPrefix = Encoding.ASCII.GetBytes("mmhttpsrc");
+    private static readonly byte[] CommHttpStreamingPrefix = Encoding.ASCII.GetBytes("http_streaming");
+    private static readonly byte[] CommQueue2Prefix = Encoding.ASCII.GetBytes("queue2");
+
+    private static bool MatchesHttpCommBytes(ReadOnlySpan<byte> comm)
+    {
+        int start = 0;
+        while (start < comm.Length && (comm[start] == (byte)' ' || comm[start] == (byte)'\t')) start++;
+        int end = comm.Length;
+        while (end > start && (comm[end - 1] == (byte)'\n' || comm[end - 1] == (byte)'\r' || comm[end - 1] == (byte)' ' || comm[end - 1] == 0)) end--;
+        var trimmed = comm.Slice(start, end - start);
+        return trimmed.StartsWith(CommMmHttpSrcPrefix) ||
+               trimmed.StartsWith(CommHttpStreamingPrefix) ||
+               trimmed.StartsWith(CommQueue2Prefix);
+    }
+
+    private static bool TryParseAsciiPositiveInt(byte* p, out int value)
+    {
+        value = 0;
+        if (p == null || *p < (byte)'0' || *p > (byte)'9') return false;
+        long acc = 0;
+        while (*p != 0)
+        {
+            byte c = *p++;
+            if (c < (byte)'0' || c > (byte)'9') return false;
+            acc = acc * 10 + (c - (byte)'0');
+            if (acc > int.MaxValue) return false;
+        }
+        value = (int)acc;
+        return value > 1;
+    }
+
+    private static int FormatAsciiInt(int value, byte* dst)
+    {
+        byte* tmp = stackalloc byte[16];
+        int len = 0;
+        uint v = (uint)value;
+        do
+        {
+            tmp[len++] = (byte)('0' + (v % 10));
+            v /= 10;
+        } while (v != 0);
+        for (int i = 0; i < len; i++) dst[i] = tmp[len - 1 - i];
+        dst[len] = 0;
+        return len;
+    }
 
     public static MuseSinkSnapshot ProbeMuseSinks(int musePid, bool forceFullScan = false)
     {
@@ -245,27 +369,47 @@ public static class OutputDetector
             bool hwCompr = false;
             string? foundMmpcmPath = null;
             string? foundHwPath = null;
+            string fdDir = $"/proc/{musePid}/fd";
+            IntPtr dir = IntPtr.Zero;
             try
             {
-                string fdDir = $"/proc/{musePid}/fd";
-                foreach (var entry in Directory.EnumerateFileSystemEntries(fdDir))
+                dir = NativeOpendir(fdDir);
+                if (dir != IntPtr.Zero)
                 {
-                    if (!TryReadlink(entry, out int len)) continue;
-                    var span = _readlinkBuf.AsSpan(0, len);
-                    if (!mmpcm && MatchesMmpcmTarget(span))
+                    int dfd = NativeDirfd(dir);
+                    if (dfd >= 0)
                     {
-                        mmpcm = true;
-                        foundMmpcmPath = entry;
+                        byte* ent;
+                        while ((ent = NativeReaddir64(dir)) != null)
+                        {
+                            byte* namePtr = ent + DIRENT64_NAME_OFFSET;
+                            if (namePtr[0] == (byte)'.' && (namePtr[1] == 0 || (namePtr[1] == (byte)'.' && namePtr[2] == 0)))
+                                continue;
+                            nint n = NativeReadlinkAt(dfd, namePtr, _readlinkBuf, (nuint)_readlinkBuf.Length);
+                            if (n <= 0) continue;
+                            var span = _readlinkBuf.AsSpan(0, (int)n);
+                            if (!mmpcm && MatchesMmpcmTarget(span))
+                            {
+                                mmpcm = true;
+                                string? fdName = Marshal.PtrToStringUTF8((IntPtr)namePtr);
+                                if (!string.IsNullOrEmpty(fdName)) foundMmpcmPath = fdDir + "/" + fdName;
+                            }
+                            else if (!hwCompr && MatchesHwComprTarget(span))
+                            {
+                                hwCompr = true;
+                                string? fdName = Marshal.PtrToStringUTF8((IntPtr)namePtr);
+                                if (!string.IsNullOrEmpty(fdName)) foundHwPath = fdDir + "/" + fdName;
+                            }
+                            if (mmpcm && hwCompr) break;
+                        }
                     }
-                    else if (!hwCompr && MatchesHwComprTarget(span))
-                    {
-                        hwCompr = true;
-                        foundHwPath = entry;
-                    }
-                    if (mmpcm && hwCompr) break;
                 }
             }
             catch { }
+            finally
+            {
+                if (dir != IntPtr.Zero) { try { NativeClosedir(dir); } catch { } }
+            }
 
             _cachedMmpcmFdPath = foundMmpcmPath;
             _cachedHwComprFdPath = foundHwPath;
@@ -285,6 +429,7 @@ public static class OutputDetector
     private static readonly object _boostLock = new();
     private static int _boostedPid;
     private static readonly HashSet<int> _boostedTids = new();
+    private static readonly HashSet<int> _seenTidsScratch = new();
 
     public static int BoostHttpStreamingThreads(int musePid, bool forceFullScan = false)
     {
@@ -297,62 +442,100 @@ public static class OutputDetector
                 _boostedTids.Clear();
             }
 
-            // O(1) fast path: verify already-boosted HTTP TIDs still exist in /proc/<pid>/task/<tid>
-            // instead of reading /comm for all ~50 muse-server threads on every periodic tick.
+            string taskDir = $"/proc/{musePid}/task";
+            // O(1) fast path: verify already-boosted HTTP TIDs still exist via faccessat (zero managed string allocs)
             if (!forceFullScan)
             {
                 if (_boostedTids.Count == 0) return 0;
-                bool allAlive = true;
-                foreach (int tid in _boostedTids)
+                int checkDfd = NativeOpen(taskDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (checkDfd < 0) return 0;
+                try
                 {
-                    if (!Directory.Exists($"/proc/{musePid}/task/{tid}"))
+                    byte* tidBuf = stackalloc byte[16];
+                    bool allAlive = true;
+                    foreach (int tid in _boostedTids)
                     {
-                        allAlive = false;
-                        break;
+                        FormatAsciiInt(tid, tidBuf);
+                        if (NativeFAccessAt(checkDfd, tidBuf, F_OK, 0) != 0)
+                        {
+                            allAlive = false;
+                            break;
+                        }
                     }
+                    if (allAlive) return 0;
                 }
-                if (allAlive) return 0;
+                finally
+                {
+                    NativeClose(checkDfd);
+                }
             }
 
             int boostedNow = 0;
-            HashSet<int>? seen = _boostedTids.Count > 0 ? new HashSet<int>() : null;
+            bool trackSeen = _boostedTids.Count > 0;
+            if (trackSeen) _seenTidsScratch.Clear();
+            IntPtr dir = IntPtr.Zero;
             try
             {
-                string taskDir = $"/proc/{musePid}/task";
-                foreach (var entry in Directory.EnumerateDirectories(taskDir))
+                dir = NativeOpendir(taskDir);
+                if (dir != IntPtr.Zero)
                 {
-                    string name = Path.GetFileName(entry);
-                    if (!int.TryParse(name, out int tid) || tid <= 1) continue;
-                    seen?.Add(tid);
-                    if (_boostedTids.Contains(tid)) continue;
+                    int dfd = NativeDirfd(dir);
+                    if (dfd >= 0)
+                    {
+                        byte* commRelPath = stackalloc byte[32];
+                        byte* commBuf = stackalloc byte[32];
+                        byte* ent;
+                        while ((ent = NativeReaddir64(dir)) != null)
+                        {
+                            byte* namePtr = ent + DIRENT64_NAME_OFFSET;
+                            if (!TryParseAsciiPositiveInt(namePtr, out int tid)) continue;
+                            if (trackSeen) _seenTidsScratch.Add(tid);
+                            if (_boostedTids.Contains(tid)) continue;
 
-                    string comm;
-                    try
-                    {
-                        comm = File.ReadAllText(Path.Combine(entry, "comm"));
-                    }
-                    catch
-                    {
-                        continue;
-                    }
-                    if (!IsHttpStreamingThreadComm(comm)) continue;
+                            int nLen = FormatAsciiInt(tid, commRelPath);
+                            commRelPath[nLen]     = (byte)'/';
+                            commRelPath[nLen + 1] = (byte)'c';
+                            commRelPath[nLen + 2] = (byte)'o';
+                            commRelPath[nLen + 3] = (byte)'m';
+                            commRelPath[nLen + 4] = (byte)'m';
+                            commRelPath[nLen + 5] = 0;
 
-                    var sp = new SchedParam { sched_priority = HttpThreadRtPrio };
-                    bool ok = NativeSchedSetScheduler(tid, SCHED_RR, ref sp) == 0 ||
-                              NativeSetPriority(PRIO_PROCESS, (uint)tid, HttpThreadNice) == 0;
-                    if (ok)
-                    {
-                        _boostedTids.Add(tid);
-                        seen?.Add(tid);
-                        boostedNow++;
+                            int cfd = NativeOpenAt(dfd, commRelPath, O_RDONLY | O_CLOEXEC);
+                            if (cfd < 0) continue;
+                            nint readBytes;
+                            try
+                            {
+                                readBytes = NativeRead(cfd, commBuf, 32);
+                            }
+                            finally
+                            {
+                                NativeClose(cfd);
+                            }
+                            if (readBytes <= 0) continue;
+                            if (!MatchesHttpCommBytes(new ReadOnlySpan<byte>(commBuf, (int)readBytes))) continue;
+
+                            var sp = new SchedParam { sched_priority = HttpThreadRtPrio };
+                            bool ok = NativeSchedSetScheduler(tid, SCHED_RR, ref sp) == 0 ||
+                                      NativeSetPriority(PRIO_PROCESS, (uint)tid, HttpThreadNice) == 0;
+                            if (ok)
+                            {
+                                _boostedTids.Add(tid);
+                                if (trackSeen) _seenTidsScratch.Add(tid);
+                                boostedNow++;
+                            }
+                        }
                     }
                 }
-                if (seen != null)
+                if (trackSeen)
                 {
-                    _boostedTids.IntersectWith(seen);
+                    _boostedTids.IntersectWith(_seenTidsScratch);
                 }
             }
             catch { }
+            finally
+            {
+                if (dir != IntPtr.Zero) { try { NativeClosedir(dir); } catch { } }
+            }
             return boostedNow;
         }
     }

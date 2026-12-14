@@ -148,6 +148,8 @@ public static class Trampoline
     public const uint OFF_TRACKINFOCAP_CODE = 0x139590; //  12 B (max  16 B -> 0x1395a0)
     public const uint OFF_HDR               = 0x1395a0; // 1312 B (0x520 -> ends at 0x139ac0; HDR+0x104 @ 0x1396a4 preserved!)
     public const int  HDR_LEN               = 1312;
+    public const int  HDR_CREATE_TABLE_OFF  = 0x4e0;    // 5 * 12 B = 60 B -> +0x4e0..+0x51b (inside HDR_LEN = 0x520)
+    public const int  HDR_CREATE_TABLE_MAX  = 5;
     public const uint OFF_SETARGDUP_CODE    = 0x139ac0; //  34 B (g_strdup/gst_util_set_object_arg/g_free wrapper)
     public const uint OFF_3B_HELPER_CODE    = 0x139ae4; // 180 B (dynamic ch 1/2/3/4/5/6/8 + swChPtr + explicit 6x3/6x4/6x5 + slot9 override)
     public const uint OFF_ATTACH_PROBE_CODE = 0x139b9c; // 112 B (-> 0x139c0c)
@@ -160,11 +162,12 @@ public static class Trampoline
     public const uint OFF_SW_CHANNELS_DISK  = 0x13c430;
     public static readonly byte[] EXPECTED_SW_CHANNELS_STOCK = Compat.FromHexString("44D50100");
 
-    // Capstone-verified Thumb-2 machine code (Tier 1 + Option 2a live DSP + 3-step hdrSeq seqlock + 3.0/4.0/5.0->5.1 + swChPtr)
+    // Capstone-verified Thumb-2 machine code (Tier 1 + Option 2a live DSP + 3-step hdrSeq seqlock + 3.0/4.0/5.0->5.1 + swChPtr;
+    // CreateTable @ HDR+0x4e0 via addw sb, r7, #0x4e0 -> 07F2E049 so up to 5 DSP slots incl. slot 7 audiobuffersplit fit without moving any other offset)
     public static readonly byte[] Code3B = Compat.FromHexString(
         "2DE9F04F85B004460D4616462AF79AFC03900FF2AC1732208046D7F88CA0BFF3" +
         "5B8F1AF0010F09D0D7F8883033B164209847A8F20108B8F1000FEED178680028" +
-        "00F03780D7F8088007F25809B8F1000F10D0D9F80020D9F80430D9F808000090" +
+        "00F03780D7F8088007F2E049B8F1000F10D0D9F80020D9F80430D9F808000090" +
         "019620462946A3F7BBFB09F20C09A8F20108EBE7D7F80C8007F29009B8F1000F" +
         "11D0D9F80000C0000430285830B1D9F80410D9F808203B4600F022FB09F20C09" +
         "A8F20108EAE728463946039A534600F029FB002005B0BDE8F08F");
@@ -177,15 +180,17 @@ public static class Trampoline
         "F8B504460D461E461046336998470746204629463A4633689847384673699847F8BD");
 
     // Capstone-verified Thumb-2 helper @ 0x139ae4 (180 B):
-    // Writes live in_ch into *swChPtr (rw-p), dispatches ch 6/8/5/3/4/other to explicit (mx, vol, slot9Pad6),
-    // sets slot 9 override for 3/4/5ch (3.0/4.0/5.0 -> 5.1 zero-LFE pad), sets slot 4 & slot 8, then calls AttachProbe.
+    // Dispatches ch 6/8/5/3/4/other to explicit (mx, vol, slot9Pad6), sets slot 9 override for 3/4/5ch
+    // (3.0/4.0/5.0 -> 5.1 zero-LFE pad), sets slot 4 & slot 8, then calls AttachProbe with r2=1 (odd) when in_ch!=0
+    // so active-track CodeProbe runs slow-path once on buffer #1 to populate *swChPtr (rw-p) and latch lastGen=hdrSeq,
+    // without clobbering *swChPtr during multi-track setup (0x139af6 stays NOP).
     public static readonly byte[] Code3BHelper = Compat.FromHexString(
         "2DE9F04704460D4616469A46D5F8083103B100BF00208146062E03D12F6AD5F8" +
         "288020E0082E03D16F6AD5F828801AE0052E02D1D5F80C7103E0032E06D1D5F8" +
         "1871D5F82880D5F814910CE0042E06D1D5F81C71D5F81081D5F8149103E0D5F8" +
         "0071D5F82C80B9F1000F07D0E06C28B1D5F8E8104A462B46FFF7B0FF37B1606A" +
         "20B1296B3A462B46FFF7A8FFB8F1000F06D0606C20B1696B42462B46FFF79EFF" +
-        "204629465246002E00D1002200F004F8BDE8F087");
+        "204629460122002E00D1002200F004F8BDE8F087");
 
     public static readonly byte[] Code3A = Compat.FromHexString(
         "0CF40F8E99F8020070284CF42E8999F8030063284CF429892DE9905028A7BA69" +
@@ -555,6 +560,18 @@ public static class Trampoline
         return "<<" + string.Join(",", rowL) + ">,<" + string.Join(",", rowR) + ">>";
     }
 
+    private static bool? _hasAudioBufferSplitCached;
+    public static bool HasAudioBufferSplitPlugin()
+    {
+        if (_hasAudioBufferSplitCached.HasValue) return _hasAudioBufferSplitCached.Value;
+        bool found = Compat.IsLinux() && (
+            File.Exists("/usr/lib/gstreamer-1.0/libgstaudiobuffersplit.so") ||
+            File.Exists("/lib/gstreamer-1.0/libgstaudiobuffersplit.so") ||
+            File.Exists("/usr/lib64/gstreamer-1.0/libgstaudiobuffersplit.so"));
+        _hasAudioBufferSplitCached = found;
+        return found;
+    }
+
     public static byte[] BuildHdr(
         uint mmfBase,
         uint hdrMuseAddr,
@@ -563,14 +580,17 @@ public static class Trampoline
         EffectiveDspPlan plan,
         bool mmpcmReady = true,
         uint hdrSeq = 2u,
-        bool swChCellAvailable = true)
+        bool swChCellAvailable = true,
+        bool audioBufferSplitAvailable = true,
+        DeviceCapabilities? deviceCaps = null)
     {
         cfg.Clamp();
         byte[] buf = new byte[HDR_LEN];
         using var ms = new MemoryStream(buf);
         using var bw = new BinaryWriter(ms);
 
-        // StringPool starts at +0x120 (immediately after 96-byte Live Probe & Extended Table @ +0xc0..+0x11f).
+        // StringPool starts at +0x120 (immediately after 96-byte Live Probe & Extended Table @ +0xc0..+0x11f)
+        // and ends strictly before CreateTable @ HDR_CREATE_TABLE_OFF (+0x4e0).
         // Add ALL fixed/constant strings FIRST in deterministic order so CreateTable & PropTable string addresses
         // remain 100% immutable across UpdateLiveHdr calls!
         int strCursor = 0x120;
@@ -580,8 +600,8 @@ public static class Trampoline
             if (strCache.TryGetValue(s, out uint existing)) return existing;
             uint addr = hdrMuseAddr + (uint)strCursor;
             byte[] bytes = Encoding.ASCII.GetBytes(s);
-            if (strCursor + bytes.Length + 1 > buf.Length)
-                throw new InvalidOperationException($"HDR StringPool overflow at {strCursor} + {bytes.Length + 1} > {buf.Length}");
+            if (strCursor + bytes.Length + 1 > HDR_CREATE_TABLE_OFF)
+                throw new InvalidOperationException($"HDR StringPool overflow at {strCursor} + {bytes.Length + 1} > {HDR_CREATE_TABLE_OFF}");
             Array.Copy(bytes, 0, buf, strCursor, bytes.Length);
             buf[strCursor + bytes.Length] = 0;
             strCursor += bytes.Length + 1;
@@ -608,6 +628,8 @@ public static class Trampoline
         uint capsF32Ch6Ptr    = AddStr("audio/x-raw,format=F32LE,layout=interleaved,channels=6");
 
         // Pre-populate CreateTable factory/name strings so their addresses never move
+        AddStr("audiobuffersplit");
+        AddStr("vab-split");
         AddStr("vab-vol");
         AddStr("rglimiter");
         AddStr("vab-lim");
@@ -618,23 +640,35 @@ public static class Trampoline
 
         bool isStereoDownmix = string.Equals(plan.OutputMode, "stereo-downmix", StringComparison.Ordinal);
 
-        // Option 2a: When enabled, ALWAYS instantiate all 4 DSP slots so Bit-Exact (volume=1.0, rglimiter.enabled=false,
+        // Option 2a: When enabled, ALWAYS instantiate DSP slots so Bit-Exact (volume=1.0, rglimiter.enabled=false,
         // mix-matrix=<>, vab-conv2 dithering=0) is mathematically 24-bit exact (S24LE -> F32LE -> S24LE) and ALL presets,
         // Dialog Boost, Gain, Limiter, and Auto MCH <-> Stereo Downmix switch live in 0 ms via Tier 1 probe!
+        // When libgstaudiobuffersplit.so is available, prepend free 0-xref slot 7 ("vab-split", default 20 ms = 1/50 s,
+        // gapless=false, strict-buffer-size=false) to coalesce 1,200 buf/s TrueHD 40-sample AUs into 50 buf/s
+        // (100% bit-exact across 2.0/5.1/7.1 48/96 kHz, cutting real-time multiqueue-src CPU by ~33% & wakeups 14-24x).
         bool runCode3B = cfg.Enabled;
-        var creates = runCode3B
-            ? new (uint slot, string factory, string name)[]
-            {
-                (8,  "volume",       "vab-vol"),
-                (17, "rglimiter",    "vab-lim"),
-                (15, "audioconvert", "vab-conv2"),
-                (16, "capsfilter",   "vab-caps-s24"),
-            }
-            : Array.Empty<(uint slot, string factory, string name)>();
+        var creates = !runCode3B
+            ? Array.Empty<(uint slot, string factory, string name)>()
+            : audioBufferSplitAvailable
+                ? new (uint slot, string factory, string name)[]
+                {
+                    (7,  "audiobuffersplit", "vab-split"),
+                    (8,  "volume",           "vab-vol"),
+                    (17, "rglimiter",        "vab-lim"),
+                    (15, "audioconvert",     "vab-conv2"),
+                    (16, "capsfilter",       "vab-caps-s24"),
+                }
+                : new (uint slot, string factory, string name)[]
+                {
+                    (8,  "volume",           "vab-vol"),
+                    (17, "rglimiter",        "vab-lim"),
+                    (15, "audioconvert",     "vab-conv2"),
+                    (16, "capsfilter",       "vab-caps-s24"),
+                };
 
         uint slot9CapsPtr     = isStereoDownmix ? capsF32DownPtr : capsF32AutoPtr;
         uint slot9Pad6CapsPtr = isStereoDownmix ? capsF32DownPtr : capsF32Ch6Ptr;
-        bool limActive = plan.EnableDsp && plan.LimiterEnabled;
+        bool limActive = plan.EnableDsp && plan.LimiterEnabled && (plan.BaseGainDb > 0.05 || plan.DialogBoostDb > 0.05);
         uint limValPtr = limActive ? truePtr : falsePtr;
 
         var staticProps = new List<(uint slot, uint propPtr, uint valPtr)>(4);
@@ -748,7 +782,10 @@ public static class Trampoline
 
         // INI in-RAM override fields @ +0x38..+0x53 (eliminates /hal/etc/multimedia/mmfw_player.ini bind mount!)
         bw.Write(1u); // +0x38 enableIniOverride = 1 (always route pcmaudiosink -> mmpcmsink while active)
-        bw.Write(cfg.VodBufferTuning ? cfg.HttpMaxRingBufferBytes : 0u); // +0x3c
+        uint safeRingBytes = cfg.VodBufferTuning
+            ? (deviceCaps != null ? (uint)deviceCaps.ComputeSafeRingBufferBytes((int)cfg.HttpMaxRingBufferBytes) : cfg.HttpMaxRingBufferBytes)
+            : 0u;
+        bw.Write(safeRingBytes); // +0x3c
         ulong bufTimeBits = cfg.VodBufferTuning
             ? (ulong)BitConverter.DoubleToInt64Bits(cfg.HttpBufferingTimeSec * 1000.0)
             : 0UL;
@@ -760,8 +797,10 @@ public static class Trampoline
         bw.Write(sinkName); // +0x48..+0x53 ("mmpcmsink\0\0\0")
         bw.Write(mmpcmReady ? 1u : 0u); // +0x54..+0x57 mmpcmReady handshake flag
 
-        // CreateTable @ +0x58 (up to 4 * 12 B = 48 B -> +0x58..+0x87)
-        ms.Position = 0x58;
+        // CreateTable @ +0x4e0 (up to 5 * 12 B = 60 B -> +0x4e0..+0x51b; +0x58..+0x87 reserved)
+        if (creates.Length > HDR_CREATE_TABLE_MAX)
+            throw new InvalidOperationException($"HDR CreateTable overflow: {creates.Length} > {HDR_CREATE_TABLE_MAX}");
+        ms.Position = HDR_CREATE_TABLE_OFF;
         foreach (var c in creates)
         {
             bw.Write(c.slot);

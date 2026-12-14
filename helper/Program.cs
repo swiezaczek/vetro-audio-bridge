@@ -262,7 +262,14 @@ public static class Program
         byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, cfg, pTv, mmpcmReady: false, hdrSeq: 4u);
         Assert(hdr.Length == Trampoline.HDR_LEN, "HDR length");
         Assert(BitConverter.ToUInt32(hdr, 0x04) == 1u, "runCode3B == 1");
-        Assert(BitConverter.ToUInt32(hdr, 0x08) == 4u, "creates == 4 for Option 2a");
+        Assert(BitConverter.ToUInt32(hdr, 0x08) == 5u, "creates == 5 for Option 2a with audiobuffersplit");
+        Assert(BitConverter.ToUInt32(hdr, Trampoline.HDR_CREATE_TABLE_OFF) == 7u &&
+            ReadCString(hdr, BitConverter.ToUInt32(hdr, Trampoline.HDR_CREATE_TABLE_OFF + 4)) == "audiobuffersplit" &&
+            ReadCString(hdr, BitConverter.ToUInt32(hdr, Trampoline.HDR_CREATE_TABLE_OFF + 8)) == "vab-split",
+            "CreateTable[0] @ +0x4e0 must be slot 7 audiobuffersplit (vab-split)");
+        byte[] hdrNoSplit = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, cfg, pTv, mmpcmReady: false, hdrSeq: 4u, audioBufferSplitAvailable: false);
+        Assert(BitConverter.ToUInt32(hdrNoSplit, 0x08) == 4u && BitConverter.ToUInt32(hdrNoSplit, Trampoline.HDR_CREATE_TABLE_OFF) == 8u,
+            "Fallback creates == 4 (starting at slot 8 volume) when audiobuffersplit plugin is absent");
         Assert(BitConverter.ToUInt32(hdr, 0x0c) == 4u, "staticProps == 4 (slot9, slot17, slot15 dithering=0, slot16)");
         Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x20)).StartsWith("<<"), "mx6Ptr valid 6x6 in single-page HDR");
         Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x24)).StartsWith("<<"), "mx8Ptr valid 8x8 in single-page HDR");
@@ -334,10 +341,10 @@ public static class Program
         }
         Assert(foundDitherZero, "Option 2a must explicitly set slot 15 dithering=0");
 
-        // 6b. Option 2a Original/Bit-Exact: DSP chain STILL instantiated (creates == 4) with volume=1.0, rglimiter enabled=false, mix-matrix=<>, dithering=0
+        // 6b. Option 2a Original/Bit-Exact: DSP chain STILL instantiated (creates == 5) with volume=1.0, rglimiter enabled=false, mix-matrix=<>, dithering=0
         byte[] hdrOrig = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, origCfg, pOrig, mmpcmReady: true, hdrSeq: 2u);
         Assert(BitConverter.ToUInt32(hdrOrig, 0x04) == 1u, "Option 2a Original keeps Code3B active");
-        Assert(BitConverter.ToUInt32(hdrOrig, 0x08) == 4u, "Option 2a Original creates all 4 DSP slots");
+        Assert(BitConverter.ToUInt32(hdrOrig, 0x08) == 5u, "Option 2a Original creates all 5 DSP slots (incl. bit-exact slot 7 audiobuffersplit)");
         Assert(BitConverter.ToUInt32(hdrOrig, 0x0c) == 4u, "Option 2a Original sets 4 staticProps");
         Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0x10c)) == Trampoline.BuildMixMatrix(5, 0.0), "Original mx5 == explicit 6x5 unity zero-LFE matrix");
         Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0x118)) == Trampoline.BuildMixMatrix(3, 0.0), "Original mx3 == explicit 6x3 unity zero-LFE matrix");
@@ -348,11 +355,11 @@ public static class Program
         Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0x2c)) == "1.000000", "Original volBase == 1.000000");
         Assert(ReadCString(hdrOrig, BitConverter.ToUInt32(hdrOrig, 0xf4)) == "false", "Original rglimiter enabled == false");
 
-        // 6c. Option 2a S24LE/Bit-Exact stereo-downmix: creates == 4, slot 9 F32LE channels=2, volume=1.0, rglimiter=false, mx5/mx6/mx8 2x5/2x6/2x8
+        // 6c. Option 2a S24LE/Bit-Exact stereo-downmix: creates == 5, slot 9 F32LE channels=2, volume=1.0, rglimiter=false, mx5/mx6/mx8 2x5/2x6/2x8
         var s24DownCfg = new DspConfig { Enabled = true, SoundMode = "original", OutputMode = "stereo-downmix", EarcDspMode = "bit-exact" };
         var pS24Down = Trampoline.ComputeEffectiveDsp(s24DownCfg, earc);
         byte[] hdrS24Down = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, s24DownCfg, pS24Down, mmpcmReady: true, hdrSeq: 6u);
-        Assert(BitConverter.ToUInt32(hdrS24Down, 0x08) == 4u && BitConverter.ToUInt32(hdrS24Down, 0x0c) == 4u, "Option 2a downmix creates=4, props=4");
+        Assert(BitConverter.ToUInt32(hdrS24Down, 0x08) == 5u && BitConverter.ToUInt32(hdrS24Down, 0x0c) == 4u, "Option 2a downmix creates=5, props=4");
         Assert(BitConverter.ToUInt32(hdrS24Down, 0xf8) == 1u, "outputModeId == 1 for stereo-downmix");
         Assert(ReadCString(hdrS24Down, BitConverter.ToUInt32(hdrS24Down, 0xec)) == "audio/x-raw,format=F32LE,layout=interleaved,channels=2", "Option 2a downmix slot 9 F32LE ch=2");
         Assert(ReadCString(hdrS24Down, BitConverter.ToUInt32(hdrS24Down, 0x114)) == "audio/x-raw,format=F32LE,layout=interleaved,channels=2", "downmix slot9Pad6CapsPtr == channels=2");
@@ -384,6 +391,19 @@ public static class Program
         var pMaxStr = Trampoline.ComputeEffectiveDsp(maxStrCfg, tvSpk);
         byte[] hdrMaxStr = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, maxStrCfg, pMaxStr, mmpcmReady: true, hdrSeq: 10u);
         Assert(hdrMaxStr.Length == Trampoline.HDR_LEN, "Worst-case HDR StringPool must fit inside HDR_LEN");
+
+        // 6g. Verify rglimiter is bypassed on 0 dB unity streams (eARC keep-dsp with 0 dB gain & 0 dB dialog)
+        //     and ComputeSafeRingBufferBytes caps 64 MiB -> 32 MiB on constrained devices (< 1.2 GiB RAM or <= 320 MiB cgroup)
+        var unityKeepCfg = new DspConfig { Enabled = true, SoundMode = "cinema", TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true, EarcDspMode = "keep-dsp" };
+        var pUnityKeep = Trampoline.ComputeEffectiveDsp(unityKeepCfg, earc);
+        Assert(pUnityKeep.EnableDsp && Math.Abs(pUnityKeep.BaseGainDb) < 1e-6 && Math.Abs(pUnityKeep.DialogBoostDb) < 1e-6, "eARC keep-dsp 0 dB plan");
+        byte[] hdrUnityKeep = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, unityKeepCfg, pUnityKeep, mmpcmReady: true, hdrSeq: 12u);
+        Assert(ReadCString(hdrUnityKeep, BitConverter.ToUInt32(hdrUnityKeep, 0xf4)) == "false", "rglimiter must bypass (enabled=false) when BaseGainDb == 0 && DialogBoostDb == 0");
+        var constrainedCaps = new DeviceCapabilities { CgroupMemoryLimitBytes = 256L * 1024 * 1024, MemTotalBytes = 1024L * 1024 * 1024 };
+        byte[] hdrConstrained = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, maxStrCfg, pMaxStr, mmpcmReady: true, hdrSeq: 14u, deviceCaps: constrainedCaps);
+        Assert(BitConverter.ToUInt32(hdrConstrained, 0x3c) == 32u * 1024u * 1024u, "BuildHdr must cap ring buffer to 32 MiB on constrained devices via DeviceCapabilities");
+        Assert(TvDspGuard.QuietNativeDriftCheckIntervalMs == 60000, "QuietNativeDriftCheckIntervalMs == 60000");
+        Assert(typeof(MuseSinkSnapshot).IsValueType, "MuseSinkSnapshot must be a zero-alloc value type");
 
         byte[] region = Trampoline.BuildInitRegion(hdr);
         Assert(region.Length == Trampoline.REGION_LEN, "Region length");
@@ -1760,6 +1780,7 @@ public static class Program
         string lastCfgFp = "";
         string lastOutFp = "";
         string lastTelFp = "";
+        string lastNonSceneTelFp = "";
         string lastGuardFp = "";
         long lastGuardEventSeq = 0;
         bool prevMmpcmOpen = false;
@@ -1772,6 +1793,7 @@ public static class Program
         DateTime lastSwChReadUtc = DateTime.MinValue;
         DateTime lastHttpBoostUtc = DateTime.MinValue;
         DateTime lastHttpFullScanUtc = DateTime.MinValue;
+        DateTime lastStatusWriteUtc = DateTime.MinValue;
         DateTime? pendingHttpBoostUtc = null;
         AudioOutputState output = OutputDetector.Probe();
         int? fastPrevSrc = output.MainOutSource;
@@ -1789,6 +1811,24 @@ public static class Program
         string state = "starting";
         string lastMsg = "";
         DeviceCapabilities? deviceCaps = null;
+        string cachedPlanCfgFp = "";
+        string cachedPlanOutFp = "";
+        EffectiveDspPlan? cachedPlan = null;
+
+        static string NonSceneTelemetryFingerprint(AudioOutputState o) =>
+            $"{o.Fingerprint()}|{o.SpdifFormat}|{o.PassThrough}|{o.MainOutSource}|{o.Dec0Locked}|{o.Dec0Codec}|{o.AtmosPresent}|{o.Dec0Channels}|{o.MainOutMuted}|{o.Dnse3dOn}|{o.DnseAiSound}|{o.AlsaAutoVol}|{o.AlsaSoundMode}";
+
+        EffectiveDspPlan GetCachedPlan(DspConfig c, AudioOutputState o)
+        {
+            string cfp = c.Fingerprint();
+            string ofp = o.Fingerprint();
+            if (cachedPlan != null && cfp == cachedPlanCfgFp && ofp == cachedPlanOutFp)
+                return cachedPlan;
+            cachedPlanCfgFp = cfp;
+            cachedPlanOutFp = ofp;
+            cachedPlan = Trampoline.ComputeEffectiveDsp(c, o);
+            return cachedPlan;
+        }
 
         void WriteStatusUnlocked()
         {
@@ -1852,13 +1892,14 @@ public static class Program
                     configFingerprint = cfg.Fingerprint().ToLowerInvariant(),
                     liveDspSupported = deviceCaps == null || deviceCaps.PatchMode != "tv-dsp-only",
                     capabilities = deviceCaps,
-                    fingerprint = deviceCaps?.BuildFingerprintSummary(),
+                    fingerprint = deviceCaps?.Fingerprint,
                     message = lastMsg,
                     updatedAtUtc = DateTime.UtcNow.ToString("o")
                 }, JsonOpts);
                 File.WriteAllText(tmp, json);
                 SetWorldReadableSmackFloor(tmp);
                 File.Move(tmp, statusPath, true);
+                lastStatusWriteUtc = DateTime.UtcNow;
             }
             catch { }
         }
@@ -1870,6 +1911,8 @@ public static class Program
 
         using var cfgWakeEvent = new AutoResetEvent(false);
         var alsaWakeEvent = new AutoResetEvent(false);
+        using var mmpcmWakeEvent = new AutoResetEvent(false);
+        WaitHandle[] mmpcmIdleHandles = { stopCts.Token.WaitHandle, mmpcmWakeEvent };
         var alsaMonitor = new NativeAlsa.AlsaEventMonitor();
         var alsaCoalescer = new AlsaWakeCoalescer();
         alsaCoalescer.NotifyProbeCompleted(lastOutputProbeUtc);
@@ -1881,13 +1924,14 @@ public static class Program
         {
             alsaThread = new Thread(() =>
             {
+                int alsaWaitTimeout = alsaMonitor.SupportsEventFdWake ? -1 : 500;
                 while (!stopCts.IsCancellationRequested)
                 {
-                    AlsaWakeKind evKind = alsaMonitor.WaitForEvents(500);
+                    AlsaWakeKind evKind = alsaMonitor.WaitForEvents(alsaWaitTimeout);
                     if (evKind != AlsaWakeKind.None)
                     {
                         Compat.InterlockedOr(ref alsaWakeMask, (int)evKind);
-                        // Wake the 250 ms main loop immediately for Stream/Routing/Dsp events;
+                        // Wake the main loop immediately for Stream/Routing/Dsp events;
                         // pure Telemetry (dnse scene info) rides the normal tick so bursts cannot spin the main thread.
                         if ((evKind & ~AlsaWakeKind.Telemetry) != AlsaWakeKind.None)
                         {
@@ -1942,12 +1986,15 @@ public static class Program
                 }
                 if (!shouldWatch)
                 {
-                    WaitMs(500, stopCts.Token);
+                    // Zero-wakeup park once libgstmmpcmsink.so is patched (or engine idle/disabled);
+                    // main loop signals mmpcmWakeEvent on muse respawn / re-enable / stop.
+                    try { WaitHandle.WaitAny(mmpcmIdleHandles); } catch { }
                     continue;
                 }
 
                 bool inotifyActive = openMonitor.IsActive;
-                bool opened = openMonitor.WaitForOpen(inotifyActive ? 500 : 100);
+                int openWaitMs = inotifyActive ? (openMonitor.SupportsEventFdWake ? -1 : 500) : 100;
+                bool opened = openMonitor.WaitForOpen(openWaitMs);
                 if (stopCts.IsCancellationRequested) break;
 
                 if (!opened && inotifyActive)
@@ -2061,11 +2108,11 @@ public static class Program
 
                 DateTime tickNowUtc = DateTime.UtcNow;
 
-                // 2. Reload config JSON when FileSystemWatcher flags a change (or 2 s safety fallback)
+                // 2. Reload config JSON when FileSystemWatcher flags a change (or 30 s safety fallback when watcher active)
                 bool cfgChanged = false;
                 bool shouldCheckCfg = cfgWatcher == null ||
                     Interlocked.Exchange(ref cfgDirtyFlag, 0) != 0 ||
-                    (tickNowUtc - lastCfgPollUtc).TotalMilliseconds >= 2000;
+                    (tickNowUtc - lastCfgPollUtc).TotalMilliseconds >= 30000;
                 if (shouldCheckCfg)
                 {
                     lastCfgPollUtc = tickNowUtc;
@@ -2087,6 +2134,7 @@ public static class Program
                 // 3. Harvest completed async TV output probe (periodic launch runs after sync-probe check to avoid duplicate probes)
                 bool outChanged = false;
                 bool telChanged = false;
+                bool nonSceneTelChanged = false;
                 if (probeTask != null && probeTask.IsCompleted)
                 {
                     if (probeTask.IsCompletedSuccessfully && activeProbeEpoch == probeEpoch)
@@ -2104,6 +2152,8 @@ public static class Program
                                 if (ofp != lastOutFp) { outChanged = true; lastOutFp = ofp; }
                                 string tfp = output.TelemetryFingerprint();
                                 if (tfp != lastTelFp) { telChanged = true; lastTelFp = tfp; }
+                                string nsfp = NonSceneTelemetryFingerprint(output);
+                                if (nsfp != lastNonSceneTelFp) { nonSceneTelChanged = true; lastNonSceneTelFp = nsfp; }
                             }
                         }
                         alsaCoalescer.NotifyProbeCompleted(
@@ -2146,18 +2196,18 @@ public static class Program
                     curMuseStart = curMusePid > 1 ? MusePatcher.ReadProcessStartTime(curMusePid) : -1;
                 }
 
-                var plan = Trampoline.ComputeEffectiveDsp(cfgSnap, outSnap);
+                var plan = GetCachedPlan(cfgSnap, outSnap);
                 AlsaWakeKind rawAlsaWake = (AlsaWakeKind)Interlocked.Exchange(ref alsaWakeMask, 0);
                 // Suppress noisy dnse scene info telemetry wakes during steady-state AI=1 playback (no 3D collision risk)
                 bool allowTelemetryWake = !(outSnap.DnseScene > 0 && outSnap.Dnse3dOn != true);
                 AlsaWakeDecision alsaDecision = alsaCoalescer.Evaluate(rawAlsaWake, tickNowUtc, allowTelemetryWake);
 
-                // Fast O(1) SRC/LOCK/SPK checks run BEFORE sink probe so stream transitions trigger immediate full sink scan
-                // while idle ticks without transitions skip /proc/<pid>/fd entirely until fullSinkIntervalMs elapses!
+                // Fast O(1) SRC/LOCK/SPK checks run BEFORE sink probe so stream transitions trigger immediate full sink scan.
+                // When alsaMonitor.IsActive, ALSA events wake us in <1 ms on SRC/LOCK changes so skip redundant per-tick ioctls.
                 bool fastSrcChanged = false;
                 bool fastLockChanged = false;
                 bool fastSpkChanged = false;
-                if (NativeAlsa.IsAvailable)
+                if (NativeAlsa.IsAvailable && !alsaMonitor.IsActive)
                 {
                     if (NativeAlsa.TryReadMainOutSource(out int curFastSrc) && curFastSrc != fastPrevSrc)
                     {
@@ -2177,7 +2227,7 @@ public static class Program
                     fastSpkChanged = true;
                 }
 
-                int fullSinkIntervalMs = (prevMmpcmOpen || prevHwComprOpen) ? 5000 : 1000;
+                int fullSinkIntervalMs = (prevMmpcmOpen || prevHwComprOpen) ? 15000 : (alsaMonitor.IsActive ? 5000 : 1000);
                 bool needFullSinkScan = alsaDecision.ShouldFullSinkScan ||
                     fastSrcChanged ||
                     fastLockChanged ||
@@ -2204,7 +2254,9 @@ public static class Program
                     prevMmpcmOpen = sinkSnap.MmpcmOpen;
                     prevHwComprOpen = sinkSnap.HwComprOpen;
                 }
-                if (alsaDecision.ShouldProbe || fastSrcChanged || fastLockChanged || fastSpkChanged || sinkChanged)
+                bool periodicProbeDue = probeTask == null && (tickNowUtc - lastOutputProbeUtc).TotalMilliseconds >= periodicProbeMs;
+                if (alsaDecision.ShouldProbe || fastSrcChanged || fastLockChanged || fastSpkChanged || sinkChanged ||
+                    (periodicProbeDue && NativeAlsa.IsAvailable))
                 {
                     var freshOut = OutputDetector.Probe();
                     if (freshOut.Ok || !outSnap.Ok)
@@ -2225,11 +2277,17 @@ public static class Program
                             if (ofp != lastOutFp) { outChanged = true; lastOutFp = ofp; }
                             string tfp = output.TelemetryFingerprint();
                             if (tfp != lastTelFp) { telChanged = true; lastTelFp = tfp; }
+                            string nsfp = NonSceneTelemetryFingerprint(output);
+                            if (nsfp != lastNonSceneTelFp) { nonSceneTelChanged = true; lastNonSceneTelFp = nsfp; }
                         }
-                        plan = Trampoline.ComputeEffectiveDsp(cfgSnap, outSnap);
+                        plan = GetCachedPlan(cfgSnap, outSnap);
+                    }
+                    else
+                    {
+                        lastOutputProbeUtc = DateTime.UtcNow;
                     }
                 }
-                else if (probeTask == null && (tickNowUtc - lastOutputProbeUtc).TotalMilliseconds >= periodicProbeMs)
+                else if (periodicProbeDue)
                 {
                     lastOutputProbeUtc = tickNowUtc;
                     activeProbeEpoch = probeEpoch;
@@ -2248,8 +2306,8 @@ public static class Program
                         pendingHttpBoostUtc = tickNowUtc.AddMilliseconds(1500);
                     }
                     bool settleHttpDue = pendingHttpBoostUtc.HasValue && tickNowUtc >= pendingHttpBoostUtc.Value;
-                    bool periodicFullHttpDue = (tickNowUtc - lastHttpFullScanUtc).TotalMilliseconds >= 15000;
-                    bool periodicCheckDue = (tickNowUtc - lastHttpBoostUtc).TotalMilliseconds >= 3000;
+                    bool periodicFullHttpDue = (tickNowUtc - lastHttpFullScanUtc).TotalMilliseconds >= 60000;
+                    bool periodicCheckDue = (tickNowUtc - lastHttpBoostUtc).TotalMilliseconds >= 10000;
                     if (sinkChanged || settleHttpDue || periodicFullHttpDue || periodicCheckDue)
                     {
                         bool forceHttpFull = sinkChanged || settleHttpDue || periodicFullHttpDue;
@@ -2267,14 +2325,17 @@ public static class Program
                 string nextActivePath = OutputDetector.ClassifyActivePath(outSnap, sinkSnap);
                 bool pathChanged = nextActivePath != activePath;
 
-                // Read live SW input channels from writable rw-p scratch cell while mmpcmsink is open (cleared when closed)
+                // Read live SW input channels from writable rw-p scratch cell while mmpcmsink is open (cleared when closed).
+                // Throttle retries when null (>= 2 s) and steady-state refreshes (>= 5 s) to avoid hammering /proc/<musePid>/mem mmap_lock!
                 uint curMmfBase;
                 lock (stateLock) curMmfBase = mmfBase;
                 if (!sinkSnap.MmpcmOpen || curMusePid <= 1 || curMmfBase == 0)
                 {
                     cachedSwCh = null;
                 }
-                else if (sinkChanged || cfgChanged || !cachedSwCh.HasValue || (tickNowUtc - lastSwChReadUtc).TotalMilliseconds >= 1500)
+                else if (sinkChanged || cfgChanged ||
+                         (!cachedSwCh.HasValue && (tickNowUtc - lastSwChReadUtc).TotalMilliseconds >= 2000) ||
+                         (cachedSwCh.HasValue && (tickNowUtc - lastSwChReadUtc).TotalMilliseconds >= 5000))
                 {
                     lastSwChReadUtc = tickNowUtc;
                     cachedSwCh = MusePatcher.ReadSwChannels(curMusePid, curMmfBase);
@@ -2289,8 +2350,9 @@ public static class Program
                     (cfgChanged || outChanged))
                 {
                     bool mmpcmReadySnap;
-                    lock (stateLock) mmpcmReadySnap = mmpcmPatched;
-                    if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap))
+                    DeviceCapabilities? capsSnap;
+                    lock (stateLock) { mmpcmReadySnap = mmpcmPatched; capsSnap = deviceCaps; }
+                    if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap, capsSnap))
                     {
                         hdrUpdatedEarly = true;
                         lock (stateLock)
@@ -2302,7 +2364,8 @@ public static class Program
                 }
 
                 // Update context-aware TV DSP Guard + RAM-only 7-band EQ + 3D Interlock strictly OUTSIDE stateLock
-                var nextGuard = TvDspGuard.Update(cfgSnap, outSnap, plan, sinkSnap, swChannels: curSwCh);
+                bool alsaMonitorQuiet = alsaMonitor.IsActive && rawAlsaWake == AlsaWakeKind.None;
+                var nextGuard = TvDspGuard.Update(cfgSnap, outSnap, plan, sinkSnap, swChannels: curSwCh, alsaMonitorQuiet: alsaMonitorQuiet);
                 string eqFp = nextGuard.EqBands != null ? string.Join(",", nextGuard.EqBands) : "";
                 string gfp = $"{nextGuard.State}|{nextGuard.Mode}|{nextGuard.Detail}|{nextGuard.MmpcmActive}|{nextGuard.NightActive}|{nextGuard.EqActive}|{nextGuard.ThreeDActive}|{nextGuard.AutoVolActive}|{nextGuard.AiBoostActive}|{eqFp}|{nextActivePath}|{curSwCh}|{nextGuard.EventSeq}";
                 bool guardChanged = gfp != lastGuardFp || pathChanged;
@@ -2441,7 +2504,7 @@ public static class Program
                     }
                     else
                     {
-                    var ar = MusePatcher.ApplyAll(curMusePid, cfgSnap, plan, out mmfBase, out hdrAddr, out syms);
+                    var ar = MusePatcher.ApplyAll(curMusePid, cfgSnap, plan, out mmfBase, out hdrAddr, out syms, probedCaps);
                     if (ar.Ok)
                     {
                         waitingMmfPid = 0;
@@ -2459,9 +2522,21 @@ public static class Program
                             lastCfgFp = cfgSnap.Fingerprint();
                             lastOutFp = outSnap.Fingerprint();
                             lastTelFp = outSnap.TelemetryFingerprint();
+                            lastNonSceneTelFp = NonSceneTelemetryFingerprint(outSnap);
                             Console.WriteLine($"[audio-bridge] patched muse-server pid={curMusePid}: {lastMsg}");
                             WriteStatusUnlocked();
                         }
+                        if (!ar.MmpcmPatched)
+                        {
+                            try { mmpcmWakeEvent.Set(); } catch { }
+                        }
+                        // Compact & return one-time startup buffers (ELF/Capabilities/JSON) to OS immediately
+                        try
+                        {
+                            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                        }
+                        catch { }
                     }
                     else if (!ar.OtaBlocked && string.Equals(ar.Message, "muse-maps-missing", StringComparison.Ordinal))
                     {
@@ -2504,8 +2579,9 @@ public static class Program
                     if (!hdrUpdatedEarly && (cfgChanged || outChanged))
                     {
                         bool mmpcmReadySnap;
-                        lock (stateLock) mmpcmReadySnap = mmpcmPatched;
-                        if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap))
+                        DeviceCapabilities? capsSnap;
+                        lock (stateLock) { mmpcmReadySnap = mmpcmPatched; capsSnap = deviceCaps; }
+                        if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap, capsSnap))
                         {
                             lock (stateLock)
                             {
@@ -2516,15 +2592,33 @@ public static class Program
                             }
                         }
                     }
-                    if (!wroteStatus && (hdrUpdatedEarly || guardChanged || telChanged || cfgChanged || outChanged))
+                    bool sceneOnlyTelChange = telChanged && !nonSceneTelChanged && !hdrUpdatedEarly && !guardChanged && !cfgChanged && !outChanged;
+                    bool shouldWriteTelemetry = telChanged && (!sceneOnlyTelChange || (tickNowUtc - lastStatusWriteUtc).TotalMilliseconds >= 5000);
+                    if (!wroteStatus && (hdrUpdatedEarly || guardChanged || shouldWriteTelemetry || cfgChanged || outChanged))
                     {
                         WriteStatus();
                     }
                 }
 
+                int loopWaitMs;
+                if (parentGoneSinceUtc.HasValue || waitingMmfPid > 1 || alsaDecision.HasPendingDeferred ||
+                    pendingHttpBoostUtc.HasValue || TvDspGuard.HasPendingFastWork || probeTask != null ||
+                    state == "error" || state == "starting")
+                {
+                    loopWaitMs = 250;
+                }
+                else if (prevMmpcmOpen || prevHwComprOpen || activePath != "idle")
+                {
+                    loopWaitMs = alsaMonitor.IsActive ? 1500 : 250;
+                }
+                else
+                {
+                    loopWaitMs = alsaMonitor.IsActive ? 2500 : 500;
+                }
+
                 try
                 {
-                    WaitHandle.WaitAny(mainWaitHandles, 250);
+                    WaitHandle.WaitAny(mainWaitHandles, loopWaitMs);
                 }
                 catch { }
             }
@@ -2533,6 +2627,9 @@ public static class Program
         {
             try { cfgWatcher?.Dispose(); } catch { }
             try { stopCts.Cancel(); } catch { }
+            try { alsaMonitor.SignalStop(); } catch { }
+            try { openMonitor.SignalStop(); } catch { }
+            try { mmpcmWakeEvent.Set(); } catch { }
             try { alsaThread?.Join(1000); } catch { }
             try { alsaMonitor.Dispose(); } catch { }
             try { alsaWakeEvent.Dispose(); } catch { }
@@ -2588,6 +2685,26 @@ public static class Program
         return 0;
     }
 
+    private sealed class PosixSignalBridge<TCtx>
+    {
+        private readonly Action<TCtx, bool> _setCancel;
+        private readonly Action<string> _requestStop;
+        private readonly string _signalName;
+
+        public PosixSignalBridge(Action<TCtx, bool> setCancel, Action<string> requestStop, string signalName)
+        {
+            _setCancel = setCancel;
+            _requestStop = requestStop;
+            _signalName = signalName;
+        }
+
+        public void Handle(TCtx ctx)
+        {
+            _setCancel(ctx, true);
+            _requestStop(_signalName);
+        }
+    }
+
     private static List<IDisposable> RegisterPosixSignals(Action<string> requestStop)
     {
         var list = new List<IDisposable>();
@@ -2601,22 +2718,23 @@ public static class Program
                 ?? Type.GetType("System.Runtime.InteropServices.PosixSignalContext, System.Runtime");
             if (regType == null || sigEnum == null || ctxType == null) return list;
 
-            var createMethod = regType.GetMethod("Create", new[] { sigEnum, typeof(Action<>).MakeGenericType(ctxType) });
-            var cancelProp = ctxType.GetProperty("Cancel");
-            if (createMethod == null || cancelProp == null) return list;
+            var actionType = typeof(Action<>).MakeGenericType(ctxType);
+            var createMethod = regType.GetMethod("Create", new[] { sigEnum, actionType });
+            var cancelSetter = ctxType.GetProperty("Cancel")?.GetSetMethod();
+            if (createMethod == null || cancelSetter == null) return list;
+
+            var setCancelType = typeof(Action<,>).MakeGenericType(ctxType, typeof(bool));
+            var setCancelDel = Delegate.CreateDelegate(setCancelType, cancelSetter);
+            var bridgeType = typeof(PosixSignalBridge<>).MakeGenericType(ctxType);
+            var handleMethod = bridgeType.GetMethod("Handle");
+            if (handleMethod == null) return list;
 
             foreach (var name in new[] { "SIGTERM", "SIGINT" })
             {
                 object sigVal = Enum.Parse(sigEnum, name);
-                var param = System.Linq.Expressions.Expression.Parameter(ctxType, "ctx");
-                var setCancel = System.Linq.Expressions.Expression.Assign(
-                    System.Linq.Expressions.Expression.Property(param, cancelProp),
-                    System.Linq.Expressions.Expression.Constant(true));
-                var callStop = System.Linq.Expressions.Expression.Invoke(
-                    System.Linq.Expressions.Expression.Constant(requestStop),
-                    System.Linq.Expressions.Expression.Constant(name));
-                var body = System.Linq.Expressions.Expression.Block(setCancel, callStop);
-                var del = System.Linq.Expressions.Expression.Lambda(typeof(Action<>).MakeGenericType(ctxType), body, param).Compile();
+                object? bridge = Activator.CreateInstance(bridgeType, setCancelDel, requestStop, name);
+                if (bridge == null) continue;
+                var del = Delegate.CreateDelegate(actionType, bridge, handleMethod);
                 if (createMethod.Invoke(null, new[] { sigVal, del }) is IDisposable disp)
                     list.Add(disp);
             }

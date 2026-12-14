@@ -100,45 +100,6 @@ public static class NativeAvoc
         }
     }
 
-    private static bool CallLocked(string member, Func<IntPtr, bool> appendArgs, Func<IntPtr, bool> readReply)
-    {
-        for (int attempt = 0; attempt < 2; attempt++)
-        {
-            if (!EnsureOpenLocked()) return false;
-            IntPtr msg = IntPtr.Zero;
-            IntPtr reply = IntPtr.Zero;
-            try
-            {
-                if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
-                {
-                    ResetBusLocked();
-                    continue;
-                }
-                if (!appendArgs(msg))
-                    return false;
-                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
-                if (rc < 0 || reply == IntPtr.Zero)
-                {
-                    ResetBusLocked();
-                    continue;
-                }
-                return readReply(reply);
-            }
-            catch
-            {
-                _probeFailed = true;
-                ResetBusLocked();
-                return false;
-            }
-            finally
-            {
-                if (reply != IntPtr.Zero) sd_bus_message_unref(reply);
-                if (msg != IntPtr.Zero) sd_bus_message_unref(msg);
-            }
-        }
-        return false;
-    }
-
     private static bool TryReadIntOrUint(IntPtr r, out int value)
     {
         value = 0;
@@ -156,170 +117,279 @@ public static class NativeAvoc
         return false;
     }
 
+    private static bool TryReadValAndZeroRc(IntPtr reply, out int value)
+    {
+        value = -1;
+        if (!TryReadIntOrUint(reply, out int v)) return false;
+        if (sd_bus_message_read_i32(reply, (byte)'i', out int rc) <= 0 || rc != 0) return false;
+        value = v;
+        return true;
+    }
+
+    private static bool TryReadI32AndZeroRc(IntPtr reply, out int value)
+    {
+        value = 0;
+        if (sd_bus_message_read_i32(reply, (byte)'i', out int v) <= 0) return false;
+        if (sd_bus_message_read_i32(reply, (byte)'i', out int rc) <= 0 || rc != 0) return false;
+        value = v;
+        return true;
+    }
+
+    private static bool TryCallNoArgGetLocked(string member, bool strictI32, out int value)
+    {
+        value = strictI32 ? 0 : -1;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (!EnsureOpenLocked()) return false;
+            IntPtr msg = IntPtr.Zero;
+            IntPtr reply = IntPtr.Zero;
+            try
+            {
+                if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
+                {
+                    ResetBusLocked();
+                    continue;
+                }
+                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
+                if (rc < 0 || reply == IntPtr.Zero)
+                {
+                    ResetBusLocked();
+                    continue;
+                }
+                return strictI32 ? TryReadI32AndZeroRc(reply, out value) : TryReadValAndZeroRc(reply, out value);
+            }
+            catch
+            {
+                _probeFailed = true;
+                ResetBusLocked();
+                return false;
+            }
+            finally
+            {
+                if (reply != IntPtr.Zero) sd_bus_message_unref(reply);
+                if (msg != IntPtr.Zero) sd_bus_message_unref(msg);
+            }
+        }
+        return false;
+    }
+
+    private static bool TryCallU32GetLocked(string member, uint a0, bool singleI32Reply, out int value)
+    {
+        value = singleI32Reply ? 0 : -1;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (!EnsureOpenLocked()) return false;
+            IntPtr msg = IntPtr.Zero;
+            IntPtr reply = IntPtr.Zero;
+            try
+            {
+                if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
+                {
+                    ResetBusLocked();
+                    continue;
+                }
+                uint arg0 = a0;
+                if (sd_bus_message_append_u32(msg, (byte)'u', ref arg0) < 0) return false;
+                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
+                if (rc < 0 || reply == IntPtr.Zero)
+                {
+                    ResetBusLocked();
+                    continue;
+                }
+                return singleI32Reply
+                    ? sd_bus_message_read_i32(reply, (byte)'i', out value) > 0
+                    : TryReadValAndZeroRc(reply, out value);
+            }
+            catch
+            {
+                _probeFailed = true;
+                ResetBusLocked();
+                return false;
+            }
+            finally
+            {
+                if (reply != IntPtr.Zero) sd_bus_message_unref(reply);
+                if (msg != IntPtr.Zero) sd_bus_message_unref(msg);
+            }
+        }
+        return false;
+    }
+
+    private static bool TryCallU32U32GetLocked(string member, uint a0, uint a1, out int value)
+    {
+        value = -1;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (!EnsureOpenLocked()) return false;
+            IntPtr msg = IntPtr.Zero;
+            IntPtr reply = IntPtr.Zero;
+            try
+            {
+                if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
+                {
+                    ResetBusLocked();
+                    continue;
+                }
+                uint arg0 = a0, arg1 = a1;
+                if (sd_bus_message_append_u32(msg, (byte)'u', ref arg0) < 0 ||
+                    sd_bus_message_append_u32(msg, (byte)'u', ref arg1) < 0)
+                    return false;
+                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
+                if (rc < 0 || reply == IntPtr.Zero)
+                {
+                    ResetBusLocked();
+                    continue;
+                }
+                return TryReadValAndZeroRc(reply, out value);
+            }
+            catch
+            {
+                _probeFailed = true;
+                ResetBusLocked();
+                return false;
+            }
+            finally
+            {
+                if (reply != IntPtr.Zero) sd_bus_message_unref(reply);
+                if (msg != IntPtr.Zero) sd_bus_message_unref(msg);
+            }
+        }
+        return false;
+    }
+
+    private static bool TryCallSetU32U32Locked(string member, uint a0, uint a1)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (!EnsureOpenLocked()) return false;
+            IntPtr msg = IntPtr.Zero;
+            IntPtr reply = IntPtr.Zero;
+            try
+            {
+                if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
+                {
+                    ResetBusLocked();
+                    continue;
+                }
+                uint arg0 = a0, arg1 = a1;
+                if (sd_bus_message_append_u32(msg, (byte)'u', ref arg0) < 0 ||
+                    sd_bus_message_append_u32(msg, (byte)'u', ref arg1) < 0)
+                    return false;
+                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
+                if (rc < 0 || reply == IntPtr.Zero)
+                {
+                    ResetBusLocked();
+                    continue;
+                }
+                return sd_bus_message_read_i32(reply, (byte)'i', out int callRc) > 0 && callRc == 0;
+            }
+            catch
+            {
+                _probeFailed = true;
+                ResetBusLocked();
+                return false;
+            }
+            finally
+            {
+                if (reply != IntPtr.Zero) sd_bus_message_unref(reply);
+                if (msg != IntPtr.Zero) sd_bus_message_unref(msg);
+            }
+        }
+        return false;
+    }
+
+    private static bool TryCallSetI32Locked(string member, int a0, int a1, bool hasA2 = false, int a2 = 0)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (!EnsureOpenLocked()) return false;
+            IntPtr msg = IntPtr.Zero;
+            IntPtr reply = IntPtr.Zero;
+            try
+            {
+                if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
+                {
+                    ResetBusLocked();
+                    continue;
+                }
+                int arg0 = a0, arg1 = a1, arg2 = a2;
+                if (sd_bus_message_append_i32(msg, (byte)'i', ref arg0) < 0 ||
+                    sd_bus_message_append_i32(msg, (byte)'i', ref arg1) < 0 ||
+                    (hasA2 && sd_bus_message_append_i32(msg, (byte)'i', ref arg2) < 0))
+                    return false;
+                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
+                if (rc < 0 || reply == IntPtr.Zero)
+                {
+                    ResetBusLocked();
+                    continue;
+                }
+                return sd_bus_message_read_i32(reply, (byte)'i', out int callRc) > 0 && callRc == 0;
+            }
+            catch
+            {
+                _probeFailed = true;
+                ResetBusLocked();
+                return false;
+            }
+            finally
+            {
+                if (reply != IntPtr.Zero) sd_bus_message_unref(reply);
+                if (msg != IntPtr.Zero) sd_bus_message_unref(msg);
+            }
+        }
+        return false;
+    }
+
     public static bool TryGetSoundMode(uint saveType, out int value)
     {
-        int outVal = -1;
         value = -1;
         if (!Compat.IsLinux()) return false;
-        lock (_busLock)
-        {
-            bool ok = CallLocked(
-                "GetSoundMode",
-                m => { uint a0 = saveType; return sd_bus_message_append_u32(m, (byte)'u', ref a0) >= 0; },
-                r =>
-                {
-                    if (!TryReadIntOrUint(r, out int v)) return false;
-                    if (sd_bus_message_read_i32(r, (byte)'i', out int rc) <= 0) return false;
-                    if (rc != 0) return false;
-                    outVal = v;
-                    return true;
-                });
-            if (ok) value = outVal;
-            return ok;
-        }
+        lock (_busLock) return TryCallU32GetLocked("GetSoundMode", saveType, singleI32Reply: false, out value);
     }
 
     public static bool TryGetAutoVolume(uint saveType, out int value)
     {
-        int outVal = -1;
         value = -1;
         if (!Compat.IsLinux()) return false;
-        lock (_busLock)
-        {
-            bool ok = CallLocked(
-                "GetAutoVolume",
-                m => { uint a0 = saveType; return sd_bus_message_append_u32(m, (byte)'u', ref a0) >= 0; },
-                r =>
-                {
-                    if (!TryReadIntOrUint(r, out int v)) return false;
-                    if (sd_bus_message_read_i32(r, (byte)'i', out int rc) <= 0) return false;
-                    if (rc != 0) return false;
-                    outVal = v;
-                    return true;
-                });
-            if (ok) value = outVal;
-            return ok;
-        }
+        lock (_busLock) return TryCallU32GetLocked("GetAutoVolume", saveType, singleI32Reply: false, out value);
     }
 
     public static bool TryGetAiAudioSceneBased(out int value)
     {
-        int outVal = -1;
         value = -1;
         if (!Compat.IsLinux()) return false;
-        lock (_busLock)
-        {
-            bool ok = CallLocked(
-                "GetAiAudioSceneBased",
-                _ => true,
-                r =>
-                {
-                    if (!TryReadIntOrUint(r, out int v)) return false;
-                    if (sd_bus_message_read_i32(r, (byte)'i', out int rc) <= 0) return false;
-                    if (rc != 0) return false;
-                    outVal = v;
-                    return true;
-                });
-            if (ok) value = outVal;
-            return ok;
-        }
+        lock (_busLock) return TryCallNoArgGetLocked("GetAiAudioSceneBased", strictI32: false, out value);
     }
 
     public static bool TryGet7bandEqualizer(uint band, uint saveType, out int value)
     {
-        int outVal = -1;
         value = -1;
         if (!Compat.IsLinux()) return false;
-        lock (_busLock)
-        {
-            bool ok = CallLocked(
-                "Get7bandEqualizer",
-                m =>
-                {
-                    uint a0 = band, a1 = saveType;
-                    return sd_bus_message_append_u32(m, (byte)'u', ref a0) >= 0 &&
-                           sd_bus_message_append_u32(m, (byte)'u', ref a1) >= 0;
-                },
-                r =>
-                {
-                    if (!TryReadIntOrUint(r, out int v)) return false;
-                    if (sd_bus_message_read_i32(r, (byte)'i', out int rc) <= 0) return false;
-                    if (rc != 0) return false;
-                    outVal = v;
-                    return true;
-                });
-            if (ok) value = outVal;
-            return ok;
-        }
+        lock (_busLock) return TryCallU32U32GetLocked("Get7bandEqualizer", band, saveType, out value);
     }
 
     public static bool TrySetSoundMode(uint mode, uint saveType)
     {
         if (!Compat.IsLinux()) return false;
-        lock (_busLock)
-        {
-            return CallLocked(
-                "SetSoundMode",
-                m =>
-                {
-                    uint a0 = mode, a1 = saveType;
-                    return sd_bus_message_append_u32(m, (byte)'u', ref a0) >= 0 &&
-                           sd_bus_message_append_u32(m, (byte)'u', ref a1) >= 0;
-                },
-                r => sd_bus_message_read_i32(r, (byte)'i', out int rc) > 0 && rc == 0);
-        }
+        lock (_busLock) return TryCallSetU32U32Locked("SetSoundMode", mode, saveType);
     }
 
     public static bool TrySetAutoVolume(uint av, uint saveType)
     {
         if (!Compat.IsLinux()) return false;
-        lock (_busLock)
-        {
-            return CallLocked(
-                "SetAutoVolume",
-                m =>
-                {
-                    uint a0 = av, a1 = saveType;
-                    return sd_bus_message_append_u32(m, (byte)'u', ref a0) >= 0 &&
-                           sd_bus_message_append_u32(m, (byte)'u', ref a1) >= 0;
-                },
-                r => sd_bus_message_read_i32(r, (byte)'i', out int rc) > 0 && rc == 0);
-        }
+        lock (_busLock) return TryCallSetU32U32Locked("SetAutoVolume", av, saveType);
     }
 
     public static bool TrySetAiAudioSceneBased(int ai, int saveType)
     {
         if (!Compat.IsLinux()) return false;
-        lock (_busLock)
-        {
-            return CallLocked(
-                "SetAiAudioSceneBased",
-                m =>
-                {
-                    int a0 = ai, a1 = saveType;
-                    return sd_bus_message_append_i32(m, (byte)'i', ref a0) >= 0 &&
-                           sd_bus_message_append_i32(m, (byte)'i', ref a1) >= 0;
-                },
-                r => sd_bus_message_read_i32(r, (byte)'i', out int rc) > 0 && rc == 0);
-        }
+        lock (_busLock) return TryCallSetI32Locked("SetAiAudioSceneBased", ai, saveType);
     }
 
     public static bool TrySet7bandEqualizer(int band, int value, int saveType)
     {
         if (!Compat.IsLinux()) return false;
-        lock (_busLock)
-        {
-            return CallLocked(
-                "Set7bandEqualizer",
-                m =>
-                {
-                    int a0 = band, a1 = value, a2 = saveType;
-                    return sd_bus_message_append_i32(m, (byte)'i', ref a0) >= 0 &&
-                           sd_bus_message_append_i32(m, (byte)'i', ref a1) >= 0 &&
-                           sd_bus_message_append_i32(m, (byte)'i', ref a2) >= 0;
-                },
-                r => sd_bus_message_read_i32(r, (byte)'i', out int rc) > 0 && rc == 0);
-        }
+        lock (_busLock) return TryCallSetI32Locked("Set7bandEqualizer", band, value, hasA2: true, a2: saveType);
     }
 
     // #63: Probe supported SoundMode (returns 1 for supported, 2 for unsupported)
@@ -327,18 +397,9 @@ public static class NativeAvoc
     {
         supported = false;
         if (!Compat.IsLinux()) return false;
-        int res = 0;
         lock (_busLock)
         {
-            bool ok = CallLocked(
-                "CheckSoundModeByMode",
-                m =>
-                {
-                    uint a0 = mode;
-                    return sd_bus_message_append_u32(m, (byte)'u', ref a0) >= 0;
-                },
-                r => sd_bus_message_read_i32(r, (byte)'i', out res) > 0);
-            if (!ok) return false;
+            if (!TryCallU32GetLocked("CheckSoundModeByMode", mode, singleI32Reply: true, out int res)) return false;
             supported = res == 1;
             return true;
         }
@@ -349,16 +410,9 @@ public static class NativeAvoc
     {
         enabled = false;
         if (!Compat.IsLinux()) return false;
-        int val = 0, rc = -1;
         lock (_busLock)
         {
-            bool ok = CallLocked(
-                "GetEarcEnable",
-                _ => true,
-                r => sd_bus_message_read_i32(r, (byte)'i', out val) > 0 &&
-                     sd_bus_message_read_i32(r, (byte)'i', out rc) > 0 &&
-                     rc == 0);
-            if (!ok) return false;
+            if (!TryCallNoArgGetLocked("GetEarcEnable", strictI32: true, out int val)) return false;
             enabled = val != 0;
             return true;
         }
@@ -369,40 +423,22 @@ public static class NativeAvoc
     {
         format = 0;
         if (!Compat.IsLinux()) return false;
-        int val = 0, rc = -1;
-        lock (_busLock)
-        {
-            bool ok = CallLocked(
-                "GetNordigUserDigitalAudioOutputFormat",
-                _ => true,
-                r => sd_bus_message_read_i32(r, (byte)'i', out val) > 0 &&
-                     sd_bus_message_read_i32(r, (byte)'i', out rc) > 0 &&
-                     rc == 0);
-            if (!ok) return false;
-            format = val;
-            return true;
-        }
+        lock (_busLock) return TryCallNoArgGetLocked("GetNordigUserDigitalAudioOutputFormat", strictI32: true, out format);
     }
+
+    private static readonly string[] GameModeMethods = { "GetRealGameMode", "GetGameMode", "GetCloudGameMode" };
 
     // #80: Game Mode detection (GetRealGameMode / GetGameMode / GetCloudGameMode)
     public static bool TryGetGameMode(out bool gameModeActive)
     {
         gameModeActive = false;
         if (!Compat.IsLinux()) return false;
-        string[] methods = { "GetRealGameMode", "GetGameMode", "GetCloudGameMode" };
         bool anyOk = false;
         lock (_busLock)
         {
-            foreach (var method in methods)
+            for (int i = 0; i < GameModeMethods.Length; i++)
             {
-                int val = 0, rc = -1;
-                bool ok = CallLocked(
-                    method,
-                    _ => true,
-                    r => sd_bus_message_read_i32(r, (byte)'i', out val) > 0 &&
-                         sd_bus_message_read_i32(r, (byte)'i', out rc) > 0 &&
-                         rc == 0);
-                if (ok)
+                if (TryCallNoArgGetLocked(GameModeMethods[i], strictI32: true, out int val))
                 {
                     anyOk = true;
                     if (val == 1) { gameModeActive = true; return true; }
