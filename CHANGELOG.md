@@ -2,6 +2,17 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.0-beta.3] - 2026-12-14
+
+### Changed
+- **56% Lower TrueHD Audio-Thread CPU (`audiobuffersplit` Coalescing)**: Prepended GStreamer's built-in `audiobuffersplit` (`20 ms` frames, 24-bit bit-exact across 2.0/5.1/7.1 48/96 kHz) inside `muse-server`'s audio bin when available, cutting real-time TrueHD playback CPU from `50.4%` to `22.0%` (-80% kernel time, 19× fewer voluntary context switches) and eliminating mid-movie audio stutter on high-bitrate remuxes.
+- **Event-Driven Helper, Zero-LOH Inspection & Leaner Footprint**: Switched speaker-selection detection to direct `libvconf.so.0` (`vconf_get_int`, avoiding 71 transitive libraries and 3 GLib/GDBus threads), moved ALSA and `inotify` monitors to `eventfd`-backed infinite `poll()`, parked `mmpcm-watch` once patched, inlined fast native output probes (eliminating 3 `.NET ThreadPool` threads), replaced `/proc` directory scans with zero-alloc `libc` `opendir`/`readdir64`/`readlinkat`/`faccessat`, streamed `libavcodec`/ELF symbol lookups without LOH spikes or `dlopen`, removed `System.Linq.Expressions` signal compilation, enabled `System.GC.ConserveMemory` + `System.Runtime.TieredCompilation=false`, and cached `TvDspGuardSnapshot`, `EffectiveDspPlan`, and Shard mount-status reads (cutting helper threads `13 → 8`, steady-state helper CPU `~8×` to `0.13%`, and background `alsa-events`/`mmpcm-watch` idle wakeups to `0/s`).
+- **Unity-Gain Limiter Bypass & Safe Ring-Buffer Cap**: Bypassed `rglimiter` when both base gain and dialog boost are `0 dB` (saving ~2.75% audio-thread CPU on unity streams) and wired `DeviceCapabilities.ComputeSafeRingBufferBytes()` directly into HDR generation for memory-constrained TVs.
+- **Visibility-Aware Web UI Polling**: Paused 3-second Web UI polling while the tab is hidden (`document.hidden`) and refreshed immediately on return.
+
+### Fixed
+- **Live `swChannels` Detection & 4 Hz `/proc/<musePid>/mem` Contention**: Fixed `Code3BHelper` initial probe generation (`movs r2, #1`) so active-track `CodeProbe` populates `*swChPtr` on buffer #1 without multi-track clobbering, restoring live `swChannels` reporting in `status.json` / Web UI and ending continuous 4 Hz `/proc/<musePid>/mem` `mmap_lock` reads during playback.
+
 ## [1.5.0-beta.2] - 2026-12-10
 
 ### Fixed
