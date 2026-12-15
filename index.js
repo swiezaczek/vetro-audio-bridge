@@ -10,7 +10,7 @@ var wrtProfile = require('./wrt-profile.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '1.5.1-beta';
+var VERSION = '1.5.2-beta';
 var MAX_BODY = 16384;
 var STOP_BUDGET_MS = 9000;
 var PARENT_GRACE_SEC = 45;
@@ -343,6 +343,7 @@ module.exports = function (ctx) {
             nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
             nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
             helper: lastHelperStatus.helper,
+            lastVerify: tryReadLastVerify(),
             httpRouting: lastHttpStatus,
             wrt: lastWrtStatus,
             lastError: lastError,
@@ -518,6 +519,10 @@ module.exports = function (ctx) {
             running = true;
             lastError = null;
             log('starting Lossless Audio Bridge v' + VERSION);
+            var prevVerify = tryReadLastVerify();
+            if (prevVerify && typeof prevVerify.allRxpStock === 'boolean') {
+                log('last stock verify (' + (prevVerify.source || 'prev') + ' @ ' + (prevVerify.timestamp || '?') + '): ok=' + prevVerify.ok + ' diskFw=' + prevVerify.firmwareDiskOk + ' allRxpStock=' + prevVerify.allRxpStock + ' pid=' + (prevVerify.musePid || 0));
+            }
             return bootRuntime().catch(function (err) {
                 // Never leave an unhandled rejection when Vetro starts plugins before root agent connects;
                 // onAgent(true) will bring the watcher up as soon as the agent connects.
@@ -591,7 +596,13 @@ module.exports = function (ctx) {
                 return helper.stopAndCleanup();
             }).then(function (rr) {
                 lastHelperStatus = { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: { state: 'restored-stock' } };
-                log('stopped cleanly: ' + JSON.stringify(rr || {}));
+                var stopSummary = rr && typeof rr === 'object' ? {
+                    ok: rr.ok,
+                    message: rr.message,
+                    verifyOk: rr.verify ? rr.verify.ok : undefined,
+                    allRxpStock: rr.verify ? rr.verify.allRxpStock : undefined
+                } : {};
+                log('stopped cleanly: ' + JSON.stringify(stopSummary));
             }, function (err) {
                 lastError = String(err && err.message || err);
                 log('stop error: ' + lastError);
@@ -630,6 +641,22 @@ module.exports = function (ctx) {
                 if (raw) {
                     var parsed = JSON.parse(raw);
                     if (parsed && typeof parsed === 'object') return parsed;
+                }
+            }
+        } catch (e) {}
+        return null;
+    }
+
+    function tryReadLastVerify() {
+        var verifyPath = ctx.lastVerifyPath || helperLib.LAST_VERIFY_PATH;
+        try {
+            if (verifyPath && fs.existsSync(verifyPath)) {
+                var raw = fs.readFileSync(verifyPath, 'utf8');
+                if (raw) {
+                    var parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.allRxpStock === 'boolean') {
+                        return parsed;
+                    }
                 }
             }
         } catch (e) {}
@@ -720,6 +747,7 @@ module.exports = function (ctx) {
             running: running,
             state: h.state || lastHelperStatus.unitState || (running ? 'starting' : 'stopped'),
             musePid: h.musePid || 0,
+            mmpcmPatched: Boolean(h.mmpcmPatched),
             output: h.output || 'unknown',
             activePath: h.activePath || (h.mmpcmActive ? 'sw-mmpcmsink' : 'idle'),
             dec0Locked: Boolean(h.dec0Locked),
@@ -748,6 +776,7 @@ module.exports = function (ctx) {
             mchPcmOutCh: h.mchPcmOutCh || 'n/a',
             firmwareProfile: h.firmwareProfile || '',
             discoveryMode: h.discoveryMode || '',
+            lastVerify: tryReadLastVerify(),
             httpRouting: lastHttpStatus,
             wrtMounted: Boolean(lastWrtStatus.mounted),
             nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),

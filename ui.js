@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '1.5.1-beta').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '1.5.2-beta').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -63,6 +63,7 @@ function renderPage(version) {
         '    <div class="row"><span class="lbl">Active Sound Processing</span><span id="stDsp">-</span></div>\n' +
         '    <div class="row"><span class="lbl">HTTP WebApp Routing</span><span id="stHttp">-</span></div>\n' +
         '    <div class="row"><span class="lbl">WRT 28.1.0 Profile Hook</span><span id="stWrt">-</span></div>\n' +
+        '    <div class="row"><span class="lbl">Last Stock Verify</span><span id="stVerify" class="chip">-</span></div>\n' +
         '    <div class="actions">\n' +
         '      <button id="btnRefresh">Refresh</button>\n' +
         '      <button id="btnVerify">Verify Integrity</button>\n' +
@@ -275,6 +276,21 @@ function renderPage(version) {
         '    $("stHttp").textContent=httpTxt;\n' +
         '    var w=d.wrt||{};\n' +
         '    $("stWrt").textContent=w.mounted?"Active (RAM CDP)":(w.isStock?"Off (Stock)":"Off");\n' +
+        '    var vEl=$("stVerify");\n' +
+        '    if(vEl){\n' +
+        '      var lv=d.lastVerify;\n' +
+        '      if(lv&&typeof lv.allRxpStock==="boolean"){\n' +
+        '        var vSrc=lv.source?String(lv.source):"verify";\n' +
+        '        var vPid=lv.musePid?(" · pid "+lv.musePid):"";\n' +
+        '        vEl.textContent=(lv.ok?"OK":"FAIL")+" · "+vSrc+vPid;\n' +
+        '        vEl.className="chip "+(lv.ok?"ok":"err");\n' +
+        '        vEl.title=(lv.timestamp?String(lv.timestamp):"")+(lv.firmwareDetail?(" · "+lv.firmwareDetail):"");\n' +
+        '      }else{\n' +
+        '        vEl.textContent="-";\n' +
+        '        vEl.className="chip";\n' +
+        '        vEl.title="";\n' +
+        '      }\n' +
+        '    }\n' +
         '    if(!preserveForm){\n' +
         '      $("cfgEnabled").checked=c.enabled!==false;\n' +
         '      $("cfgAc3Boost").checked=c.ac3DialogBoost!==false;\n' +
@@ -390,11 +406,11 @@ function renderPage(version) {
         '  });\n' +
         '  $("btnVerify").addEventListener("click",function(){\n' +
         '    setMsg("Verifying disk & r-xp integrity...");\n' +
-        '    req("verify",{method:"POST"}).then(function(r){setMsg(r.message?("Verify: "+r.message):("Verify: ok="+r.ok+" diskFw="+r.firmwareDiskOk+" allRxpStock="+r.allRxpStock));}).catch(function(e){setMsg("Verify error: "+e.message);});\n' +
+        '    req("verify",{method:"POST"}).then(function(r){setMsg(r.message?("Verify: "+r.message):("Verify: ok="+r.ok+" diskFw="+r.firmwareDiskOk+" allRxpStock="+r.allRxpStock));return refresh(true,false);}).catch(function(e){setMsg("Verify error: "+e.message);});\n' +
         '  });\n' +
         '  $("btnRestore").addEventListener("click",function(){\n' +
         '    setMsg("Restoring stock...");\n' +
-        '    req("restore",{method:"POST"}).then(function(r){dirty=false;setMsg("Restored: "+(r.message||r.ok));return refresh(true,false);}).catch(function(e){setMsg("Restore error: "+e.message);});\n' +
+        '    req("restore",{method:"POST"}).then(function(r){dirty=false;var vInfo=(r&&typeof r.allRxpStock==="boolean")?(" (verify ok="+r.verifyOk+", stock="+r.allRxpStock+")"):"";setMsg("Restored: "+((r&&r.message)||(r&&r.ok))+vInfo);return refresh(true,false);}).catch(function(e){setMsg("Restore error: "+e.message);});\n' +
         '  });\n' +
         '  function diagUrlFor(suffix){\n' +
         '    var href=(typeof window!=="undefined"&&window.location&&window.location.href)?String(window.location.href):"";\n' +

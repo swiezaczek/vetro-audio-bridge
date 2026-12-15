@@ -1600,11 +1600,50 @@ public static class Program
         Assert(SemanticPatcher.TryMapRwVAddrToRuntimeAddr(relroMaps, "libmmfplayer.so", relroSegs, 0x14c430u, 4u, out uint relroSwCh) && relroSwCh == 0xae0e5430u,
             $"Full RELRO split PT_LOAD[rw] must map swCh vaddr 0x14c430 -> 0xae0e5430 (got 0x{relroSwCh:x})");
 
+        // 11. VerifyStockReport serialization, atomic PersistVerifyStockReport round-trip & .NET 6+ PosixSignalRegistration resolution
+        if (Environment.Version.Major >= 6)
+        {
+            var psr = ResolvePosixSignalTypes();
+            Assert(psr.RegType != null && psr.SigEnum != null && psr.CtxType != null,
+                "PosixSignalRegistration reflection must resolve on .NET 6+ (System.Runtime.InteropServices / System.Private.CoreLib)");
+        }
+        string tmpVerifyPath = Path.Combine(Path.GetTempPath(), $"vab-verify-test-{Compat.ProcessId}-{DateTime.UtcNow.Ticks}.json");
+        try
+        {
+            var sampleReport = new VerifyStockReport(
+                Ok: true,
+                MusePid: 4242,
+                FirmwareDiskOk: true,
+                FirmwareDetail: "s95h-tizen9:verified-baseline",
+                AllRxpStock: true,
+                MappedCount: 1,
+                Entries: new List<RxpVerifyEntry> { new RxpVerifyEntry("/usr/lib/libmmfplayer.so.0.0.0[r-xp@0x0]", 1024, "aaa", "aaa", true) },
+                Source: "watcher-stop",
+                Timestamp: "2026-12-15T12:00:00.0000000Z");
+            Assert(PersistVerifyStockReport(sampleReport, tmpVerifyPath), "PersistVerifyStockReport must succeed on explicit path");
+            string rawVerify = File.ReadAllText(tmpVerifyPath).Trim();
+            using var verifyDoc = JsonDocument.Parse(rawVerify);
+            var vr = verifyDoc.RootElement;
+            Assert(vr.GetProperty("ok").GetBoolean(), "VerifyStockReport ok");
+            Assert(vr.GetProperty("musePid").GetInt32() == 4242, "VerifyStockReport musePid");
+            Assert(vr.GetProperty("firmwareDiskOk").GetBoolean(), "VerifyStockReport firmwareDiskOk");
+            Assert(vr.GetProperty("allRxpStock").GetBoolean(), "VerifyStockReport allRxpStock");
+            Assert(vr.GetProperty("mappedCount").GetInt32() == 1, "VerifyStockReport mappedCount");
+            Assert(vr.GetProperty("source").GetString() == "watcher-stop", "VerifyStockReport source");
+            Assert(vr.GetProperty("timestamp").GetString() == "2026-12-15T12:00:00.0000000Z", "VerifyStockReport timestamp");
+            Assert(!File.Exists($"{tmpVerifyPath}.{Compat.ProcessId}.tmp"), "PersistVerifyStockReport must not leave per-PID .tmp behind");
+        }
+        finally
+        {
+            try { if (File.Exists(tmpVerifyPath)) File.Delete(tmpVerifyPath); } catch { }
+            try { if (File.Exists($"{tmpVerifyPath}.{Compat.ProcessId}.tmp")) File.Delete($"{tmpVerifyPath}.{Compat.ProcessId}.tmp"); } catch { }
+        }
+
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             ok = true,
             selfTest = "PASS",
-            version = "1.5.1-beta",
+            version = "1.5.2-beta",
             patches = patches.Count,
             regionBytes = Trampoline.REGION_LEN,
             hdrBytes = Trampoline.HDR_LEN,
@@ -1675,11 +1714,71 @@ public static class Program
         return plan.Ok ? 0 : 1;
     }
 
+    internal const string LAST_VERIFY_PATH = "/tmp/vetro-audio-bridge-last-verify.json";
+
+    internal sealed record VerifyStockReport(
+        bool Ok,
+        int MusePid,
+        bool FirmwareDiskOk,
+        string FirmwareDetail,
+        bool AllRxpStock,
+        int MappedCount,
+        List<RxpVerifyEntry> Entries,
+        string Source,
+        string Timestamp);
+
+    internal static VerifyStockReport BuildVerifyStockReport(int pid, string source)
+    {
+        if (pid > 1 && Compat.IsLinux() && !MusePatcher.IsLiveMuseServer(pid))
+            pid = MusePatcher.FindMuseServerPid();
+        var fw = MusePatcher.VerifyFirmwareDiskBaselines(pid);
+        var entries = pid > 1 ? MusePatcher.VerifyStockRxp(pid) : new List<RxpVerifyEntry>();
+        bool hasMmf = entries.Any(e => e.Library.Contains("libmmfplayer.so", StringComparison.Ordinal));
+        bool allMatch = pid <= 1 || (hasMmf && entries.All(e => e.Match));
+        return new VerifyStockReport(
+            Ok: fw.Ok && allMatch,
+            MusePid: pid,
+            FirmwareDiskOk: fw.Ok,
+            FirmwareDetail: fw.Detail,
+            AllRxpStock: allMatch,
+            MappedCount: entries.Count,
+            Entries: entries,
+            Source: source,
+            Timestamp: DateTime.UtcNow.ToString("o"));
+    }
+
+    internal static bool PersistVerifyStockReport(VerifyStockReport report, string? path = null)
+    {
+        string target = path ?? LAST_VERIFY_PATH;
+        if (path == null && !Compat.IsLinux()) return false;
+        string tmp = $"{target}.{Compat.ProcessId}.tmp";
+        try
+        {
+            string json = JsonSerializer.Serialize(report, JsonOpts) + "\n";
+            File.WriteAllText(tmp, json);
+            SetWorldReadableSmackFloor(tmp);
+            File.Move(tmp, target, true);
+            return true;
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            return false;
+        }
+    }
+
     private static int RunRestoreOnly()
     {
         int pid = MusePatcher.FindMuseServerPid();
         var res = MusePatcher.RestoreToStock(pid);
         bool tvDspRestored = TvDspGuard.RestoreUnconditional();
+        VerifyStockReport? verify = null;
+        try
+        {
+            verify = BuildVerifyStockReport(pid, "restore-only");
+            PersistVerifyStockReport(verify);
+        }
+        catch { }
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             ok = res.Ok && tvDspRestored,
@@ -1687,6 +1786,9 @@ public static class Program
             restored = res.RestoredCount,
             total = res.TotalCount,
             tvDspRestored,
+            verifyOk = verify?.Ok,
+            firmwareDiskOk = verify?.FirmwareDiskOk,
+            allRxpStock = verify?.AllRxpStock,
             message = res.Message
         }, JsonOpts));
         return (res.Ok && tvDspRestored) ? 0 : 1;
@@ -1695,21 +1797,10 @@ public static class Program
     private static int RunVerifyStock()
     {
         int pid = MusePatcher.FindMuseServerPid();
-        var fw = MusePatcher.VerifyFirmwareDiskBaselines(pid);
-        var entries = pid > 1 ? MusePatcher.VerifyStockRxp(pid) : new List<RxpVerifyEntry>();
-        bool hasMmf = entries.Any(e => e.Library.Contains("libmmfplayer.so", StringComparison.Ordinal));
-        bool allMatch = pid <= 1 || (hasMmf && entries.All(e => e.Match));
-        Console.WriteLine(JsonSerializer.Serialize(new
-        {
-            ok = fw.Ok && allMatch,
-            musePid = pid,
-            firmwareDiskOk = fw.Ok,
-            firmwareDetail = fw.Detail,
-            allRxpStock = allMatch,
-            mappedCount = entries.Count,
-            entries
-        }, JsonOpts));
-        return (fw.Ok && allMatch) ? 0 : 1;
+        var report = BuildVerifyStockReport(pid, "verify-stock");
+        PersistVerifyStockReport(report);
+        Console.WriteLine(JsonSerializer.Serialize(report, JsonOpts));
+        return report.Ok ? 0 : 1;
     }
 
     private static int RunBenchNative(string[] args)
@@ -2850,7 +2941,17 @@ public static class Program
                 lock (stateLock) { state = "stopped"; }
             }
             bool dspRestored = TvDspGuard.RestoreUnconditional();
-            if (restoreOk && dspRestored)
+            VerifyStockReport? stopVerify = null;
+            try
+            {
+                int verifyPid = targetPid > 1 ? targetPid : MusePatcher.FindMuseServerPid();
+                stopVerify = BuildVerifyStockReport(verifyPid, "watcher-stop");
+                PersistVerifyStockReport(stopVerify);
+                Console.WriteLine($"[audio-bridge] post-stop verify pid={stopVerify.MusePid}: ok={stopVerify.Ok} diskFw={stopVerify.FirmwareDiskOk} allRxpStock={stopVerify.AllRxpStock}");
+            }
+            catch { }
+            bool verifyClean = !shouldRestore || (stopVerify != null && stopVerify.AllRxpStock);
+            if (restoreOk && dspRestored && verifyClean)
             {
                 try { File.WriteAllText(CLEAN_STOP_SENTINEL, "ok\n"); } catch { }
             }
@@ -2897,17 +2998,26 @@ public static class Program
         }
     }
 
+    private static (Type? RegType, Type? SigEnum, Type? CtxType) ResolvePosixSignalTypes()
+    {
+        static Type? Find(string fullName) =>
+            Type.GetType($"{fullName}, System.Runtime.InteropServices")
+            ?? Type.GetType($"{fullName}, System.Private.CoreLib")
+            ?? Type.GetType($"{fullName}, System.Runtime.InteropServices.RuntimeInformation")
+            ?? Type.GetType($"{fullName}, System.Runtime");
+
+        return (
+            Find("System.Runtime.InteropServices.PosixSignalRegistration"),
+            Find("System.Runtime.InteropServices.PosixSignal"),
+            Find("System.Runtime.InteropServices.PosixSignalContext"));
+    }
+
     private static List<IDisposable> RegisterPosixSignals(Action<string> requestStop)
     {
         var list = new List<IDisposable>();
         try
         {
-            var regType = Type.GetType("System.Runtime.InteropServices.PosixSignalRegistration, System.Runtime.InteropServices.RuntimeInformation")
-                ?? Type.GetType("System.Runtime.InteropServices.PosixSignalRegistration, System.Runtime");
-            var sigEnum = Type.GetType("System.Runtime.InteropServices.PosixSignal, System.Runtime.InteropServices.RuntimeInformation")
-                ?? Type.GetType("System.Runtime.InteropServices.PosixSignal, System.Runtime");
-            var ctxType = Type.GetType("System.Runtime.InteropServices.PosixSignalContext, System.Runtime.InteropServices.RuntimeInformation")
-                ?? Type.GetType("System.Runtime.InteropServices.PosixSignalContext, System.Runtime");
+            var (regType, sigEnum, ctxType) = ResolvePosixSignalTypes();
             if (regType == null || sigEnum == null || ctxType == null) return list;
 
             var actionType = typeof(Action<>).MakeGenericType(ctxType);

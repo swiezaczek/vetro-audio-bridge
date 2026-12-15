@@ -177,6 +177,20 @@ public static unsafe class MusePatcher
 
     public sealed record RxpMapping(uint Start, uint End, uint FileOffset, string Path);
 
+    public static bool IsLiveMuseServer(int pid)
+    {
+        if (pid <= 1) return false;
+        try
+        {
+            string comm = File.ReadAllText($"/proc/{pid}/comm").Trim();
+            return comm == "muse-server" && !IsProcessState(pid, 'Z') && !IsProcessState(pid, 'X');
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static int FindMuseServerPid()
     {
         try
@@ -185,12 +199,7 @@ public static unsafe class MusePatcher
             {
                 string name = Path.GetFileName(dir);
                 if (!int.TryParse(name, out int pid) || pid <= 1) continue;
-                try
-                {
-                    string comm = File.ReadAllText(Path.Combine(dir, "comm")).Trim();
-                    if (comm == "muse-server" && !IsProcessState(pid, 'Z')) return pid;
-                }
-                catch { }
+                if (IsLiveMuseServer(pid)) return pid;
             }
         }
         catch { }

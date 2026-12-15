@@ -2,6 +2,16 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.2-beta] - 2026-12-15
+
+### Added
+- **Automatic Post-Stop Stock Verification & RAM Receipt (`/tmp/vetro-audio-bridge-last-verify.json`)**: Automatically verifies `muse-server` `r-xp` segments and on-disk firmware baselines right after restoring stock bytes on watcher teardown (`watcher-stop`) and `--restore-only` (`restore-only`), persisting a SMACK-readable RAM-only JSON receipt that stays inspectable via `cat` even after disabling the Vetro shard, is logged by `stopAndCleanup()` / next `start()`, and is surfaced in the Web UI (**Last Stock Verify** chip) and `Restore Stock Now` feedback.
+
+### Fixed
+- **Fast Clean `SIGTERM` Watcher Teardown on `.NET 6/8/10+`**: Fixed `RegisterPosixSignals()` reflection lookup to resolve `PosixSignalRegistration` from `System.Runtime.InteropServices` / `System.Private.CoreLib` (previously returned `null` on `.NET 6+`, forcing a 6 s `ProcessExit` timeout + fallback `ExecStopPost --restore-only`), cutting shard disable/teardown to a fast clean `watcher-stop` cycle.
+- **Top-Level `mmpcmPatched` in Vetro Plugin Status**: Exposed `mmpcmPatched` (and `lastVerify`) in `GET /plugins/audio-bridge` summary output alongside `status.json`.
+- **Teardown Verification Safety**: Gated `/tmp/vab.ok` (`CLEAN_STOP_SENTINEL`) on post-stop `allRxpStock` verification when patches were active so `ExecStopPost` still runs `--restore-only` if verification fails, consumed `/tmp/vab.ok` in `stopUnitOnly()` after `ExecStopPost` finishes, validated live non-zombie `muse-server` PIDs before verifying, and enforced source + timestamp checks when reading post-stop receipts.
+
 ## [1.5.1-beta] - 2026-12-15
 
 ### Added

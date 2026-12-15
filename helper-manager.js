@@ -9,6 +9,7 @@ var DLL_PATH = WORK_DIR + '/audio-bridge.dll';
 var RUNTIME_CFG_PATH = WORK_DIR + '/audio-bridge.runtimeconfig.json';
 var HELPER_CFG_PATH = WORK_DIR + '/config.json';
 var STATUS_PATH = WORK_DIR + '/status.json';
+var LAST_VERIFY_PATH = '/tmp/vetro-audio-bridge-last-verify.json';
 var PARENT_PID_PATH = WORK_DIR + '/parent.pid';
 var DEFAULT_PARENT_GRACE_SEC = 45;
 var UNIT_NAME = 'vetro-audio-bridge';
@@ -193,7 +194,7 @@ function createHelperManager(opts) {
             'case "$st" in inactive*|failed*|unknown*) break ;; esac; ' +
             '(sleep 0.2 2>/dev/null || sleep 1); i=$((i+1)); done; ' +
             'systemctl reset-failed ' + UNIT_NAME + '.service >/dev/null 2>&1 || true; ' +
-            'cs=0; [ -f /tmp/vab.ok ] && cs=1; ' +
+            'cs=0; if [ -f /tmp/vab.ok ]; then cs=1; rm -f /tmp/vab.ok; fi; ' +
             'echo "UNIT_STOPPED=$st CLEAN_STOP=$cs"';
         return execChecked(cmd, 12000, 'stopUnitOnly').then(function (r) {
             var out = String((r && r.stdout) || '');
@@ -296,13 +297,30 @@ function createHelperManager(opts) {
     }
 
     function stopAndCleanup() {
+        var stopStartedMs = Date.now();
         return stopUnitOnly().catch(function () { return { cleanStopped: false }; }).then(function (stopRes) {
             if (stopRes && stopRes.cleanStopped) {
                 return { ok: true, message: 'clean-stopped-by-watcher' };
             }
             return restoreNow().catch(function () { return { ok: false }; });
         }).then(function (restoreRes) {
-            return execFn('rm -rf ' + WORK_DIR + ' /tmp/vab.ok', 4000).catch(function () {}).then(function () {
+            if (typeof execFn !== 'function') {
+                return restoreRes;
+            }
+            var cleanCmd = 'rm -rf ' + WORK_DIR + ' /tmp/vab.ok; ' +
+                'if [ -f ' + LAST_VERIFY_PATH + ' ]; then cat ' + LAST_VERIFY_PATH + '; fi';
+            return execFn(cleanCmd, 4000).catch(function () { return null; }).then(function (cr) {
+                var parsedVerify = parseJsonLine(cr && cr.stdout);
+                if (parsedVerify && typeof parsedVerify.allRxpStock === 'boolean' &&
+                    (parsedVerify.source === 'watcher-stop' || parsedVerify.source === 'restore-only')) {
+                    var tsMs = parsedVerify.timestamp ? Date.parse(parsedVerify.timestamp) : NaN;
+                    if (!isNaN(tsMs) && tsMs >= stopStartedMs - 5000) {
+                        restoreRes.verify = parsedVerify;
+                        log('post-stop verify (' + parsedVerify.source + '): ok=' + parsedVerify.ok +
+                            ' diskFw=' + parsedVerify.firmwareDiskOk + ' allRxpStock=' + parsedVerify.allRxpStock +
+                            ' pid=' + (parsedVerify.musePid || 0));
+                    }
+                }
                 return restoreRes;
             });
         });
@@ -312,6 +330,7 @@ function createHelperManager(opts) {
         WORK_DIR: WORK_DIR,
         DLL_PATH: DLL_PATH,
         STATUS_PATH: STATUS_PATH,
+        LAST_VERIFY_PATH: LAST_VERIFY_PATH,
         PARENT_PID_PATH: PARENT_PID_PATH,
         DEFAULT_PARENT_GRACE_SEC: DEFAULT_PARENT_GRACE_SEC,
         UNIT_NAME: UNIT_NAME,
@@ -330,6 +349,7 @@ function createHelperManager(opts) {
 module.exports = {
     WORK_DIR: WORK_DIR,
     STATUS_PATH: STATUS_PATH,
+    LAST_VERIFY_PATH: LAST_VERIFY_PATH,
     UNIT_NAME: UNIT_NAME,
     LEGACY_UNIT_NAME: LEGACY_UNIT_NAME,
     RUNTIME_CONFIG_JSON: RUNTIME_CONFIG_JSON,

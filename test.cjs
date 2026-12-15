@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.5.1-beta identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.5.2-beta identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.5.1-beta');
+            assert.strictEqual(m.version, '1.5.2-beta');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
         });
@@ -141,7 +141,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.5.1-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.5.2-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
             assert(res.helperInfo && res.helperInfo.dllBytes > 8000, 'helper DLL too small');
@@ -2069,6 +2069,7 @@ function runAll() {
             fs.writeFileSync(stPath, JSON.stringify({
                 state: 'active',
                 output: 'earc',
+                mmpcmPatched: true,
                 spdifFormat: 'MCH PCM',
                 passThrough: 'off',
                 mchPcmOutCh: '7.1ch',
@@ -2077,6 +2078,7 @@ function runAll() {
             }), 'utf8');
             var plugin = pluginFactory({ statusPath: stPath });
             var st = plugin.status();
+            assert.strictEqual(st.mmpcmPatched, true, 'status() must expose mmpcmPatched from status.json');
             assert.strictEqual(st.mchPcmOutCh, '7.1ch');
             assert.strictEqual(st.firmwareProfile, 's95h-tizen9');
             assert.strictEqual(st.discoveryMode, 'verified-baseline');
@@ -2171,6 +2173,186 @@ function runAll() {
                 assert.strictEqual(initMl.fileOffset, '0x5840');
                 assert.strictEqual(initMl.replacementHex, '00bf00bf');
             }
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Post-stop auto stock verification: Program.cs persists receipt, stopAndCleanup logs fresh receipt, rejects stale/wrong-source/missing-ts, & UI/start() surfaces it', function () {
+            var progSrc = fs.readFileSync(path.join(__dirname, 'helper', 'Program.cs'), 'utf8');
+            var mpSrc = fs.readFileSync(path.join(__dirname, 'helper', 'MusePatcher.cs'), 'utf8');
+            assert(mpSrc.indexOf('public static bool IsLiveMuseServer(int pid)') >= 0, 'MusePatcher must define IsLiveMuseServer(pid)');
+            assert(progSrc.indexOf('LAST_VERIFY_PATH = "/tmp/vetro-audio-bridge-last-verify.json"') >= 0, 'Program.cs must define LAST_VERIFY_PATH');
+            assert(progSrc.indexOf('BuildVerifyStockReport(verifyPid, "watcher-stop")') >= 0, 'RunWatch teardown must call BuildVerifyStockReport');
+            assert(progSrc.indexOf('BuildVerifyStockReport(pid, "restore-only")') >= 0, 'RunRestoreOnly must call BuildVerifyStockReport');
+            assert(progSrc.indexOf('BuildVerifyStockReport(pid, "verify-stock")') >= 0, 'RunVerifyStock must call BuildVerifyStockReport');
+            assert(progSrc.indexOf('!MusePatcher.IsLiveMuseServer(pid)') >= 0, 'BuildVerifyStockReport must validate live non-zombie muse-server PID');
+            assert(progSrc.indexOf('bool verifyClean = !shouldRestore || (stopVerify != null && stopVerify.AllRxpStock);') >= 0, 'RunWatch must gate CLEAN_STOP_SENTINEL on post-stop verifyClean when patches were applied');
+            assert(progSrc.indexOf('$"{target}.{Compat.ProcessId}.tmp"') >= 0, 'PersistVerifyStockReport must use per-PID temp file');
+            assert.strictEqual(helperLib.LAST_VERIFY_PATH, '/tmp/vetro-audio-bridge-last-verify.json');
+
+            // 1. Fresh post-stop receipt attached & logged by stopAndCleanup, stopUnitOnly consumes /tmp/vab.ok, WORK_DIR is removed and LAST_VERIFY_PATH is preserved
+            var freshLogs = [];
+            var stopUnitCmdSeen = '';
+            var cleanCmdSeen = '';
+            var freshReceipt = {
+                ok: true,
+                musePid: 22328,
+                firmwareDiskOk: true,
+                firmwareDetail: 's95h-tizen9:verified-baseline',
+                allRxpStock: true,
+                mappedCount: 3,
+                entries: [{ library: '/usr/lib/libmmfplayer.so.0.0.0[r-xp@0x0]', bytes: 1024, diskSha256: 'deadbeef', memSha256: 'deadbeef', match: true }],
+                source: 'watcher-stop',
+                timestamp: new Date().toISOString()
+            };
+            var mgrFresh = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        stopUnitCmdSeen = cmd;
+                        return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('rm -rf ') >= 0) {
+                        cleanCmdSeen = cmd;
+                        return Promise.resolve({ stdout: JSON.stringify(freshReceipt) + '\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: '', exit_code: 0 });
+                },
+                log: function (m) { freshLogs.push(m); }
+            });
+
+            // 2. Stale receipt, missing timestamp, and pre-stop verify-stock receipt must all be rejected by stopAndCleanup
+            function makeStopMgr(receiptObj, logArr) {
+                return helperLib.createHelperManager({
+                    pluginDir: __dirname,
+                    execute: function (cmd) {
+                        if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                            return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('rm -rf ') >= 0) {
+                            return Promise.resolve({ stdout: JSON.stringify(receiptObj) + '\n', exit_code: 0 });
+                        }
+                        return Promise.resolve({ stdout: '', exit_code: 0 });
+                    },
+                    log: function (m) { logArr.push(m); }
+                });
+            }
+            var staleLogs = [];
+            var mgrStale = makeStopMgr({
+                ok: true, musePid: 1111, firmwareDiskOk: true, allRxpStock: true,
+                source: 'watcher-stop', timestamp: new Date(Date.now() - 600000).toISOString()
+            }, staleLogs);
+            var badTsLogs = [];
+            var mgrBadTs = makeStopMgr({
+                ok: true, musePid: 1111, firmwareDiskOk: true, allRxpStock: true,
+                source: 'watcher-stop', timestamp: ''
+            }, badTsLogs);
+            var wrongSrcLogs = [];
+            var mgrWrongSrc = makeStopMgr({
+                ok: false, musePid: 22328, firmwareDiskOk: true, allRxpStock: false,
+                source: 'verify-stock', timestamp: new Date().toISOString()
+            }, wrongSrcLogs);
+            var mgrNoExec = helperLib.createHelperManager({ pluginDir: __dirname, log: function () {} });
+
+            return mgrFresh.stopAndCleanup().then(function (r1) {
+                assert.strictEqual(r1.ok, true);
+                assert.strictEqual(r1.message, 'clean-stopped-by-watcher');
+                assert(stopUnitCmdSeen.indexOf('rm -f /tmp/vab.ok') >= 0, 'stopUnitOnly must consume /tmp/vab.ok after reading CLEAN_STOP=1');
+                assert(r1.verify && r1.verify.allRxpStock === true && r1.verify.musePid === 22328, 'fresh post-stop verify must be attached');
+                assert(cleanCmdSeen.indexOf('rm -rf ' + helperLib.WORK_DIR + ' /tmp/vab.ok') >= 0, 'cleanup must remove WORK_DIR and /tmp/vab.ok');
+                assert(cleanCmdSeen.indexOf('cat ' + helperLib.LAST_VERIFY_PATH) >= 0, 'cleanup must read LAST_VERIFY_PATH without deleting it');
+                assert(freshLogs.some(function (l) { return l.indexOf('post-stop verify (watcher-stop): ok=true') >= 0 && l.indexOf('allRxpStock=true') >= 0; }), 'stopAndCleanup must log fresh verify summary');
+                return mgrStale.stopAndCleanup();
+            }).then(function (r2) {
+                assert.strictEqual(r2.ok, true);
+                assert.strictEqual(r2.verify, undefined, 'stale receipt older than stopStartedMs must NOT be attached');
+                assert.strictEqual(staleLogs.some(function (l) { return l.indexOf('post-stop verify') >= 0; }), false, 'stale receipt must NOT be logged');
+                return mgrBadTs.stopAndCleanup();
+            }).then(function (r3) {
+                assert.strictEqual(r3.verify, undefined, 'receipt with missing/invalid timestamp must NOT be attached');
+                assert.strictEqual(badTsLogs.some(function (l) { return l.indexOf('post-stop verify') >= 0; }), false);
+                return mgrWrongSrc.stopAndCleanup();
+            }).then(function (r4) {
+                assert.strictEqual(r4.verify, undefined, 'pre-stop verify-stock receipt must NOT be attached as post-stop verify');
+                assert.strictEqual(wrongSrcLogs.some(function (l) { return l.indexOf('post-stop verify') >= 0; }), false);
+                return mgrNoExec.stopAndCleanup();
+            }).then(function (rNoExec) {
+                assert.strictEqual(rNoExec.ok, false, 'stopAndCleanup without execute must resolve cleanly instead of throwing TypeError');
+
+                // 3. index.js rejects invalid JSON shapes in lastVerifyPath, and start()/status()/GET /status/UI surface valid receipt cleanly
+                var tmpDirV = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-lastv-'));
+                var lvPath = path.join(tmpDirV, 'last-verify.json');
+                fs.writeFileSync(lvPath, '[]', 'utf8');
+                var pluginBad = pluginFactory({ dir: __dirname, lastVerifyPath: lvPath });
+                assert.strictEqual(pluginBad.status().lastVerify, null, 'tryReadLastVerify must reject JSON array');
+                fs.writeFileSync(lvPath, '{"foo":1}', 'utf8');
+                assert.strictEqual(pluginBad.status().lastVerify, null, 'tryReadLastVerify must reject object missing allRxpStock boolean');
+
+                fs.writeFileSync(lvPath, JSON.stringify(freshReceipt), 'utf8');
+                var pluginV = pluginFactory({
+                    dir: __dirname,
+                    lastVerifyPath: lvPath,
+                    config: { get: function () { return { enabled: false }; }, set: function () {} },
+                    execute: function (cmd) {
+                        if (cmd.indexOf('UNIT_STOPPED=') >= 0) return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                        if (cmd.indexOf('rm -rf ') >= 0) return Promise.resolve({ stdout: JSON.stringify(freshReceipt) + '\n', exit_code: 0 });
+                        if (cmd.indexOf('PP_MOUNTED=') >= 0) return Promise.resolve({ stdout: 'PP_PATH=\nPP_MOUNTED=0\nPP_JSON_BEGIN\nPP_JSON_END\n', exit_code: 0 });
+                        if (cmd.indexOf('MOUNTED=') >= 0) return Promise.resolve({ stdout: 'MOUNTED=0\nSHA=' + wrtProfile.STOCK_RUNTIME_SHA256 + '\n', exit_code: 0 });
+                        return Promise.resolve({ stdout: '{"ok":true,"message":"helper-not-staged"}\n', exit_code: 0 });
+                    }
+                });
+                return pluginV.start().then(function () {
+                    var st = pluginV.status();
+                    assert.strictEqual(st.mmpcmPatched, false, 'mmpcmPatched defaults to false when helper inactive');
+                    assert(st.lastVerify && st.lastVerify.allRxpStock === true && st.lastVerify.musePid === 22328, 'status() must expose lastVerify receipt');
+                    return new Promise(function (resolve) {
+                        var req = new EventEmitter();
+                        req.method = 'GET';
+                        var res = {
+                            statusCode: 0, body: '', writableEnded: false,
+                            writeHead: function (c) { res.statusCode = c; },
+                            end: function (b) { res.body = String(b || ''); res.writableEnded = true; resolve(res); }
+                        };
+                        pluginV.route(req, res, 'status');
+                    });
+                }).then(function (rGet) {
+                    var body = JSON.parse(rGet.body);
+                    assert(body.lastVerify && body.lastVerify.allRxpStock === true, 'GET /status must expose lastVerify');
+                    assert(Array.isArray(body.logs) && body.logs.some(function (l) { return l.indexOf('last stock verify (watcher-stop') >= 0 && l.indexOf('allRxpStock=true') >= 0; }), 'start() must log previous stock verify receipt in Recent Events');
+
+                    // 4. UI renders Last Stock Verify chip from d.lastVerify
+                    var htmlV = ui.renderPage('1.5.2-beta');
+                    assert(htmlV.indexOf('id="stVerify"') >= 0, 'UI must contain stVerify row');
+                    var scriptMatchV = htmlV.match(/<script>([\s\S]*?)<\/script>/);
+                    var elsV = {};
+                    function mkElV(id) {
+                        if (!elsV[id]) {
+                            elsV[id] = { id: id, value: '', textContent: '', title: '', checked: false, disabled: false, className: '', style: { display: '' }, addEventListener: function () {} };
+                        }
+                        return elsV[id];
+                    }
+                    var sandboxV = {
+                        document: { getElementById: mkElV, execCommand: function () { return true; } },
+                        window: { location: { href: 'http://tv.local:8099/plugins/audio-bridge/s/test/api/ui' } },
+                        fetch: function () {
+                            return Promise.resolve({
+                                ok: true,
+                                status: 200,
+                                text: function () { return Promise.resolve(JSON.stringify(body)); }
+                            });
+                        },
+                        setInterval: null, clearInterval: null, Promise: Promise
+                    };
+                    vm.runInNewContext(scriptMatchV[1], sandboxV);
+                    return new Promise(function (resolve) { setTimeout(resolve, 20); }).then(function () {
+                        assert.strictEqual(elsV.stVerify.textContent, 'OK · watcher-stop · pid 22328', 'UI stVerify chip must show last stock verify result');
+                        assert.strictEqual(elsV.stVerify.className, 'chip ok');
+                        return pluginV.stop();
+                    });
+                }).then(function () {
+                    try { fs.rmSync(tmpDirV, { recursive: true, force: true }); } catch (e) {}
+                });
+            });
         });
     });
 
