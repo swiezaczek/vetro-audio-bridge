@@ -169,7 +169,9 @@ function createHelperManager(opts) {
             httpMaxRingBufferBytes: cfg.httpMaxRingBufferBytes,
             httpBufferingTimeSec: cfg.httpBufferingTimeSec,
             ac3DialogBoost: cfg.ac3DialogBoost !== false,
-            eac3DialogBoost: cfg.eac3DialogBoost === true
+            eac3DialogBoost: cfg.eac3DialogBoost === true,
+            hdmiPassthrough: cfg.hdmiPassthrough === true,
+            hdmiPassthroughEdid: cfg.hdmiPassthroughEdid !== false
         });
         var b64 = toBuf(json, 'utf8').toString('base64');
         var ppid = process.pid;
@@ -217,7 +219,7 @@ function createHelperManager(opts) {
             // Unmounts pp-whitelist RAM bind-mount and runs --restore-only (with shell AVOC DB fallback) ONLY if the watcher did not exit cleanly via clean-stopped sentinel.
             var stopPostCmd = '/bin/sh -c "' + ppWhitelist.buildExecStopPostSnippet(startOpts.ppWhitelistPath) +
                 ';[ -f /tmp/vab.ok ]||{ d=' + DLL_PATH + ';([ -f $d ]&&' + DOTNET_BIN +
-                ' $d --restore-only)||{ ' + buildRestoreTvDspSnippet() + ';};};true"';
+                ' $d --restore-only)||{ ' + buildRestoreTvDspSnippet() + ';rmmod vab_edid;};};true"';
             var args = [
                 'systemd-run',
                 '--unit=' + UNIT_NAME,
@@ -272,7 +274,7 @@ function createHelperManager(opts) {
 
     function restoreNow() {
         return ensureExec().then(function () {
-            var cmd = 'if [ -f ' + DLL_PATH + ' ]; then DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --restore-only; else ' + buildRestoreTvDspSnippet() + '; echo \'{"ok":true,"message":"helper-not-staged"}\'; fi';
+            var cmd = 'if [ -f ' + DLL_PATH + ' ]; then DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --restore-only; else ' + buildRestoreTvDspSnippet() + '; rmmod vab_edid >/dev/null 2>&1 || true; echo \'{"ok":true,"message":"helper-not-staged"}\'; fi';
             return execFn(cmd, 10000).then(function (r) {
                 return parseJsonLine(r && r.stdout) || { ok: false, raw: String((r && r.stdout) || '') };
             });

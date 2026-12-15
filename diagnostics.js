@@ -19,7 +19,9 @@ function buildSystemProbeCommand() {
         'echo "=== PATHS ==="',
         'ls -la /usr/share/dotnet/shared/Microsoft.NETCore.App/ /etc/mmfw_player.ini /hal/etc/multimedia/mmfw_player.ini /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini /etc/multimedia/models/plusplayer_whitelist_conf.ini /etc/multimedia/plusplayer_whitelist_conf.ini /hal/etc/multimedia/plusplayer_whitelist_conf.ini /etc/plusplayer_whitelist_conf.ini /usr/etc/plusplayer_whitelist_conf.ini /usr/lib*/gstreamer-1.0/libgstaudiobuffersplit.so /usr/share/wrt/app/src/runtime.js 2>/dev/null || true',
         'echo "=== LIB SHA256 ==="',
-        'sha256sum /usr/lib*/libmmfplayer.so.0.* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so 2>/dev/null || true'
+        'sha256sum /usr/lib*/libmmfplayer.so.0.* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so 2>/dev/null || true',
+        'echo "=== HDMI ==="',
+        'grep -Hi hdmi /sys/class/video4linux/video*/name 2>/dev/null; ls /sys/devices/platform/sdp-power/devices/sdp-hdmi 2>/dev/null; grep -E "hdmi|vab_" /proc/modules 2>/dev/null || true'
     ].join('; ');
 }
 
@@ -41,6 +43,7 @@ function buildAudioProbeCommand() {
 
 function buildArchiveCommand(opts) {
     var includeSdp = Boolean(opts && opts.includeSdpAlsa === true);
+    var includeHdmi = Boolean(opts && opts.includeHdmiModules === true);
     var parts = [
         'mkdir -p ' + BUNDLE_DIR,
         'rm -f ' + BUNDLE_TMP_PATH,
@@ -50,6 +53,10 @@ function buildArchiveCommand(opts) {
     if (includeSdp) {
         parts.push('SDP=$(find /lib/modules /usr/lib/modules -name "sdp_alsa.ko" -type f 2>/dev/null | awk \'NR==1{print}\')');
         parts.push('[ -n "$SDP" ] && [ -f "$SDP" ] && FILES="$FILES $SDP"');
+    }
+    if (includeHdmi) {
+        parts.push('KREL=$(uname -r 2>/dev/null); KD=/lib/modules/$KREL/kernel; [ -d "$KD" ] || KD=/usr/lib/modules/$KREL/kernel');
+        parts.push('for f in "$KD/crypto/cmac.ko" "$KD/soc/sdp_hdmi.ko" "$KD/tztv_hdmi_switch_api.ko" /lib/firmware/hdmiedid/4K_1/2.0/hdmi* /lib/firmware/hdmiedid/4K_1/2.1FS/hdmi*; do [ -f "$f" ] && FILES="$FILES $f"; done');
     }
     parts.push('[ -n "$FILES" ] || { echo "ERR=no-files"; exit 1; }');
     parts.push('tar -czf ' + BUNDLE_TMP_PATH + ' $FILES || { rm -f ' + BUNDLE_TMP_PATH + '; exit 1; }');

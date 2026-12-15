@@ -38,6 +38,8 @@ public sealed class DspConfig
     public double HttpBufferingTimeSec { get; set; } = 5.0;      // 5.0 s -> 5000.0 ms
     public bool Ac3DialogBoost { get; set; } = true;             // Route plain audio/x-ac3 to ffdec_ac3 -> mmpcmsink on TV speakers for discrete FC boost
     public bool Eac3DialogBoost { get; set; } = false;           // Opt-in (TV speakers only): route audio/x-eac3 to ffdec_eac3 -> mmpcmsink for discrete FC boost
+    public bool HdmiPassthrough { get; set; } = false;           // Opt-in (default OFF): RAM-only HDMI-IN -> eARC passthrough (EDID + HMON loopback)
+    public bool HdmiPassthroughEdid { get; set; } = true;        // Sub-option (default ON when HdmiPassthrough enabled): inject DTS/DTS-HD/DTS:X into HDMI 2.0 & 2.1FS EDID
 
     public void Clamp()
     {
@@ -96,7 +98,7 @@ public sealed class DspConfig
 
     public string Fingerprint() =>
         Compat.Invariant(
-            $"{Enabled}|{SoundMode}|{CinemaStyle}|{TvParityGainDb:F2}|{DialogBoostDb:F2}|{ExtraDialog}|{LimiterEnabled}|{NightMode}|{EarcDspMode}|{OutputMode}|{TvDspGuardMode}|{FastRenderingMs}|{VodBufferTuning}|{HttpMaxRingBufferBytes}|{HttpBufferingTimeSec:F2}|{Ac3DialogBoost}|{Eac3DialogBoost}");
+            $"{Enabled}|{SoundMode}|{CinemaStyle}|{TvParityGainDb:F2}|{DialogBoostDb:F2}|{ExtraDialog}|{LimiterEnabled}|{NightMode}|{EarcDspMode}|{OutputMode}|{TvDspGuardMode}|{FastRenderingMs}|{VodBufferTuning}|{HttpMaxRingBufferBytes}|{HttpBufferingTimeSec:F2}|{Ac3DialogBoost}|{Eac3DialogBoost}|{HdmiPassthrough}|{HdmiPassthroughEdid}");
 }
 
 public sealed record EffectiveDspPlan(

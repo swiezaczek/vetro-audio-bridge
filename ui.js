@@ -63,6 +63,7 @@ function renderPage(version) {
         '    <div class="row"><span class="lbl">Active Sound Processing</span><span id="stDsp">-</span></div>\n' +
         '    <div class="row"><span class="lbl">HTTP WebApp Routing</span><span id="stHttp">-</span></div>\n' +
         '    <div class="row"><span class="lbl">WRT 28.1.0 Profile Hook</span><span id="stWrt">-</span></div>\n' +
+        '    <div class="row"><span class="lbl">HDMI-IN eARC Passthrough</span><span id="stHdmiPt" class="chip">off</span></div>\n' +
         '    <div class="row"><span class="lbl">Last Stock Verify</span><span id="stVerify" class="chip">-</span></div>\n' +
         '    <div class="actions">\n' +
         '      <button id="btnRefresh">Refresh</button>\n' +
@@ -99,6 +100,10 @@ function renderPage(version) {
         '    <div class="row"><div><div class="lbl">VOD Ring Buffer (MB) <span class="chip warn">Next stream</span></div><div class="hint">5 .. 128 MB (default 64 MB, next stream start)</div></div><input type="number" id="cfgRingMb" min="5" max="128" step="1" value="64"></div>\n' +
         '    <div class="row"><div><div class="lbl">VOD Buffering Time (s) <span class="chip warn">Next stream</span></div><div class="hint">1.0 .. 15.0 s (default 5.0 s, next stream start)</div></div><input type="number" id="cfgBufSec" min="1" max="15" step="0.5" value="5.0"></div>\n' +
         '    <div class="row"><div><div class="lbl">WRT 28.1.0 DeviceProfile CDP</div><div class="hint">Optional RAM runtime.js hook for WebApps</div></div><input type="checkbox" id="cfgWrt"></div>\n' +
+        '    <div class="sep">Experimental — HDMI-IN eARC Passthrough</div>\n' +
+        '    <div class="row"><div><div class="lbl">HDMI-IN DTS / TrueHD Passthrough <span class="chip warn">Experimental</span></div><div class="hint">Opt-in (default Off, 100% RAM-only, fail-closed): routes external HDMI 1&#8211;4 bitstream (DTS, DTS-HD MA, DTS:X, TrueHD) directly to eARC soundbar/AVR. While an HDMI-IN source is active, TV UI sounds are muted on eARC until switching back to TV apps.</div></div><input type="checkbox" id="cfgHdmiPassthrough"></div>\n' +
+        '    <div id="rowHdmiEdid" class="row"><div><div class="lbl">Inject DTS / DTS-HD into HDMI 2.0 &amp; 2.1 EDID</div><div class="hint">Default On when HDMI-IN Passthrough is enabled: dynamically adds DTS 6ch, DTS-HD MA &amp; DTS:X SADs into HDMI 2.0 &amp; 2.1FS EDIDs in RAM (restored on disable/stop). Disable for EDID spoofers (HDfury).</div></div><input type="checkbox" id="cfgHdmiPassthroughEdid"></div>\n' +
+        '    <div class="row"><span class="lbl">HDMI-IN Passthrough Status</span><span id="stHdmiPtDetail" class="chip">off · stock</span></div>\n' +
         '    <div id="hdrNote" class="hint" style="margin-top:8px">Live vs Next Stream: Sound modes, Cinema Style, Dialog Boost, Limiter, Samsung Amplify handling, 7-Band EQ, and SW Output Mode apply live mid-stream (0 ms); VOD HTTP buffer and Fast Rendering apply on next stream start.</div>\n' +
         '    <div class="actions"><button id="btnSave" class="primary">Apply Settings</button></div>\n' +
         '  </div>\n' +
@@ -114,6 +119,7 @@ function renderPage(version) {
         '    <button id="btnDiagBundle">Package Firmware Libraries (.tar.gz)</button>\n' +
         '  </div>\n' +
         '  <div class="row" style="margin-top:8px"><div><div class="lbl">Include sdp_alsa.ko (eARC R&amp;D, +3&#8211;5 MB)</div><div class="hint">Opt-in: includes read-only ALSA kernel module for future eARC bitstream research</div></div><input type="checkbox" id="cfgIncludeSdpAlsa"></div>\n' +
+        '  <div class="row"><div><div class="lbl">Include HDMI kernel modules &amp; EDIDs (Issue #2, +~1 MB)</div><div class="hint">Opt-in: includes read-only cmac.ko, sdp_hdmi.ko, tztv_hdmi_switch_api.ko &amp; 2.0/2.1FS EDIDs for cross-region HDMI-IN eARC Passthrough verification</div></div><input type="checkbox" id="cfgIncludeHdmiModules"></div>\n' +
         '  <textarea id="fpBox" class="diag-box" readonly></textarea>\n' +
         '  <textarea id="diagBox" class="diag-box" readonly></textarea>\n' +
         '  <div id="diagUrlRow" class="url-row"><input id="diagUrl" type="text" readonly><button id="btnCopyDiagUrl">Copy URL</button></div>\n' +
@@ -276,6 +282,30 @@ function renderPage(version) {
         '    $("stHttp").textContent=httpTxt;\n' +
         '    var w=d.wrt||{};\n' +
         '    $("stWrt").textContent=w.mounted?"Active (RAM CDP)":(w.isStock?"Off (Stock)":"Off");\n' +
+        '    var hp=h.hdmiPassthrough||null;\n' +
+        '    var hpState=(hp&&hp.state)?String(hp.state):(c.hdmiPassthrough?"starting":"disabled");\n' +
+        '    var hpEdidTag=(hp&&hp.edidHooked)?"EDID hooked":"stock";\n' +
+        '    var hpText="off";\n' +
+        '    var hpCls="chip";\n' +
+        '    if(hpState==="loopback-active"){\n' +
+        '      hpText="loopback-active"+(hp&&hp.activePort?(" (HDMI "+hp.activePort+")"):"")+" · "+hpEdidTag;\n' +
+        '      hpCls="chip ok";\n' +
+        '    }else if(hpState==="armed-idle"){\n' +
+        '      var armWhy=(hp&&hp.reason&&hp.reason!=="idle"&&hp.reason!=="tv-app-source")?(" ("+hp.reason+")"):"";\n' +
+        '      hpText="armed-idle"+armWhy+" · "+hpEdidTag;\n' +
+        '      hpCls="chip ok";\n' +
+        '    }else if(hpState==="preflight-blocked"){\n' +
+        '      hpText="preflight-blocked ("+((hp&&hp.failClosedReason)||(hp&&hp.reason)||"blocked")+")";\n' +
+        '      hpCls="chip err";\n' +
+        '    }else if(hpState==="standby-wait"){\n' +
+        '      hpText="standby-wait"+(hp&&hp.reason?(" ("+hp.reason+")"):"")+" · "+hpEdidTag;\n' +
+        '      hpCls="chip warn";\n' +
+        '    }else if(c.hdmiPassthrough){\n' +
+        '      hpText=hpState+" · "+hpEdidTag;\n' +
+        '      hpCls="chip warn";\n' +
+        '    }\n' +
+        '    if($("stHdmiPt")){$("stHdmiPt").textContent=hpText;$("stHdmiPt").className=hpCls;}\n' +
+        '    if($("stHdmiPtDetail")){$("stHdmiPtDetail").textContent=hpText+(hpState==="disabled"?" · stock":"");$("stHdmiPtDetail").className=hpCls;}\n' +
         '    var vEl=$("stVerify");\n' +
         '    if(vEl){\n' +
         '      var lv=d.lastVerify;\n' +
@@ -309,6 +339,9 @@ function renderPage(version) {
         '      $("cfgRingMb").value=String(ringMb);\n' +
         '      $("cfgBufSec").value=String(c.httpBufferingTimeSec!=null?c.httpBufferingTimeSec:5.0);\n' +
         '      $("cfgWrt").checked=c.wrtDeviceProfile===true;\n' +
+        '      if($("cfgHdmiPassthrough")){$("cfgHdmiPassthrough").checked=c.hdmiPassthrough===true;}\n' +
+        '      if($("cfgHdmiPassthroughEdid")){$("cfgHdmiPassthroughEdid").checked=c.hdmiPassthroughEdid!==false;}\n' +
+        '      setRowDisabled("rowHdmiEdid","cfgHdmiPassthroughEdid",c.hdmiPassthrough!==true);\n' +
         '      if($("cfgKeepTvModes")){$("cfgKeepTvModes").checked=(c.soundMode==="original"&&c.tvDspGuardMode==="off"&&c.ac3DialogBoost===false&&!c.eac3DialogBoost);}\n' +
         '      updatePresetButtons(computeActivePreset(c));\n' +
         '      var isPtOut=ext&&(pt==="on"||pt==="1")&&isDigitalPtOut(lastOutput);\n' +
@@ -361,10 +394,11 @@ function renderPage(version) {
         '    else if(id==="preset.original")p={soundMode:"original",tvParityGainDb:6,dialogBoostDb:0,extraDialog:false,limiterEnabled:false,nightMode:false,earcDspMode:"bit-exact"};\n' +
         '    if(p)postConfig(p,"Mode applied.");\n' +
         '  }\n' +
-        '  var dirtyIds=["cfgEnabled","cfgAc3Boost","cfgEac3Boost","cfgCinemaStyle","cfgHttpRoute","cfgOutputMode","cfgGuard","cfgGain","cfgDialog","cfgLimiter","cfgEarc","cfgFr","cfgVod","cfgRingMb","cfgBufSec","cfgWrt"];\n' +
+        '  var dirtyIds=["cfgEnabled","cfgAc3Boost","cfgEac3Boost","cfgCinemaStyle","cfgHttpRoute","cfgOutputMode","cfgGuard","cfgGain","cfgDialog","cfgLimiter","cfgEarc","cfgFr","cfgVod","cfgRingMb","cfgBufSec","cfgWrt","cfgHdmiPassthrough","cfgHdmiPassthroughEdid"];\n' +
         '  for(var i=0;i<dirtyIds.length;i++){\n' +
-        '    $(dirtyIds[i]).addEventListener("change",function(){dirty=true;});\n' +
+        '    if($(dirtyIds[i]))$(dirtyIds[i]).addEventListener("change",function(){dirty=true;});\n' +
         '  }\n' +
+        '  if($("cfgHdmiPassthrough")){$("cfgHdmiPassthrough").addEventListener("change",function(){setRowDisabled("rowHdmiEdid","cfgHdmiPassthroughEdid",!this.checked);});}\n' +
         '  $("cfgGain").addEventListener("input",function(){dirty=true;$("valGain").textContent=this.value;});\n' +
         '  $("cfgDialog").addEventListener("input",function(){dirty=true;$("valDialog").textContent=this.value;});\n' +
         '  $("btnPresetCinema").addEventListener("click",function(){applyPreset("preset.cinema");});\n' +
@@ -400,7 +434,9 @@ function renderPage(version) {
         '      vodBufferTuning:$("cfgVod").checked,\n' +
         '      httpMaxRingBufferBytes:(isNaN(ringMb)?64:ringMb)*1048576,\n' +
         '      httpBufferingTimeSec:Number($("cfgBufSec").value),\n' +
-        '      wrtDeviceProfile:$("cfgWrt").checked\n' +
+        '      wrtDeviceProfile:$("cfgWrt").checked,\n' +
+        '      hdmiPassthrough:Boolean($("cfgHdmiPassthrough")&&$("cfgHdmiPassthrough").checked),\n' +
+        '      hdmiPassthroughEdid:$("cfgHdmiPassthroughEdid")?$("cfgHdmiPassthroughEdid").checked:true\n' +
         '    };\n' +
         '    postConfig(payload,"Settings applied.");\n' +
         '  });\n' +
@@ -460,8 +496,9 @@ function renderPage(version) {
         '  if($("btnDiagBundle")){\n' +
         '    $("btnDiagBundle").addEventListener("click",function(){\n' +
         '      var inc=Boolean($("cfgIncludeSdpAlsa")&&$("cfgIncludeSdpAlsa").checked);\n' +
+        '      var incHdmi=Boolean($("cfgIncludeHdmiModules")&&$("cfgIncludeHdmiModules").checked);\n' +
         '      setMsg("Packaging stock firmware libraries (.tar.gz)...");\n' +
-        '      req("diagnostics/bundle",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({includeSdpAlsa:inc})}).then(function(r){\n' +
+        '      req("diagnostics/bundle",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({includeSdpAlsa:inc,includeHdmiModules:incHdmi})}).then(function(r){\n' +
         '        var meta=$("bundleMeta"),uRow=$("bundleUrlRow"),uIn=$("bundleUrl"),cRow=$("bundleCurlRow"),cIn=$("bundleCurl");\n' +
         '        var url=diagUrlFor("diagnostics/bundle");\n' +
         '        var sz=r&&r.bytes?((r.bytes/1048576).toFixed(2)+" MB ("+r.bytes+" B)"):"0 B";\n' +
