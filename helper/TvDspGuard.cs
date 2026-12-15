@@ -79,6 +79,7 @@ public static class TvDspGuard
     private const string AvocPath = "/org/tizen/tv/avoc";
     private const string AvocIface = "org.tizen.tv.avoc.AvOutputControl";
     public const int HysteresisMs = 1800;
+    public const int NightHysteresisMs = 15000;
     public const int PreRollWindowMs = 3000;
     public const int DriftCheckIntervalMs = 3000;
     public const int NativeDriftCheckIntervalMs = 15000;
@@ -105,7 +106,8 @@ public static class TvDspGuard
     private static readonly int[] MaxDialogC500DeltasDb        = { -10, -10, -5, 10, 10, 10, 5 };   // [0, 0, 25, 100, 100, 100, 75]
     private static readonly int[] SwMaxDialogBassTrimDeltasDb  = { -10, -10, 0, 0, 0, 0, 0 };       // [0, 0, 50, 50, 50, 50, 50]
     private static readonly int[] SoftNightEqDeltasDb          = { -10, -8, 0, 7, 7, 2, -7 };       // [0, 10, 50, 85, 85, 60, 15]
-    private static readonly int[] SoftNightBassCutDeltasDb     = { -10, -8, 0, 0, 0, -2, -7 };      // [0, 10, 50, 50, 50, 40, 15]
+    private static readonly int[] SoftNightMaxVocalDeltasDb    = { -10, -9, -2, 10, 10, 6, -5 };    // [0, 5, 40, 100, 100, 80, 25]
+    private static readonly int[] SoftNightBassCutDeltasDb     = { -10, -8, 0, 0, 0, 0, -7 };       // [0, 10, 50, 50, 50, 50, 15]
 
     private static readonly Regex AvocTwoIntRe = new(@"^\s*[ui]{2}\s+(-?\d+)\s+(-?\d+)\b", RegexOptions.Compiled);
     private static readonly Regex AvocOneIntRe = new(@"^\s*[ui]\s+(-?\d+)\b", RegexOptions.Compiled);
@@ -571,14 +573,17 @@ public static class TvDspGuard
             int d = (int)Math.Round(cfg.TotalDialogBoostDb());
             return d >= 9 ? 0 : 1;
         }
+        if (cfg.SoundMode == "night")
+            return cfg.NightStyle == "spatial" ? 1 : 0;
         return 0;
     }
 
     // Calibrated SoundMode routing:
     // - Spatial Cinema (spatial-ai / spatial-smooth) & Cinema Loud (amplify-3d): SM=5 Amplify (all paths)
     // - Clear Dialog (all paths) & Max Dialog on SW MCH with discrete FC (!allow7BandEq): SM=5 Amplify
+    // - Night Spatial ("spatial"): SM=5 Amplify (keeps full AI=1 spatiality + AV=1 AGC + vocal filter / SW FC)
     // - Max Dialog on HW / PlusPlayer / SW 1.0/2.0/4.0 (allow7BandEq, d >= 9): SM=1 Standard (enables C500 7-band EQ)
-    // - Warm Cinema / 3D Surround / Pure / Night: SM=1 Standard
+    // - Warm Cinema / 3D Surround / Pure / Night Deep / Night Gentle: SM=1 Standard
     public static int ComputeTargetSoundMode(DspConfig cfg, TvDspGuardMode mode, bool allow7BandEq = true)
     {
         cfg.Clamp();
@@ -593,11 +598,14 @@ public static class TvDspGuard
             int d = (int)Math.Round(cfg.TotalDialogBoostDb());
             return d >= 9 ? 1 : 5; // Clear Dialog uses SM=5 + AI=1 + numid=172; Max Dialog HW/2.0/4.0 uses SM=1 + C500
         }
+        if (cfg.SoundMode == "night" && cfg.NightStyle == "spatial")
+            return 5; // Samsung Amplify (verified on S90C: SM=5 + AI=1 + AV=1 keeps AGC active!)
         return 1; // Samsung Standard
     }
 
     // Calibrated AutoVolume routing (RAM-only save_type=0):
-    // - Night: AV=1 (AutoVolume Normal AGC) on both HW & SW
+    // - Night Deep ("deep"): AV=1 (AutoVolume Normal AGC) on both HW & SW
+    // - Night Gentle ("gentle"): AV=0 (Matched Loudness — bass/treble night EQ without -8.4 dB AGC drop!)
     // - Cinema, Clear Dialog & Max Dialog (ALL paths — AV=1 removed from Max Dialog to eliminate -8.4 dB collapse!): AV=0
     public static int ComputeTargetAutoVolume(DspConfig cfg, TvDspGuardMode mode, bool allow7BandEq)
     {
@@ -605,7 +613,7 @@ public static class TvDspGuard
         if (!cfg.Enabled || cfg.SoundMode == "original" || mode == TvDspGuardMode.Off)
             return -1;
         if (cfg.SoundMode == "night" || cfg.NightMode)
-            return 1;
+            return cfg.NightStyle == "gentle" ? 0 : 1;
         return 0;
     }
 
@@ -644,6 +652,10 @@ public static class TvDspGuard
         if (cfg.SoundMode == "dialog" && allow7BandEq)
         {
             if (d > 0 && d < 9) return VocalAiSoundValue;
+        }
+        if (cfg.SoundMode == "night" && cfg.NightStyle == "spatial" && allow7BandEq)
+        {
+            return VocalAiSoundValue;
         }
         return null;
     }
@@ -750,10 +762,19 @@ public static class TvDspGuard
         }
         else if (cfg.SoundMode == "night")
         {
+            if (cfg.NightStyle == "spatial")
+            {
+                // Samsung SoundMode=5 (Amplify) hardware ignores 7-band EQ; Night Spatial uses AI=1 + numid=172 / SW FC + AV=1
+                return null;
+            }
             if (allow7BandEq && d > 0)
             {
-                double r = Math.Min(d, 3) / 3.0;
-                deltas = BlendDeltas(SoftNightBassCutDeltasDb, SoftNightEqDeltasDb, r);
+                if (d <= 3)
+                    deltas = BlendDeltas(SoftNightBassCutDeltasDb, SoftNightEqDeltasDb, d / 3.0);
+                else if (d < 9)
+                    deltas = BlendDeltas(SoftNightEqDeltasDb, SoftNightMaxVocalDeltasDb, (d - 3) / 6.0);
+                else
+                    deltas = (int[])SoftNightMaxVocalDeltasDb.Clone();
             }
             else
             {
@@ -828,9 +849,12 @@ public static class TvDspGuard
             return ("engage", "active", pathTag);
         }
 
+        int holdMs = string.Equals(soundMode, "night", StringComparison.OrdinalIgnoreCase)
+            ? NightHysteresisMs
+            : HysteresisMs;
         if (currentlyEngaged)
         {
-            if (inactiveSinceUtc.HasValue && (nowUtc - inactiveSinceUtc.Value).TotalMilliseconds >= HysteresisMs)
+            if (inactiveSinceUtc.HasValue && (nowUtc - inactiveSinceUtc.Value).TotalMilliseconds >= holdMs)
             {
                 return ("restore-now", "standby", "standby-idle");
             }
@@ -982,7 +1006,7 @@ public static class TvDspGuard
             int targetAv = ComputeTargetAutoVolume(cfg, mode, allow7BandEq);
             bool target3d = ComputeTarget3dSound(cfg, mode, targetAi);
             string? targetAiSound = ComputeTargetAiSoundFilter(cfg, mode, allow7BandEq, targetAi);
-            bool wantNight = mode != TvDspGuardMode.Off && (cfg.SoundMode == "night" || cfg.NightMode);
+            bool wantNight = mode != TvDspGuardMode.Off && (cfg.SoundMode == "night" || cfg.NightMode) && targetAv == 1;
             bool wantGuardOverrides = mode != TvDspGuardMode.Off;
             bool hasAnyAvocWork = wantGuardOverrides && (wantNight || targetEqDeltas != null || targetAi >= 0 || targetSm >= 0 || targetAv >= 0 || target3d || targetAiSound != null || wantGuardOverrides);
 
@@ -1113,7 +1137,7 @@ public static class TvDspGuard
                         }
                     }
                 }
-                else if (!needApply && _engaged && UseShellPath &&
+                else if (!needApply && !_restoreDirty && _engaged && UseShellPath &&
                          (now - _lastDriftCheckUtc).TotalMilliseconds >= (UseNativePath ? (alsaMonitorQuiet ? QuietNativeDriftCheckIntervalMs : NativeDriftCheckIntervalMs) : DriftCheckIntervalMs) &&
                          (_engagedSmTarget >= 0 || _engagedAvTarget >= 0 || _eqActive))
                 {
@@ -1198,7 +1222,7 @@ public static class TvDspGuard
                     if (targetAi == 1) detailParts.Add("ai");
                     if (targetAiSound != null) detailParts.Add("vocal");
                     if (target3d && !effectiveAtmos) detailParts.Add("3d");
-                    if (targetEqDeltas != null) detailParts.Add("eq");
+                    if (_eqActive) detailParts.Add("eq");
                     if (_applyDirty) detailParts.Add("retry");
                     _lastDetail = string.Join("-", detailParts);
                 }
@@ -1524,7 +1548,8 @@ public static class TvDspGuard
         bool aiSceneForced,
         bool aiSoundForced,
         bool threeDForced,
-        bool needLiveEq)
+        bool needLiveEq,
+        bool eqPreviouslyActive = false)
     {
         if (targetAi != 0) target3d = false;
 
@@ -1678,13 +1703,21 @@ public static class TvDspGuard
         }
 
         // 4. RAM-only 7-band EQ (Set7bandEqualizer iii <band> <val> 0; NEVER Reset7bandEqualizer!)
+        //    In KeepTone mode, Samsung hardware ignores 7-band EQ whenever live/DB SoundMode != Standard (1) (e.g. SM=5 Amplify),
+        //    so skip unused EQ writes and avoid falsely reporting tvEqActive.
         if (touchedSm && !settledSm)
         {
             sb.Append("sleep 0.35; ");
             settledSm = true;
         }
+        int effectiveSm = targetSm >= 0
+            ? targetSm
+            : (soundModeForced && st.Sm1Ok && st.DbSm >= 0
+                ? st.DbSm
+                : (st.Sm0Ok ? st.LiveSm : (st.Sm1Ok ? st.DbSm : -1)));
+        bool skipUnusedKeepToneEq = mode == TvDspGuardMode.KeepTone && effectiveSm >= 0 && effectiveSm != 1;
         int[]? appliedBands = null;
-        if (targetEqDeltas != null)
+        if (targetEqDeltas != null && !skipUnusedKeepToneEq)
         {
             appliedBands = ComputeTargetEqValues(targetEqDeltas, mode, st.DbEq, st.EqDbOk);
             for (int b = 0; b < EqBandCount; b++)
@@ -1696,7 +1729,7 @@ public static class TvDspGuard
                 }
             }
         }
-        else if (needLiveEq)
+        else if (needLiveEq && (targetEqDeltas == null || eqPreviouslyActive))
         {
             // Restore any previously modified 7-band EQ bands back to untouched stock DB (save_type=0)
             for (int b = 0; b < EqBandCount; b++)
@@ -1790,11 +1823,26 @@ public static class TvDspGuard
 
         try
         {
-            bool needLiveEq = _eqActive || targetEqDeltas != null;
+            // [NV3]/[D9]: Skip 7x Get7bandEqualizer D-Bus reads in KeepTone when DB SoundMode != 1 (e.g. SM=5 Amplify ignores 7-band EQ) and EQ is not active.
+            bool skipUnusedKeepToneEqRead =
+                mode == TvDspGuardMode.KeepTone &&
+                !_eqActive &&
+                _engaged &&
+                _cachedDbState != null &&
+                _cachedDbState.Sm1Ok &&
+                _cachedDbState.DbSm >= 0 &&
+                _cachedDbState.DbSm != 1;
+            bool needLiveEq = (_eqActive || targetEqDeltas != null) && !skipUnusedKeepToneEqRead;
             AvocBatchState st;
             if (_engaged && _cachedDbState != null)
             {
                 st = ReadAvocBatchFast(needLiveEq, _cachedDbState);
+                // Fail-safe: if live SoundMode unexpectedly changed to Standard (1), fetch live EQ before building plan.
+                if (skipUnusedKeepToneEqRead && st.ShellOk && st.Sm0Ok && st.LiveSm == 1)
+                {
+                    needLiveEq = true;
+                    st = ReadAvocBatchFast(true, _cachedDbState);
+                }
             }
             else
             {
@@ -1819,7 +1867,7 @@ public static class TvDspGuard
 
             var plan = BuildApplyPlan(
                 mode, targetSm, targetAv, target3d, targetEqDeltas, targetAi, targetAiSound,
-                st, _soundModeForced, _autoVolModified, _aiSceneForced, _aiSoundForced, _3dForced, needLiveEq);
+                st, _soundModeForced, _autoVolModified, _aiSceneForced, _aiSoundForced, _3dForced, needLiveEq, _eqActive);
 
             if (plan.Script.Length > 0)
             {
@@ -2306,7 +2354,7 @@ public static class TvDspGuard
                 }
             }
         }
-        else if (needLiveEq)
+        else if (_eqActive)
         {
             for (int b = 0; b < EqBandCount; b++)
             {

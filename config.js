@@ -4,6 +4,8 @@ var DEFAULTS = {
     enabled: true,
     soundMode: 'cinema',
     cinemaStyle: 'spatial-ai',
+    nightStyle: 'deep',
+    nightVolumeGuard: true,
     tvParityGainDb: 6,
     dialogBoostDb: 0,
     extraDialog: false,
@@ -24,6 +26,7 @@ var DEFAULTS = {
 
 var VALID_SOUND_MODES = ['cinema', 'dialog', 'night', 'original'];
 var VALID_CINEMA_STYLES = ['spatial-ai', 'spatial-smooth', 'amplify-3d', 'living-room', '3d-surround', 'pure'];
+var VALID_NIGHT_STYLES = ['deep', 'spatial', 'gentle'];
 var VALID_EARC_MODES = ['bit-exact', 'keep-dsp', 'force-dsp'];
 var VALID_OUTPUT_MODES = ['auto-mch', 'stereo-downmix'];
 var VALID_GUARD_MODES = ['full', 'keep-tone', 'off'];
@@ -57,6 +60,9 @@ function normalize(raw) {
     var cinemaStyle = String(raw.cinemaStyle || DEFAULTS.cinemaStyle);
     if (VALID_CINEMA_STYLES.indexOf(cinemaStyle) < 0) cinemaStyle = DEFAULTS.cinemaStyle;
 
+    var nightStyle = String(raw.nightStyle || DEFAULTS.nightStyle);
+    if (VALID_NIGHT_STYLES.indexOf(nightStyle) < 0) nightStyle = DEFAULTS.nightStyle;
+
     var earcMode = String(raw.earcDspMode || DEFAULTS.earcDspMode);
     if (VALID_EARC_MODES.indexOf(earcMode) < 0) earcMode = DEFAULTS.earcDspMode;
 
@@ -75,6 +81,8 @@ function normalize(raw) {
         enabled: raw.enabled !== false,
         soundMode: soundMode,
         cinemaStyle: cinemaStyle,
+        nightStyle: nightStyle,
+        nightVolumeGuard: raw.nightVolumeGuard !== false,
         tvParityGainDb: Math.round(clampNumber(
             raw.tvParityGainDb !== undefined ? raw.tvParityGainDb : DEFAULTS.tvParityGainDb,
             0, 9, DEFAULTS.tvParityGainDb
@@ -140,7 +148,7 @@ function presetForId(id, opts) {
         return pMax;
     }
     if (id === 'preset.night') {
-        var pNight = { soundMode: 'night', tvParityGainDb: 6, dialogBoostDb: 3, extraDialog: false, limiterEnabled: true, nightMode: true };
+        var pNight = { soundMode: 'night', tvParityGainDb: 6, dialogBoostDb: 5, extraDialog: false, limiterEnabled: true, nightMode: true };
         if (ext) pNight.earcDspMode = 'keep-dsp';
         return pNight;
     }
@@ -169,6 +177,7 @@ module.exports = {
     DEFAULTS: DEFAULTS,
     VALID_SOUND_MODES: VALID_SOUND_MODES,
     VALID_CINEMA_STYLES: VALID_CINEMA_STYLES,
+    VALID_NIGHT_STYLES: VALID_NIGHT_STYLES,
     VALID_EARC_MODES: VALID_EARC_MODES,
     VALID_OUTPUT_MODES: VALID_OUTPUT_MODES,
     VALID_GUARD_MODES: VALID_GUARD_MODES,

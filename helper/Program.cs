@@ -31,6 +31,8 @@ public static class Program
                 return RunBenchNative(args);
             case "--watch":
                 return RunWatch(args);
+            case "--night-vol-guard":
+                return NightVolumeGuard.RunCli(args);
             case "--smoke-play":
                 return RunSmokePlay(args);
             default:
@@ -512,6 +514,7 @@ public static class Program
                     activePath,
                     soundMode = cfg.SoundMode,
                     cinemaStyle = cfg.CinemaStyle,
+                    nightStyle = cfg.NightStyle,
                     effectiveDsp = plan.EnableDsp,
                     effectiveBaseGainDb = plan.BaseGainDb,
                     effectiveDialogBoostDb = plan.DialogBoostDb,

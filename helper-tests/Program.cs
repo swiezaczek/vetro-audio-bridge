@@ -609,22 +609,93 @@ public static class TestRunner
         Assert(!TvDspGuard.ComputeTarget3dSound(dialog9Cfg, TvDspGuardMode.Full, 0), "Max Dialog keeps 3D=off");
         Assert(!TvDspGuard.ComputeTarget3dSound(dialog9Cfg, TvDspGuardMode.Full, 1), "Hard Interlock: Max Dialog SW AI=1 keeps 3D=off");
 
-        // Row 4: Night — SM=1 + AI=0 + AV=1 + Soft Night EQ (HW/SW 1.0-2.0-4.0) vs Soft Night Bass-Cut (SW MCH)
-        var nightBaseCfg = new DspConfig { Enabled = true, SoundMode = "night", NightMode = true, TvParityGainDb = 6.0, DialogBoostDb = 3.0, ExtraDialog = false };
+        // Row 4: Night — SM=1 + AI=0 + AV=1 (deep) / AV=0 (gentle) + Soft Night EQ (0..9 dB un-clamped) vs Soft Night Bass-Cut (SW MCH, 5 kHz = 0)
+        var nightBaseCfg = new DspConfig { Enabled = true, SoundMode = "night", NightStyle = "deep", NightMode = true, TvParityGainDb = 6.0, DialogBoostDb = 3.0, ExtraDialog = false };
         var eqNightBase = TvDspGuard.ComputeTargetEqDeltasDb(nightBaseCfg, allow7BandEq: true);
-        Assert(eqNightBase != null && eqNightBase.SequenceEqual(new[] { -10, -8, 0, 7, 7, 2, -7 }), "Night HW/2.0/4.0 Soft Night deltas [-10,-8,0,+7,+7,+2,-7]");
-        Assert(TvDspGuard.ComputeTargetEqValues(eqNightBase!, TvDspGuardMode.Full).SequenceEqual(new[] { 0, 10, 50, 85, 85, 60, 15 }), "Night HW/2.0/4.0 Soft Night EQ [0,10,50,85,85,60,15]");
-        var eqNightSw = TvDspGuard.ComputeTargetEqDeltasDb(nightBaseCfg, allow7BandEq: false);
-        Assert(eqNightSw != null && eqNightSw.SequenceEqual(new[] { -10, -8, 0, 0, 0, -2, -7 }), "Night SW MCH Soft Night Bass-Cut deltas [-10,-8,0,0,0,-2,-7]");
-        Assert(TvDspGuard.ComputeTargetEqValues(eqNightSw!, TvDspGuardMode.Full).SequenceEqual(new[] { 0, 10, 50, 50, 50, 40, 15 }), "Night SW MCH Soft Night Bass-Cut EQ [0,10,50,50,50,40,15]");
-        Assert(TvDspGuard.ComputeTargetSoundMode(nightBaseCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Night HW uses SM=1");
-        Assert(TvDspGuard.ComputeTargetSoundMode(nightBaseCfg, TvDspGuardMode.Full, allow7BandEq: false) == 1, "Night SW MCH uses SM=1");
-        Assert(TvDspGuard.ComputeTargetAutoVolume(nightBaseCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Night HW uses AV=1");
-        Assert(TvDspGuard.ComputeTargetAutoVolume(nightBaseCfg, TvDspGuardMode.Full, allow7BandEq: false) == 1, "Night SW MCH uses AV=1");
-        Assert(TvDspGuard.ComputeTargetAiScene(nightBaseCfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Night forces AI=0");
+        Assert(eqNightBase != null && eqNightBase.SequenceEqual(new[] { -10, -8, 0, 7, 7, 2, -7 }), "Night HW/2.0/4.0 Soft Night deltas @ 3 dB [-10,-8,0,+7,+7,+2,-7]");
+        Assert(TvDspGuard.ComputeTargetEqValues(eqNightBase!, TvDspGuardMode.Full).SequenceEqual(new[] { 0, 10, 50, 85, 85, 60, 15 }), "Night HW/2.0/4.0 Soft Night EQ @ 3 dB [0,10,50,85,85,60,15]");
+        var night5Cfg = new DspConfig { Enabled = true, SoundMode = "night", NightStyle = "deep", NightMode = true, TvParityGainDb = 6.0, DialogBoostDb = 5.0, ExtraDialog = false };
+        var eqNight5 = TvDspGuard.ComputeTargetEqDeltasDb(night5Cfg, allow7BandEq: true);
+        Assert(eqNight5 != null && eqNight5.SequenceEqual(new[] { -10, -8, -1, 8, 8, 3, -6 }), "Night HW/2.0/4.0 un-clamped Dialog Boost @ 5 dB [-10,-8,-1,+8,+8,+3,-6]");
+        var night9Cfg = new DspConfig { Enabled = true, SoundMode = "night", NightStyle = "deep", NightMode = true, TvParityGainDb = 6.0, DialogBoostDb = 9.0, ExtraDialog = false };
+        var eqNight9 = TvDspGuard.ComputeTargetEqDeltasDb(night9Cfg, allow7BandEq: true);
+        Assert(eqNight9 != null && eqNight9.SequenceEqual(new[] { -10, -9, -2, 10, 10, 6, -5 }), "Night HW/2.0/4.0 un-clamped Dialog Boost @ 9 dB [-10,-9,-2,+10,+10,+6,-5]");
+        var eqNightSw = TvDspGuard.ComputeTargetEqDeltasDb(night5Cfg, allow7BandEq: false);
+        Assert(eqNightSw != null && eqNightSw.SequenceEqual(new[] { -10, -8, 0, 0, 0, 0, -7 }), "Night SW MCH Soft Night Bass-Cut deltas [-10,-8,0,0,0,0,-7]");
+        Assert(TvDspGuard.ComputeTargetEqValues(eqNightSw!, TvDspGuardMode.Full).SequenceEqual(new[] { 0, 10, 50, 50, 50, 50, 15 }), "Night SW MCH Soft Night Bass-Cut EQ [0,10,50,50,50,50,15]");
+        Assert(TvDspGuard.ComputeTargetSoundMode(night5Cfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Night HW uses SM=1");
+        Assert(TvDspGuard.ComputeTargetSoundMode(night5Cfg, TvDspGuardMode.Full, allow7BandEq: false) == 1, "Night SW MCH uses SM=1");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(night5Cfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Night Deep HW uses AV=1");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(night5Cfg, TvDspGuardMode.Full, allow7BandEq: false) == 1, "Night Deep SW MCH uses AV=1");
+        Assert(TvDspGuard.ComputeTargetAiScene(night5Cfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Night forces AI=0");
+        var nightSpatialCfg = new DspConfig { Enabled = true, SoundMode = "night", NightStyle = "spatial", NightMode = true, TvParityGainDb = 6.0, DialogBoostDb = 5.0, ExtraDialog = false };
+        Assert(TvDspGuard.ComputeTargetSoundMode(nightSpatialCfg, TvDspGuardMode.Full, allow7BandEq: true) == 5, "Night Spatial HW uses SM=5 Amplify");
+        Assert(TvDspGuard.ComputeTargetSoundMode(nightSpatialCfg, TvDspGuardMode.Full, allow7BandEq: false) == 5, "Night Spatial SW MCH uses SM=5 Amplify");
+        Assert(TvDspGuard.ComputeTargetAiScene(nightSpatialCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Night Spatial HW keeps AI=1");
+        Assert(TvDspGuard.ComputeTargetAiScene(nightSpatialCfg, TvDspGuardMode.Full, allow7BandEq: false) == 1, "Night Spatial SW MCH keeps AI=1");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(nightSpatialCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Night Spatial HW uses AV=1 AGC");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(nightSpatialCfg, TvDspGuardMode.Full, allow7BandEq: false) == 1, "Night Spatial SW MCH uses AV=1 AGC");
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(nightSpatialCfg, TvDspGuardMode.Full, allow7BandEq: true, targetAi: 1) == TvDspGuard.VocalAiSoundValue, "Night Spatial HW uses numid=172 VocalAiSoundValue");
+        Assert(TvDspGuard.ComputeTargetAiSoundFilter(nightSpatialCfg, TvDspGuardMode.Full, allow7BandEq: false, targetAi: 1) == null, "Night Spatial SW MCH skips numid=172 (uses discrete FC)");
+        Assert(TvDspGuard.ComputeTargetEqDeltasDb(nightSpatialCfg, allow7BandEq: true) == null, "Night Spatial HW skips 7-band EQ (SM=5 ignores it)");
+        Assert(TvDspGuard.ComputeTargetEqDeltasDb(nightSpatialCfg, allow7BandEq: false) == null, "Night Spatial SW MCH skips 7-band EQ");
+        Assert(!TvDspGuard.ComputeTarget3dSound(nightSpatialCfg, TvDspGuardMode.Full, 1), "Hard Interlock: Night Spatial AI=1 keeps 3D=off");
+        var pNightSpatial = Trampoline.ComputeEffectiveDsp(nightSpatialCfg, tvSpk);
+        Assert(pNightSpatial.EnableDsp && Math.Abs(pNightSpatial.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pNightSpatial.DialogBoostDb - 5.0) < 1e-6 && pNightSpatial.Reason == "tv-speakers-night-spatial-dsp", "Night Spatial SW gets +6 dB parity + 5 dB FC + limiter");
+        var nightGentleCfg = new DspConfig { Enabled = true, SoundMode = "night", NightStyle = "gentle", NightMode = true, TvParityGainDb = 6.0, DialogBoostDb = 5.0, ExtraDialog = false };
+        Assert(TvDspGuard.ComputeTargetSoundMode(nightGentleCfg, TvDspGuardMode.Full, allow7BandEq: true) == 1, "Night Gentle HW uses SM=1");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(nightGentleCfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Night Gentle HW uses AV=0 (no AGC collapse)");
+        Assert(TvDspGuard.ComputeTargetAutoVolume(nightGentleCfg, TvDspGuardMode.Full, allow7BandEq: false) == 0, "Night Gentle SW MCH uses AV=0");
+        Assert(TvDspGuard.ComputeTargetAiScene(nightGentleCfg, TvDspGuardMode.Full, allow7BandEq: true) == 0, "Night Gentle forces AI=0");
+        var pNightGentle = Trampoline.ComputeEffectiveDsp(nightGentleCfg, tvSpk);
+        Assert(pNightGentle.EnableDsp && Math.Abs(pNightGentle.BaseGainDb - 6.0) < 1e-6 && Math.Abs(pNightGentle.DialogBoostDb - 5.0) < 1e-6 && pNightGentle.Reason == "tv-speakers-night-gentle-dsp", "Night Gentle SW gets +6 dB parity + 5 dB FC + limiter");
         var nightZeroCfg = new DspConfig { Enabled = true, SoundMode = "night", NightMode = true, DialogBoostDb = 0.0, ExtraDialog = false };
         var eqNightZero = TvDspGuard.ComputeTargetEqDeltasDb(nightZeroCfg, allow7BandEq: true);
-        Assert(eqNightZero != null && TvDspGuard.ComputeTargetEqValues(eqNightZero, TvDspGuardMode.Full).SequenceEqual(new[] { 0, 10, 50, 50, 50, 40, 15 }), "Night 0 dB EQ [0,10,50,50,50,40,15]");
+        Assert(eqNightZero != null && TvDspGuard.ComputeTargetEqValues(eqNightZero, TvDspGuardMode.Full).SequenceEqual(new[] { 0, 10, 50, 50, 50, 50, 15 }), "Night 0 dB EQ [0,10,50,50,50,50,15]");
+        var badNightStyleCfg = new DspConfig { NightStyle = "bogus" };
+        badNightStyleCfg.Clamp();
+        Assert(badNightStyleCfg.NightStyle == "deep", "Invalid NightStyle clamps to deep");
+
+        // Verify NightVolumeGuard.ComputeExitVolume calibrated against Samsung 100-step dB LUT
+        Assert(NightVolumeGuard.VolumeToRelativeQuarterDb(1) == -264, "Samsung LUT vol=1 is -66.00 dB");
+        Assert(NightVolumeGuard.VolumeToRelativeQuarterDb(11) == -124, "Samsung LUT vol=11 is -31.00 dB");
+        Assert(NightVolumeGuard.VolumeToRelativeQuarterDb(22) == -86, "Samsung LUT vol=22 is -21.50 dB");
+        Assert(NightVolumeGuard.VolumeToRelativeQuarterDb(30) == -70, "Samsung LUT vol=30 is -17.50 dB");
+        Assert(NightVolumeGuard.VolumeToRelativeQuarterDb(100) == 0, "Samsung LUT vol=100 is 0.00 dB");
+        Assert(NightVolumeGuard.ComputeExitVolume(-5, "full") == 0, "Negative volume clamps to 0");
+        Assert(NightVolumeGuard.ComputeExitVolume(0, "full") == 0, "Soft-mute 0 must NEVER raise 0 -> 1 (full)");
+        Assert(NightVolumeGuard.ComputeExitVolume(0, "gentle") == 0, "Soft-mute 0 must NEVER raise 0 -> 1 (gentle)");
+        Assert(NightVolumeGuard.ComputeExitVolume(1, "full") == 1, "Volume 1 stays 1 (never mutes 1 -> 0)");
+        Assert(NightVolumeGuard.ComputeExitVolume(1, "gentle") == 1, "Volume 1 stays 1 (gentle)");
+        Assert(NightVolumeGuard.ComputeExitVolume(2, "full") == 1, "Volume 2 steps down to 1");
+        Assert(NightVolumeGuard.ComputeExitVolume(5, "full") == 3, "Volume 5 steps down to 3 (-8.0 dB full)");
+        Assert(NightVolumeGuard.ComputeExitVolume(5, "gentle") == 3, "Volume 5 steps down to 3 (-8.0 dB gentle)");
+        Assert(NightVolumeGuard.ComputeExitVolume(10, "full") == 6, "Volume 10 steps down to 6 (-10.0 dB full)");
+        Assert(NightVolumeGuard.ComputeExitVolume(10, "gentle") == 7, "Volume 10 steps down to 7 (-7.0 dB gentle)");
+        Assert(NightVolumeGuard.ComputeExitVolume(15, "full") == 8, "Volume 15 steps down to 8 (-10.0 dB full)");
+        Assert(NightVolumeGuard.ComputeExitVolume(15, "gentle") == 9, "Volume 15 steps down to 9 (-8.0 dB gentle)");
+        Assert(NightVolumeGuard.ComputeExitVolume(20, "full") == 10, "Volume 20 steps down to 10 (-10.5 dB full)");
+        Assert(NightVolumeGuard.ComputeExitVolume(20, "gentle") == 12, "Volume 20 steps down to 12 (-7.5 dB gentle)");
+        Assert(NightVolumeGuard.ComputeExitVolume(22, "full") == 11, "Volume 22 steps down to 11 (-9.5 dB exact full)");
+        Assert(NightVolumeGuard.ComputeExitVolume(22, "gentle") == 13, "Volume 22 steps down to 13 (-7.5 dB exact gentle)");
+        Assert(NightVolumeGuard.ComputeExitVolume(30, "full") == 15, "Volume 30 steps down to 15 (-9.5 dB exact full)");
+        Assert(NightVolumeGuard.ComputeExitVolume(30, "gentle") == 17, "Volume 30 steps down to 17 (-7.5 dB exact gentle)");
+        Assert(NightVolumeGuard.ComputeExitVolume(40, "full") == 17, "Volume 40 steps down to 17 (-10.0 dB full)");
+        Assert(NightVolumeGuard.ComputeExitVolume(40, "gentle") == 20, "Volume 40 steps down to 20 (-7.5 dB exact gentle)");
+        int prevFull = 0, prevGentle = 0;
+        for (int v = 0; v <= 100; v++)
+        {
+            int vf = NightVolumeGuard.ComputeExitVolume(v, "full");
+            int vg = NightVolumeGuard.ComputeExitVolume(v, "gentle");
+            Assert(vf <= v && vg <= v, $"Downward-only violated at vol={v}: full={vf}, gentle={vg}");
+            if (v == 0) Assert(vf == 0 && vg == 0, "vol=0 invariant");
+            if (v >= 1) Assert(vf >= 1 && vg >= 1, $"vol={v} floor >= 1 violated");
+            if (v >= 2) Assert(vf < v && vg < v, $"vol={v} must step strictly downward");
+            Assert(vf <= vg, $"full exit ({vf}) must drop at least as much as gentle ({vg}) at vol={v}");
+            Assert(vf >= prevFull && vg >= prevGentle, $"monotonicity violated at vol={v}: full {prevFull}->{vf}, gentle {prevGentle}->{vg}");
+            prevFull = vf;
+            prevGentle = vg;
+        }
 
         // Verify live drift detection (DnseScene, Dnse3dOn, SoundMode, AutoVolume, 7-Band EQ)
         var driftOutClean = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 0, false);
@@ -687,6 +758,14 @@ public static class TestRunner
             Assert(snapMaxSw4.Engaged && !snapMaxSw4.AutoVolActive && !snapMaxSw4.NightActive && snapMaxSw4.EqActive && !snapMaxSw4.AiBoostActive, "Max Dialog SW 4.0 Quad sets AutoVolActive=false, EqActive=true (C500)");
             var snapMaxSw = TvDspGuard.Update(dialog9Cfg, tvSw6ch, Trampoline.ComputeEffectiveDsp(dialog9Cfg, tvSw6ch), new MuseSinkSnapshot(true, false), swChannels: 6);
             Assert(snapMaxSw.Engaged && !snapMaxSw.AutoVolActive && !snapMaxSw.EqActive && !snapMaxSw.AiBoostActive, "Max Dialog SW 5.1 sets AutoVolActive=false, EqActive=false, AiBoostActive=false (SM=5 + AI=1 + FC)");
+            var snapNightDeep = TvDspGuard.Update(night5Cfg, hwDdOut, Trampoline.ComputeEffectiveDsp(night5Cfg, hwDdOut), new MuseSinkSnapshot(false, true));
+            Assert(snapNightDeep.Engaged && snapNightDeep.NightActive && snapNightDeep.AutoVolActive && snapNightDeep.EqActive && !snapNightDeep.AiBoostActive, "Night Deep HW sets NightActive=true, AutoVolActive=true, EqActive=true");
+            var snapNightSpatialHw = TvDspGuard.Update(nightSpatialCfg, hwDdOut, Trampoline.ComputeEffectiveDsp(nightSpatialCfg, hwDdOut), new MuseSinkSnapshot(false, true));
+            Assert(snapNightSpatialHw.Engaged && snapNightSpatialHw.NightActive && snapNightSpatialHw.AutoVolActive && snapNightSpatialHw.AiBoostActive && !snapNightSpatialHw.EqActive && !snapNightSpatialHw.ThreeDActive, "Night Spatial HW sets NightActive=true, AutoVolActive=true, AiBoostActive=true, EqActive=false, ThreeDActive=false");
+            var snapNightSpatialSw = TvDspGuard.Update(nightSpatialCfg, tvSw6ch, Trampoline.ComputeEffectiveDsp(nightSpatialCfg, tvSw6ch), new MuseSinkSnapshot(true, false), swChannels: 6);
+            Assert(snapNightSpatialSw.Engaged && snapNightSpatialSw.NightActive && snapNightSpatialSw.AutoVolActive && !snapNightSpatialSw.AiBoostActive && !snapNightSpatialSw.EqActive && !snapNightSpatialSw.ThreeDActive, "Night Spatial SW 5.1 sets NightActive=true, AutoVolActive=true, AiBoostActive=false (discrete FC), EqActive=false");
+            var snapNightGentle = TvDspGuard.Update(nightGentleCfg, hwDdOut, Trampoline.ComputeEffectiveDsp(nightGentleCfg, hwDdOut), new MuseSinkSnapshot(false, true));
+            Assert(snapNightGentle.Engaged && !snapNightGentle.NightActive && !snapNightGentle.AutoVolActive && snapNightGentle.EqActive, "Night Gentle HW sets NightActive=false, AutoVolActive=false, EqActive=true");
             TvDspGuard.RestoreUnconditional();
         }
 
@@ -714,6 +793,12 @@ public static class TestRunner
         Assert(trHold == ("hold", "active", "hysteresis-hold"), "Guard holds during 1.8s pause/seek hysteresis");
         var trExpire = TvDspGuard.EvaluateTransition(true, "cinema", TvDspGuardMode.Full, true, true, 12, false, new MuseSinkSnapshot(false, false), true, t0, t0.AddMilliseconds(1850));
         Assert(trExpire == ("restore-now", "standby", "standby-idle"), "Guard restores after hysteresis expires");
+        var trNightHold1 = TvDspGuard.EvaluateTransition(true, "night", TvDspGuardMode.Full, true, true, 12, false, new MuseSinkSnapshot(false, false), true, t0, t0.AddMilliseconds(1850));
+        Assert(trNightHold1 == ("hold", "active", "hysteresis-hold"), "Night mode holds past 1.8s pause/menu window");
+        var trNightHold2 = TvDspGuard.EvaluateTransition(true, "night", TvDspGuardMode.Full, true, true, 12, false, new MuseSinkSnapshot(false, false), true, t0, t0.AddMilliseconds(14000));
+        Assert(trNightHold2 == ("hold", "active", "hysteresis-hold"), "Night mode holds up to NightHysteresisMs (15s)");
+        var trNightExpire = TvDspGuard.EvaluateTransition(true, "night", TvDspGuardMode.Full, true, true, 12, false, new MuseSinkSnapshot(false, false), true, t0, t0.AddMilliseconds(TvDspGuard.NightHysteresisMs + 50));
+        Assert(trNightExpire == ("restore-now", "standby", "standby-idle"), "Night mode restores cleanly after 15s hysteresis expires");
         var trExt = TvDspGuard.EvaluateTransition(true, "cinema", TvDspGuardMode.Full, true, false, 10, true, new MuseSinkSnapshot(true, false), true, null, t0);
         Assert(trExt == ("restore-now", "standby", "standby-external"), "Guard restores on external speaker");
         var trDec1 = TvDspGuard.EvaluateTransition(true, "cinema", TvDspGuardMode.Full, true, true, 11, true, new MuseSinkSnapshot(true, false), true, null, t0);
@@ -811,6 +896,37 @@ public static class TestRunner
             batchNormal with { Live3d = true, LiveScene = 0 }, soundModeForced: false, autoVolModified: false, aiSceneForced: false, aiSoundForced: false, threeDForced: true, needLiveEq: false);
         Assert(!planInterlock.ThreeDForced && !planInterlock.Script.Contains("dnse 3d sound enable' on") && planInterlock.Script.Contains("dnse 3d sound enable' off"),
             "Hard Interlock: AI=1 must always force 3D=off");
+
+        // KeepTone mode skips unused 7-band EQ writes when live/DB SoundMode != 1 (e.g. SM=5 Amplify ignores 7-band EQ),
+        // while still applying 7-band EQ when user is in Standard (SM=1)
+        var planKeepToneAmp = TvDspGuard.BuildApplyPlan(
+            TvDspGuardMode.KeepTone, targetSm: -1, targetAv: 1, target3d: false, targetEqDeltas: eqNight5, targetAi: 0, targetAiSound: null,
+            batchNormal with { LiveSm = 5, DbSm = 5, AlsaSm = 5 }, soundModeForced: false, autoVolModified: false, aiSceneForced: false, aiSoundForced: false, threeDForced: false, needLiveEq: true, eqPreviouslyActive: false);
+        Assert(planKeepToneAmp.AppliedBands == null && !planKeepToneAmp.Script.Contains("Set7bandEqualizer"),
+            $"KeepTone on SM=5 Amplify must skip unused 7-band EQ writes: {planKeepToneAmp.Script}");
+        var planKeepToneStd = TvDspGuard.BuildApplyPlan(
+            TvDspGuardMode.KeepTone, targetSm: -1, targetAv: 1, target3d: false, targetEqDeltas: eqNight5, targetAi: 0, targetAiSound: null,
+            batchNormal with { LiveSm = 1, DbSm = 1, AlsaSm = 1 }, soundModeForced: false, autoVolModified: false, aiSceneForced: false, aiSoundForced: false, threeDForced: false, needLiveEq: true, eqPreviouslyActive: false);
+        Assert(planKeepToneStd.AppliedBands != null && planKeepToneStd.Script.Contains("Set7bandEqualizer"),
+            "KeepTone on SM=1 Standard must still apply 7-band EQ relative to DB");
+        var batchFullToKeepTone = batchNormal with
+        {
+            LiveSm = 1,
+            DbSm = 5,
+            AlsaSm = 1,
+            LiveEq = new[] { 0, 10, 50, 85, 85, 60, 15 },
+            EqLiveOk = new[] { true, true, true, true, true, true, true },
+            DbEq = new[] { 50, 50, 50, 50, 50, 50, 50 },
+            EqDbOk = new[] { true, true, true, true, true, true, true }
+        };
+        var planFullToKeepToneAmp = TvDspGuard.BuildApplyPlan(
+            TvDspGuardMode.KeepTone, targetSm: -1, targetAv: 1, target3d: false, targetEqDeltas: eqNight5, targetAi: 0, targetAiSound: null,
+            batchFullToKeepTone, soundModeForced: true, autoVolModified: true, aiSceneForced: true, aiSoundForced: false, threeDForced: false, needLiveEq: true, eqPreviouslyActive: true);
+        Assert(planFullToKeepToneAmp.AppliedBands == null &&
+               planFullToKeepToneAmp.Script.Contains("SetSoundMode uu 5 0") &&
+               planFullToKeepToneAmp.Script.Contains("Set7bandEqualizer iii 0 50 0") &&
+               !planFullToKeepToneAmp.Script.Contains("Set7bandEqualizer iii 0 0 0"),
+            $"Full(SM=1)->KeepTone(DB SM=5) must restore SM=5, restore modified EQ to DB, and skip unused Night EQ writes: {planFullToKeepToneAmp.Script}");
 
         // DetectStreamTransition unit tests
         var stIdleOut = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 12, false, "unknown", false, null, false);
@@ -1106,8 +1222,8 @@ public static class TestRunner
             Assert(!snapHPartial.Engaged, "Failed initial Night write must not engage");
             var keepToneNightCfg = new DspConfig { Enabled = true, SoundMode = "night", NightMode = true, TvDspGuardMode = "keep-tone", TvParityGainDb = 6.0, DialogBoostDb = 3.0 };
             var snapHKeep = TvDspGuard.Update(keepToneNightCfg, outG with { ProbedAtUtc = tH.AddMilliseconds(100) }, nightPlan, new MuseSinkSnapshot(false, true), tH.AddMilliseconds(100));
-            Assert(snapHKeep.Engaged && mockSm0 == 5 && mockAlsaSm == 5,
-                $"Switching to KeepTone after partial write failure must restore SM back to DB=5 (got sm0={mockSm0}, alsaSm={mockAlsaSm})");
+            Assert(snapHKeep.Engaged && mockSm0 == 5 && mockAlsaSm == 5 && !snapHKeep.EqActive && !snapHKeep.Detail.Contains("-eq"),
+                $"Switching to KeepTone after partial write failure must restore SM back to DB=5 and skip unused EQ (got sm0={mockSm0}, alsaSm={mockAlsaSm}, eq={snapHKeep.EqActive}, detail={snapHKeep.Detail})");
 
             // Scenario F: Full TvDspGuard.Update muted DEC0 pre-roll lifecycle (trailer 12->10 engage, unmute hold, abort-while-muted expiry, YouTube idle SRC=10 stays standby, second trailer 12->10 still triggers)
             TvDspGuard.RestoreUnconditional(tH.AddSeconds(2));
@@ -1132,27 +1248,28 @@ public static class TestRunner
             var snapPrePlay = TvDspGuard.Update(nightBaseCfg, outPlay10Unmuted with { ProbedAtUtc = tPre.AddMilliseconds(250) }, nightPlan, noSinks, tPre.AddMilliseconds(250));
             Assert(snapPrePlay.Engaged && snapPrePlay.State == "active", "Unmuted locked playback after pre-roll must stay engaged");
 
-            // 4) Restore to standby via SRC=12 + hysteresis expiry
+            // 4) Restore to standby via SRC=12 + Night hysteresis expiry
             TvDspGuard.Update(nightBaseCfg, outIdle12 with { ProbedAtUtc = tPre.AddSeconds(1) }, nightPlan, noSinks, tPre.AddSeconds(1));
-            var snapAfterFirstRestore = TvDspGuard.Update(nightBaseCfg, outIdle12 with { ProbedAtUtc = tPre.AddSeconds(3) }, nightPlan, noSinks, tPre.AddSeconds(3));
+            var tAfterFirstRestore = tPre.AddSeconds(1).AddMilliseconds(TvDspGuard.NightHysteresisMs + 100);
+            var snapAfterFirstRestore = TvDspGuard.Update(nightBaseCfg, outIdle12 with { ProbedAtUtc = tAfterFirstRestore }, nightPlan, noSinks, tAfterFirstRestore);
             Assert(!snapAfterFirstRestore.Engaged && snapAfterFirstRestore.State == "standby",
                 $"Must restore to standby after SRC=12 hysteresis: state={snapAfterFirstRestore.State}");
 
             // 5) Second trailer after restore (SRC=12 -> 10 muted) MUST STILL trigger stream-preroll (_prevMainOutSource survived ClearEngagedStateLocked)
-            var tPre2 = tPre.AddSeconds(4);
+            var tPre2 = tAfterFirstRestore.AddSeconds(1);
             var snapPre2 = TvDspGuard.Update(nightBaseCfg, outPre10Muted with { ProbedAtUtc = tPre2 }, nightPlan, noSinks, tPre2);
             Assert(snapPre2.Engaged && snapPre2.State == "active",
                 $"Second trailer 12->10 after restore must still engage immediately: state={snapPre2.State} detail={snapPre2.Detail}");
 
-            // 6) Abort-while-muted expiry (> PreRollWindowMs + HysteresisMs) restores stock
+            // 6) Abort-while-muted expiry (> PreRollWindowMs + NightHysteresisMs) restores stock
             var tPre2ExpireStart = tPre2.AddMilliseconds(TvDspGuard.PreRollWindowMs + 100);
             var snapPre2Hold = TvDspGuard.Update(nightBaseCfg, outPre10Muted with { ProbedAtUtc = tPre2ExpireStart }, nightPlan, noSinks, tPre2ExpireStart);
             Assert(snapPre2Hold.Engaged && snapPre2Hold.Detail == "hysteresis-hold",
                 $"Expired pre-roll while still muted should enter hysteresis-hold: state={snapPre2Hold.State} detail={snapPre2Hold.Detail}");
-            var tPre2Restore = tPre2ExpireStart.AddMilliseconds(TvDspGuard.HysteresisMs + 100);
+            var tPre2Restore = tPre2ExpireStart.AddMilliseconds(TvDspGuard.NightHysteresisMs + 100);
             var snapPre2Restored = TvDspGuard.Update(nightBaseCfg, outPre10Muted with { ProbedAtUtc = tPre2Restore }, nightPlan, noSinks, tPre2Restore);
             Assert(!snapPre2Restored.Engaged && snapPre2Restored.State == "standby",
-                $"Aborted muted pre-roll must restore stock after PreRollWindowMs + HysteresisMs: state={snapPre2Restored.State}");
+                $"Aborted muted pre-roll must restore stock after PreRollWindowMs + NightHysteresisMs: state={snapPre2Restored.State}");
 
             // 7) YouTube idle (SRC=10 baseline, MUTE=on, LOCK=0) stays standby (no 12->10 transition)
             var tYtIdle = tPre2Restore.AddSeconds(1);
@@ -1238,7 +1355,7 @@ public static class TestRunner
             var snapJHold = TvDspGuard.Update(nightBaseCfg, outJIdle with { ProbedAtUtc = tJ.AddMilliseconds(500) }, nightPlan, noSinks, tJ.AddMilliseconds(500));
             Assert(snapJHold.Engaged && snapJHold.Detail == "hysteresis-hold", $"Scenario J expected hysteresis-hold, got {snapJHold.Detail}");
             timeoutNextWrite = true;
-            var tJExpire = tJ.AddMilliseconds(500 + TvDspGuard.HysteresisMs + 100);
+            var tJExpire = tJ.AddMilliseconds(500 + TvDspGuard.NightHysteresisMs + 100);
             var snapJFail = TvDspGuard.Update(nightBaseCfg, outJIdle with { ProbedAtUtc = tJExpire }, nightPlan, noSinks, tJExpire);
             Assert(snapJFail.Engaged && snapJFail.State == "retrying" && snapJFail.Detail == "standby-idle-restore-retry",
                 $"Scenario J failed idle restore must enter retrying: state={snapJFail.State} detail={snapJFail.Detail}");
@@ -1258,7 +1375,7 @@ public static class TestRunner
             Assert(snapJ2Eng.Engaged && mockSm0 == 1 && mockAv0 == 1, "Scenario J2 Night engage failed");
             TvDspGuard.Update(nightBaseCfg, outIdle12 with { ProbedAtUtc = tJ2.AddMilliseconds(100) }, nightPlan, noSinks, tJ2.AddMilliseconds(100));
             timeoutNextWrite = true;
-            var tJ2Fail = tJ2.AddMilliseconds(100 + TvDspGuard.HysteresisMs + 100);
+            var tJ2Fail = tJ2.AddMilliseconds(100 + TvDspGuard.NightHysteresisMs + 100);
             var snapJ2Fail = TvDspGuard.Update(nightBaseCfg, outIdle12 with { ProbedAtUtc = tJ2Fail }, nightPlan, noSinks, tJ2Fail);
             Assert(snapJ2Fail.State == "retrying", "Scenario J2 expected retrying state");
             // Simulate partial restore having reverted SM0/AV0 back to stock while stale AudioOutputState still reports Night (SCN=0, AV=1, SM=1),

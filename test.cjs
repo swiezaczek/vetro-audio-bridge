@@ -343,7 +343,17 @@ function runAll() {
             assert.strictEqual(pMax.tvDspGuardMode, undefined, 'presetForId must preserve tvDspGuardMode');
             assert.strictEqual(pNgt.tvDspGuardMode, undefined, 'presetForId must preserve tvDspGuardMode');
             assert.strictEqual(pNgt.tvParityGainDb, 6, 'Night preset must use tvParityGainDb=6 for SW/HW loudness parity');
-            assert.strictEqual(pNgt.dialogBoostDb, 3);
+            assert.strictEqual(pNgt.dialogBoostDb, 5);
+            assert.strictEqual(pNgt.nightStyle, undefined, 'presetForId must preserve nightStyle');
+            assert.strictEqual(pNgt.nightVolumeGuard, undefined, 'presetForId must preserve nightVolumeGuard');
+            assert.strictEqual(configLib.DEFAULTS.nightStyle, 'deep');
+            assert.strictEqual(configLib.DEFAULTS.nightVolumeGuard, true);
+            assert.deepStrictEqual(configLib.VALID_NIGHT_STYLES, ['deep', 'spatial', 'gentle']);
+            assert.strictEqual(configLib.normalize({ nightStyle: 'spatial' }).nightStyle, 'spatial');
+            assert.strictEqual(configLib.normalize({ nightStyle: 'gentle' }).nightStyle, 'gentle');
+            assert.strictEqual(configLib.normalize({ nightStyle: 'bogus' }).nightStyle, 'deep');
+            assert.strictEqual(configLib.normalize({ nightVolumeGuard: false }).nightVolumeGuard, false);
+            assert.strictEqual(configLib.normalize({}).nightVolumeGuard, true);
             assert.strictEqual(pMax.dialogBoostDb, 9);
             assert.strictEqual(pOrg.soundMode, 'original');
             assert.strictEqual(pOrg.tvParityGainDb, 6);
@@ -938,7 +948,7 @@ function runAll() {
                 assert.strictEqual(nb.soundMode, 'night');
                 assert.strictEqual(nb.nightMode, true);
                 assert.strictEqual(nb.tvParityGainDb, 6, 'UI Night preset must send tvParityGainDb=6');
-                assert.strictEqual(nb.dialogBoostDb, 3);
+                assert.strictEqual(nb.dialogBoostDb, 5);
                 assert.strictEqual(nb.enabled, undefined, 'sound mode preset must NOT touch enabled axis');
                 assert.strictEqual(elements.btnPresetNight.className, 'preset-btn active');
 
@@ -1554,7 +1564,7 @@ function runAll() {
         return test('index.js POST /config waits for helper configFingerprint sync (prevents stale UI telemetry)', function () {
             var savedCfg3 = {};
             var pollCount = 0;
-            var currentFp = 'true|cinema|spatial-ai|6.00|0.00|false|true|false|bit-exact|auto-mch|full|60|true|67108864|5.00|true|false';
+            var currentFp = 'true|cinema|spatial-ai|deep|6.00|0.00|false|true|false|bit-exact|auto-mch|full|60|true|67108864|5.00|true|false';
             var plugin3 = pluginFactory({
                 id: 'audio-bridge',
                 dir: __dirname,
@@ -1567,7 +1577,7 @@ function runAll() {
                         pollCount++;
                         var synced = pollCount >= 3;
                         var effDsp = !synced;
-                        var fp = synced ? 'true|original|spatial-ai|6.00|0.00|false|false|false|bit-exact|auto-mch|full|60|true|67108864|5.00|true|false' : currentFp;
+                        var fp = synced ? 'true|original|spatial-ai|deep|6.00|0.00|false|false|false|bit-exact|auto-mch|full|60|true|67108864|5.00|true|false' : currentFp;
                         return Promise.resolve({
                             stdout: 'UNIT=active\nNATIVE=inactive\n' + JSON.stringify({
                                 state: 'active',
@@ -2357,7 +2367,7 @@ function runAll() {
     });
 
     chain = chain.then(function () {
-        return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (including [D1]/[D2]/[D7]) & .vplugin compaction is ES5/CSP-safe and excludes helper-tests', function () {
+return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (including [D1]/[D2]/[D7]) & .vplugin compaction is ES5/CSP-safe and excludes helper-tests', function () {
             var dotnet = pack.resolveDotnetExe();
             var csproj = path.join(__dirname, 'helper-tests', 'AudioBridge.Tests.csproj');
             var b = childProcess.spawnSync(dotnet, ['build', csproj, '-c', 'Release', '--nologo'], {
@@ -3073,6 +3083,328 @@ function runAll() {
                 }, function (err) {
                     assert(String(err.message).indexOf('Permission denied') >= 0);
                     assert.strictEqual(srCallsC, 1, 'unrelated error must NOT trigger retry');
+                });
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Night Volume Guard + Night Style (deep/gentle) + --watch sound_manager isolation + UI wiring', function () {
+            // 1. Static isolation check: --watch and TvDspGuard must NEVER invoke NightVolumeGuard.RunCli or sound_manager_*_master_volume
+            var progSrc = fs.readFileSync(path.join(__dirname, 'helper', 'Program.cs'), 'utf8');
+            var tvGuardSrc = fs.readFileSync(path.join(__dirname, 'helper', 'TvDspGuard.cs'), 'utf8');
+            var nvgSrc = fs.readFileSync(path.join(__dirname, 'helper', 'NightVolumeGuard.cs'), 'utf8');
+            var runWatchIdx = progSrc.indexOf('private static int RunWatch(');
+            assert(runWatchIdx > 0, 'RunWatch not found in Program.cs');
+            var runWatchBody = progSrc.slice(runWatchIdx);
+            assert.strictEqual(runWatchBody.indexOf('NightVolumeGuard'), -1, 'RunWatch must NEVER reference NightVolumeGuard');
+            assert.strictEqual(runWatchBody.indexOf('sound_manager_'), -1, 'RunWatch must NEVER reference sound_manager');
+            assert.strictEqual(tvGuardSrc.indexOf('sound_manager_'), -1, 'TvDspGuard.cs must NEVER reference sound_manager');
+            assert.strictEqual(tvGuardSrc.indexOf('NightVolumeGuard'), -1, 'TvDspGuard.cs must NEVER reference NightVolumeGuard');
+            assert(nvgSrc.indexOf('sound_manager_get_master_volume') >= 0 && nvgSrc.indexOf('sound_manager_set_master_volume') >= 0, 'NightVolumeGuard.cs must bind master volume APIs');
+            assert(tvGuardSrc.indexOf('NightHysteresisMs = 15000') >= 0, 'TvDspGuard.cs must define extended NightHysteresisMs = 15000');
+
+            // 2. buildNightVolumeGuardCommand POSIX sh check & SpeakerSelection short-circuit
+            var cmdFull = helperLib.buildNightVolumeGuardCommand('full');
+            var cmdGentle = helperLib.buildNightVolumeGuardCommand('gentle');
+            assert.strictEqual(cmdFull.indexOf('\\'), -1, 'night vol guard command must be backslash-free');
+            assert(cmdFull.indexOf('--night-vol-guard --profile full') >= 0, 'full profile flag missing');
+            assert(cmdGentle.indexOf('--night-vol-guard --profile gentle') >= 0, 'gentle profile flag missing');
+            var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
+            if (fs.existsSync(shBin)) {
+                var rSyn = childProcess.spawnSync(shBin, ['-n', '-c', cmdFull], { encoding: 'utf8' });
+                assert.strictEqual(rSyn.status, 0, 'buildNightVolumeGuardCommand failed POSIX sh -n: ' + rSyn.stderr);
+                var rExt = childProcess.spawnSync(shBin, ['-c', 'vconftool(){ echo "file/private/sound/feature/SpeakerSelection, value = 2 (Int32)"; }; ' + cmdFull], { encoding: 'utf8' });
+                assert.strictEqual(rExt.status, 0);
+                var parsedExt = helperLib.parseJsonLine(rExt.stdout);
+                assert(parsedExt && parsedExt.ok === true && parsedExt.adjusted === false && parsedExt.reason === 'external-output', 'external SpeakerSelection must short-circuit without dotnet');
+                var rSpk0 = childProcess.spawnSync(shBin, ['-c', 'vconftool(){ echo "file/private/sound/feature/SpeakerSelection, value = 0 (Int32)"; }; ' + cmdFull], { encoding: 'utf8' });
+                assert.strictEqual(rSpk0.status, 0);
+                var parsedSpk0 = helperLib.parseJsonLine(rSpk0.stdout);
+                assert(parsedSpk0 && parsedSpk0.reason !== 'external-output', 'SpeakerSelection=0 must NOT short-circuit as external-output: ' + rSpk0.stdout);
+                var rErr = childProcess.spawnSync(shBin, ['-c', 'vconftool(){ echo "Error: cannot read key SpeakerSelection"; }; ' + cmdFull], { encoding: 'utf8' });
+                assert.strictEqual(rErr.status, 0);
+                var parsedErr = helperLib.parseJsonLine(rErr.stdout);
+                assert(parsedErr && parsedErr.reason !== 'external-output', 'malformed vconftool error stdout must NOT falsely short-circuit as external-output: ' + rErr.stdout);
+            }
+
+            // 3. End-to-end index.js ordering & trigger matrix (works during pause/idle, executes BEFORE writeHelperConfig / stopUnitOnly, respects toggle & nightStyle)
+            var savedCfg = configLib.normalize({ soundMode: 'night', nightStyle: 'deep', nightVolumeGuard: true, dialogBoostDb: 5 });
+            var trace = [];
+            var failVolGuardNext = false;
+            var mockHelperIdle = {
+                state: 'active',
+                musePid: 555,
+                output: 'tv-speakers',
+                activePath: 'idle',
+                mmpcmActive: false,
+                configFingerprint: ''
+            };
+            var plugin = pluginFactory({
+                id: 'audio-bridge',
+                dir: __dirname,
+                config: {
+                    get: function () { return savedCfg; },
+                    set: function (v) { savedCfg = v; }
+                },
+                execute: function (cmd) {
+                    if (cmd.indexOf('--night-vol-guard') >= 0) {
+                        var prof = cmd.indexOf('--profile gentle') >= 0 ? 'gentle' : 'full';
+                        trace.push('vol-guard:' + prof);
+                        if (failVolGuardNext) {
+                            failVolGuardNext = false;
+                            return Promise.reject(new Error('mock-vol-guard-err'));
+                        }
+                        var toVol = prof === 'gentle' ? 11 : 10;
+                        return Promise.resolve({ stdout: JSON.stringify({ ok: true, adjusted: true, from: 15, to: toVol, delta: toVol - 15, profile: prof, reason: 'stepped-down' }) + '\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('config.json.tmp') >= 0) {
+                        trace.push('write-cfg');
+                        return Promise.resolve({ stdout: '', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        trace.push('stop-unit');
+                        return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('--restore-only') >= 0) {
+                        trace.push('restore-now');
+                        return Promise.resolve({ stdout: '{"ok":true,"message":"restored"}\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('systemctl is-active ' + helperLib.UNIT_NAME + '.service') >= 0 && cmd.indexOf('NATIVE=') >= 0) {
+                        return Promise.resolve({ stdout: 'UNIT=active\nNATIVE=inactive\n' + JSON.stringify(mockHelperIdle) + '\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('PP_MOUNTED=') >= 0) {
+                        return Promise.resolve({ stdout: 'PP_MOUNTED=1\nPP_JSON_BEGIN\n{"pp_allow_all_HTTP_apps":false}\nPP_JSON_END\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('MOUNTED=') >= 0) {
+                        return Promise.resolve({ stdout: 'MOUNTED=0\nSHA=' + wrtProfile.STOCK_RUNTIME_SHA256 + '\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                }
+            });
+
+            function callPost(sub, bodyObj) {
+                return new Promise(function (resolve) {
+                    var req = new EventEmitter();
+                    req.method = 'POST';
+                    var res = {
+                        statusCode: 0, body: '', writableEnded: false,
+                        writeHead: function (c) { res.statusCode = c; },
+                        end: function (b) { res.body = String(b || ''); res.writableEnded = true; resolve(res); }
+                    };
+                    plugin.route(req, res, sub);
+                    if (bodyObj !== undefined) req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'));
+                    req.emit('end');
+                });
+            }
+
+            return plugin.start().then(function () {
+                // 3a. Night Deep -> Cinema (idle/paused) MUST run vol-guard:full BEFORE write-cfg
+                trace = [];
+                return plugin.cardSelect('preset.cinema');
+            }).then(function (r) {
+                assert.strictEqual(r.ok, true);
+                var iVg = trace.indexOf('vol-guard:full');
+                var iWc = trace.indexOf('write-cfg');
+                assert(iVg >= 0 && iWc > iVg, 'Night Deep -> Cinema must run vol-guard:full BEFORE writeHelperConfig: ' + JSON.stringify(trace));
+                var st = plugin.status();
+                assert(st.lastNightVolumeGuard && st.lastNightVolumeGuard.adjusted === true && st.lastNightVolumeGuard.from === 15 && st.lastNightVolumeGuard.to === 10, 'status() exposes lastNightVolumeGuard');
+
+                // 3b. Entering Night Deep (Cinema -> Night Deep) must NOT run vol-guard
+                trace = [];
+                return plugin.cardSelect('preset.night');
+            }).then(function (r) {
+                assert.strictEqual(r.ok, true);
+                assert.strictEqual(savedCfg.dialogBoostDb, 5, 'preset.night raises SW MCH dialogBoostDb to 5');
+                assert.strictEqual(trace.some(function (t) { return t.indexOf('vol-guard') === 0; }), false, 'Entering Night Deep must NOT run vol-guard');
+
+                // 3c. Night Deep -> Night Deep (slider change) must NOT run vol-guard
+                trace = [];
+                return callPost('config', { dialogBoostDb: 7 });
+            }).then(function () {
+                assert.strictEqual(trace.some(function (t) { return t.indexOf('vol-guard') === 0; }), false, 'Staying in Night Deep must NOT run vol-guard');
+
+                // 3d. Night Deep -> Night Gentle MUST run vol-guard:gentle BEFORE write-cfg & card() shows Gentle badge
+                trace = [];
+                return callPost('config', { nightStyle: 'gentle' });
+            }).then(function () {
+                var iVg = trace.indexOf('vol-guard:gentle');
+                var iWc = trace.indexOf('write-cfg');
+                assert(iVg >= 0 && iWc > iVg, 'Night Deep -> Night Gentle must run vol-guard:gentle BEFORE writeHelperConfig: ' + JSON.stringify(trace));
+                var cGentle = plugin.card();
+                assert.strictEqual(cGentle.rows[3].id, 'preset.night');
+                assert.strictEqual(cGentle.rows[3].value, 'Gentle', 'Control Center Night row must show Gentle when nightStyle=gentle');
+
+                // 3e. Exiting Night Gentle (AV=0) -> Cinema must NOT run vol-guard
+                trace = [];
+                return plugin.cardSelect('preset.cinema');
+            }).then(function () {
+                assert.strictEqual(trace.some(function (t) { return t.indexOf('vol-guard') === 0; }), false, 'Exiting Night Gentle (AV=0) must NOT run vol-guard');
+
+                // 3e2. Night Spatial (SM=5 + AI=1 + AV=1) shows Spatial badge and exits via vol-guard:gentle (already SM=5)
+                assert.strictEqual(configLib.normalize({ soundMode: 'night', nightStyle: 'spatial' }).nightStyle, 'spatial', 'config.js accepts nightStyle=spatial');
+                return callPost('config', { soundMode: 'night', nightStyle: 'spatial', nightVolumeGuard: true });
+            }).then(function () {
+                var cSpatial = plugin.card();
+                assert.strictEqual(cSpatial.rows[3].value, 'Spatial', 'Control Center Night row must show Spatial when nightStyle=spatial');
+                trace = [];
+                return plugin.cardSelect('preset.cinema');
+            }).then(function () {
+                var iVg = trace.indexOf('vol-guard:gentle');
+                var iWc = trace.indexOf('write-cfg');
+                assert(iVg >= 0 && iWc > iVg, 'Night Spatial -> Cinema must run vol-guard:gentle BEFORE writeHelperConfig: ' + JSON.stringify(trace));
+
+                // 3f. Night Deep with nightVolumeGuard=false -> Cinema must NOT run vol-guard
+                return callPost('config', { soundMode: 'night', nightStyle: 'deep', nightVolumeGuard: false });
+            }).then(function () {
+                trace = [];
+                return plugin.cardSelect('preset.cinema');
+            }).then(function () {
+                assert.strictEqual(trace.some(function (t) { return t.indexOf('vol-guard') === 0; }), false, 'nightVolumeGuard=false must skip vol-guard');
+
+                // 3g. Night Deep -> tvDspGuardMode='off' MUST run vol-guard:full BEFORE write-cfg
+                return callPost('config', { soundMode: 'night', nightStyle: 'deep', nightVolumeGuard: true, tvDspGuardMode: 'full' });
+            }).then(function () {
+                trace = [];
+                return callPost('config', { tvDspGuardMode: 'off' });
+            }).then(function () {
+                var iVg = trace.indexOf('vol-guard:full');
+                var iWc = trace.indexOf('write-cfg');
+                assert(iVg >= 0 && iWc > iVg, 'Night Deep -> tvDspGuardMode=off must run vol-guard:full BEFORE writeHelperConfig: ' + JSON.stringify(trace));
+
+                // 3h. Night Deep -> enabled=false MUST run vol-guard:full BEFORE stop-unit
+                return callPost('config', { soundMode: 'night', nightStyle: 'deep', nightVolumeGuard: true, tvDspGuardMode: 'full' });
+            }).then(function () {
+                trace = [];
+                return callPost('config', { enabled: false });
+            }).then(function () {
+                var iVg = trace.indexOf('vol-guard:full');
+                var iSu = trace.indexOf('stop-unit');
+                assert(iVg >= 0 && iSu > iVg, 'Night Deep -> enabled=false must run vol-guard:full BEFORE stopUnitOnly: ' + JSON.stringify(trace));
+
+                // 3i. POST /restore from Night Deep MUST run vol-guard:full BEFORE stop-unit
+                return callPost('config', { enabled: true, soundMode: 'night', nightStyle: 'deep', nightVolumeGuard: true });
+            }).then(function () {
+                trace = [];
+                return callPost('restore');
+            }).then(function () {
+                var iVg = trace.indexOf('vol-guard:full');
+                var iSu = trace.indexOf('stop-unit');
+                assert(iVg >= 0 && iSu > iVg, 'POST /restore from Night Deep must run vol-guard:full BEFORE stopUnitOnly: ' + JSON.stringify(trace));
+
+                // 3j. Vol-guard error must NEVER block mode switch
+                return callPost('config', { enabled: true, soundMode: 'night', nightStyle: 'deep', nightVolumeGuard: true });
+            }).then(function () {
+                trace = [];
+                failVolGuardNext = true;
+                return plugin.cardSelect('preset.cinema');
+            }).then(function (r) {
+                assert.strictEqual(r.ok, true, 'vol-guard error must not fail mode switch');
+                assert.strictEqual(savedCfg.soundMode, 'cinema');
+                return plugin.stop();
+            }).then(function () {
+                // 4. UI mock DOM check for cfgNightStyle & cfgNightVolGuard
+                var htmlN = ui.renderPage('1.5.2-beta');
+                assert(htmlN.indexOf('id="cfgNightStyle"') >= 0, 'UI must contain cfgNightStyle select');
+                assert(htmlN.indexOf('value="spatial"') >= 0, 'UI must contain Night Spatial option');
+                assert(htmlN.indexOf('id="cfgNightVolGuard"') >= 0, 'UI must contain cfgNightVolGuard checkbox');
+                var scriptMatchN = htmlN.match(/<script>([\s\S]*?)<\/script>/);
+                var elsN = {};
+                var listenersN = {};
+                function mkElN(id) {
+                    if (!elsN[id]) {
+                        elsN[id] = {
+                            id: id, value: '', textContent: '', title: '', checked: false, disabled: false,
+                            className: '', style: { display: '' },
+                            addEventListener: function (ev, fn) { listenersN[id + ':' + ev] = fn; }
+                        };
+                    }
+                    return elsN[id];
+                }
+                var postedN = [];
+                var statusObjN = {
+                    version: '1.5.2-beta',
+                    running: true,
+                    unitState: 'active',
+                    config: configLib.normalize({ soundMode: 'night', nightStyle: 'gentle', nightVolumeGuard: true, dialogBoostDb: 5 }),
+                    helper: { state: 'active', output: 'tv-speakers', activePath: 'idle' },
+                    logs: []
+                };
+                var sandboxN = {
+                    document: { getElementById: mkElN, execCommand: function () { return true; } },
+                    window: { location: { href: 'http://tv.local:8099/plugins/audio-bridge/s/test/api/ui' } },
+                    fetch: function (url, opts) {
+                        if (url === 'config' && opts && opts.body) postedN.push(JSON.parse(opts.body));
+                        return Promise.resolve({
+                            ok: true, status: 200,
+                            text: function () { return Promise.resolve(JSON.stringify(statusObjN)); }
+                        });
+                    },
+                    setInterval: null, clearInterval: null, Promise: Promise
+                };
+                vm.runInNewContext(scriptMatchN[1], sandboxN);
+                return new Promise(function (resolve) { setTimeout(resolve, 20); }).then(function () {
+                    assert.strictEqual(elsN.cfgNightStyle.value, 'gentle');
+                    assert.strictEqual(elsN.cfgNightStyle.disabled, false, 'Night Style must be enabled when soundMode === night');
+                    assert.strictEqual(elsN.cfgNightVolGuard.checked, true);
+                    assert(elsN.modeHint.textContent.indexOf('Night Gentle') >= 0, 'modeHint must reflect Night Gentle');
+                    listenersN['btnSave:click']();
+                    return new Promise(function (resolve) { setTimeout(resolve, 20); });
+                }).then(function () {
+                    assert(postedN.length >= 1, 'btnSave must POST config');
+                    assert.strictEqual(postedN[0].nightStyle, 'gentle');
+                    assert.strictEqual(postedN[0].nightVolumeGuard, true);
+
+                    // 5. [NV2] External-output fast-skip via fresh disk status.json (<3s) + fail-closed when stale (>5s)
+                    var nvTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-nv2-'));
+                    var nvStatusFile = path.join(nvTmpDir, 'status.json');
+                    var nv2Cfg = configLib.normalize({ soundMode: 'night', nightStyle: 'deep', nightVolumeGuard: true });
+                    var nv2VolGuardCalls = 0;
+                    var nv2Pl = pluginFactory({
+                        id: 'audio-bridge',
+                        dir: __dirname,
+                        statusPath: nvStatusFile,
+                        config: {
+                            get: function () { return nv2Cfg; },
+                            set: function (v) { nv2Cfg = v; }
+                        },
+                        execute: function (cmd) {
+                            if (cmd.indexOf('--night-vol-guard') >= 0) {
+                                nv2VolGuardCalls++;
+                                return Promise.resolve({ stdout: JSON.stringify({ ok: true, adjusted: false, reason: 'external-output', profile: 'full' }) + '\n', exit_code: 0 });
+                            }
+                            if (cmd.indexOf('PP_MOUNTED=') >= 0) return Promise.resolve({ stdout: 'PP_MOUNTED=0\n', exit_code: 0 });
+                            if (cmd.indexOf('MOUNTED=') >= 0) return Promise.resolve({ stdout: 'MOUNTED=0\nSHA=' + wrtProfile.STOCK_RUNTIME_SHA256 + '\n', exit_code: 0 });
+                            return Promise.resolve({ stdout: 'UNIT=active\nNATIVE=inactive\n{"state":"active"}\n', exit_code: 0 });
+                        }
+                    });
+                    fs.writeFileSync(nvStatusFile, JSON.stringify({
+                        state: 'active',
+                        speakerSelection: 2,
+                        output: 'earc',
+                        updatedAtUtc: new Date().toISOString()
+                    }), 'utf8');
+                    return nv2Pl.start().then(function () {
+                        return nv2Pl.cardSelect('preset.cinema');
+                    }).then(function () {
+                        assert.strictEqual(nv2VolGuardCalls, 0, '[NV2] fresh external status.json (<3s) must skip root FIFO --night-vol-guard');
+                        assert.strictEqual(nv2Pl.status().lastNightVolumeGuard.reason, 'external-output-cached');
+                        // Re-enter Night Deep and make status.json stale (10s old) -> MUST fail-closed and call --night-vol-guard
+                        return nv2Pl.cardSelect('preset.night');
+                    }).then(function () {
+                        fs.writeFileSync(nvStatusFile, JSON.stringify({
+                            state: 'active',
+                            speakerSelection: 2,
+                            output: 'earc',
+                            updatedAtUtc: new Date(Date.now() - 10000).toISOString()
+                        }), 'utf8');
+                        return nv2Pl.cardSelect('preset.cinema');
+                    }).then(function () {
+                        assert.strictEqual(nv2VolGuardCalls, 1, '[NV2] stale status.json (>3s) must fail-closed and run --night-vol-guard');
+                        return nv2Pl.stop();
+                    }).then(function () {
+                        try { fs.rmSync(nvTmpDir, { recursive: true, force: true }); } catch (e) {}
+                    });
                 });
             });
         });

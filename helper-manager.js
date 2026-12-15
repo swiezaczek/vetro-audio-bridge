@@ -150,6 +150,16 @@ function buildStopCleanupCommand() {
         'if [ -f ' + LAST_VERIFY_PATH + ' ]; then cat ' + LAST_VERIFY_PATH + '; fi';
 }
 
+function buildNightVolumeGuardCommand(profile) {
+    var safeProfile = profile === 'gentle' ? 'gentle' : 'full';
+    return 'set -- x $(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null); ' +
+        'case "$5" in 0|""|*[!0-9]*) ' +
+        'if [ -f ' + DLL_PATH + ' ]; then ' +
+        'DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --night-vol-guard --profile ' + safeProfile + '; ' +
+        'else echo \'{"ok":false,"adjusted":false,"profile":"' + safeProfile + '","reason":"helper-not-staged"}\'; fi ;; ' +
+        '*) echo \'{"ok":true,"adjusted":false,"profile":"' + safeProfile + '","reason":"external-output"}\' ;; esac';
+}
+
 function createHelperManager(opts) {
     opts = opts || {};
     var pluginDir = opts.pluginDir || __dirname;
@@ -209,6 +219,7 @@ function createHelperManager(opts) {
             enabled: cfg.enabled !== false,
             soundMode: cfg.soundMode,
             cinemaStyle: cfg.cinemaStyle,
+            nightStyle: cfg.nightStyle,
             tvParityGainDb: cfg.tvParityGainDb,
             dialogBoostDb: cfg.dialogBoostDb,
             extraDialog: cfg.extraDialog === true,
@@ -365,6 +376,19 @@ function createHelperManager(opts) {
         });
     }
 
+    function stepDownNightVolume(profile) {
+        if (typeof execFn !== 'function') {
+            return Promise.resolve({ ok: false, adjusted: false, profile: profile === 'gentle' ? 'gentle' : 'full', reason: 'exec-unavailable' });
+        }
+        var cmd = buildNightVolumeGuardCommand(profile);
+        return execFn(cmd, 4000).then(function (r) {
+            if (r && r.timed_out) {
+                return { ok: false, adjusted: false, profile: profile === 'gentle' ? 'gentle' : 'full', reason: 'timeout' };
+            }
+            return parseJsonLine(r && r.stdout) || { ok: false, adjusted: false, profile: profile === 'gentle' ? 'gentle' : 'full', reason: 'unparseable-reply' };
+        });
+    }
+
     function stopAndCleanup() {
         var stopStartedMs = Date.now();
         return stopUnitOnly().catch(function () { return { cleanStopped: false }; }).then(function (stopRes) {
@@ -410,6 +434,7 @@ function createHelperManager(opts) {
         readStatus: readStatus,
         restoreNow: restoreNow,
         verifyStock: verifyStock,
+        stepDownNightVolume: stepDownNightVolume,
         stopAndCleanup: stopAndCleanup
     };
 }
@@ -426,5 +451,6 @@ module.exports = {
     buildRestoreTvDspSnippet: buildRestoreTvDspSnippet,
     buildStopUnitCommand: buildStopUnitCommand,
     buildStopCleanupCommand: buildStopCleanupCommand,
+    buildNightVolumeGuardCommand: buildNightVolumeGuardCommand,
     createHelperManager: createHelperManager
 };

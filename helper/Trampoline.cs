@@ -24,6 +24,7 @@ public sealed class DspConfig
     public bool Enabled { get; set; } = true;
     public string SoundMode { get; set; } = "cinema";       // "cinema" | "dialog" | "night" | "original"
     public string CinemaStyle { get; set; } = "spatial-ai"; // "spatial-ai" | "spatial-smooth" | "amplify-3d" | "living-room" | "3d-surround" | "pure"
+    public string NightStyle { get; set; } = "deep";        // "deep" (SM=1 + AV=1 + EQ) | "spatial" (SM=5 + AI=1 + AV=1 + Vocal) | "gentle" (SM=1 + AV=0 + EQ)
     public double TvParityGainDb { get; set; } = 6.0;    // 0.0 .. 9.0 dB (exclusively for SW mmpcmsink on TV Speakers)
     public double DialogBoostDb { get; set; } = 0.0;     // 0.0 .. 9.0 dB (discrete FC via mix-matrix on SW 5.1/7.1; AI vocal filter / C500 EQ on TV HW/PP/2.0)
     public bool ExtraDialog { get; set; } = false;       // +3.0 dB extra dialog boost toggle (clamped to 9.0 dB total)
@@ -55,6 +56,9 @@ public sealed class DspConfig
         if (CinemaStyle != "spatial-ai" && CinemaStyle != "spatial-smooth" &&
             CinemaStyle != "living-room" && CinemaStyle != "3d-surround" && CinemaStyle != "amplify-3d" && CinemaStyle != "pure")
             CinemaStyle = "spatial-ai";
+
+        if (NightStyle != "deep" && NightStyle != "spatial" && NightStyle != "gentle")
+            NightStyle = "deep";
 
         if (double.IsNaN(TvParityGainDb) || double.IsInfinity(TvParityGainDb)) TvParityGainDb = 6.0;
         TvParityGainDb = Math.Clamp(TvParityGainDb, 0.0, 9.0);
@@ -96,7 +100,7 @@ public sealed class DspConfig
 
     public string Fingerprint() =>
         Compat.Invariant(
-            $"{Enabled}|{SoundMode}|{CinemaStyle}|{TvParityGainDb:F2}|{DialogBoostDb:F2}|{ExtraDialog}|{LimiterEnabled}|{NightMode}|{EarcDspMode}|{OutputMode}|{TvDspGuardMode}|{FastRenderingMs}|{VodBufferTuning}|{HttpMaxRingBufferBytes}|{HttpBufferingTimeSec:F2}|{Ac3DialogBoost}|{Eac3DialogBoost}");
+            $"{Enabled}|{SoundMode}|{CinemaStyle}|{NightStyle}|{TvParityGainDb:F2}|{DialogBoostDb:F2}|{ExtraDialog}|{LimiterEnabled}|{NightMode}|{EarcDspMode}|{OutputMode}|{TvDspGuardMode}|{FastRenderingMs}|{VodBufferTuning}|{HttpMaxRingBufferBytes}|{HttpBufferingTimeSec:F2}|{Ac3DialogBoost}|{Eac3DialogBoost}");
 }
 
 public sealed record EffectiveDspPlan(
@@ -434,7 +438,12 @@ public static class Trampoline
             ? $"external-{cfg.EarcDspMode}"
             : cfg.SoundMode switch
             {
-                "night" => "tv-speakers-night-dsp",
+                "night" => cfg.NightStyle switch
+                {
+                    "gentle" => "tv-speakers-night-gentle-dsp",
+                    "spatial" => "tv-speakers-night-spatial-dsp",
+                    _ => "tv-speakers-night-dsp"
+                },
                 "dialog" => "tv-speakers-dialog-dsp",
                 _ => cfg.CinemaStyle switch
                 {

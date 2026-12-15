@@ -85,6 +85,8 @@ function renderPage(version) {
         '    <div id="rowDialog" class="row"><div><div class="lbl">Dialog Boost (<span id="valDialog">0</span> dB) <span class="chip ok">Live</span></div><div class="hint">0..9 dB · Clear Dialog (6 dB) keeps Spatial AI=1 + vocal/treble filter on HW/2.0/4.0 (zero Atmos loss) and discrete +6 dB FC on SW 3.0–7.1; Max Dialog (9 dB) uses Speech Isolation C500 (AV=0, no collapse) on HW/2.0/4.0 and Spatial AI=1 +9 dB FC on SW 3.0–7.1</div></div><input type="range" id="cfgDialog" min="0" max="9" step="1"></div>\n' +
         '    <div id="rowLimiter" class="row"><div><div class="lbl">Soft Limiter (rglimiter) <span class="chip ok">Live</span></div><div class="hint">0 ms peak protection on SW streams (TV / eARC PCM / BT); Standby on HW &amp; PlusPlayer</div></div><input type="checkbox" id="cfgLimiter"></div>\n' +
         '    <div id="rowCinemaStyle" class="row"><div><div class="lbl">Cinema Style <span class="chip ok">Live</span></div><div class="hint">Spatial Cinema keeps full Original AI=1 spaciousness + Amplify (+6 dB SW parity); Smooth Spatial adds the vocal/treble filter; Cinema Loud uses AI=0 + DNSE 3D; Warm uses Open Cinema EQ; Pure uses flat Standard</div></div><select id="cfgCinemaStyle"><option value="spatial-ai">Spatial Cinema (AI=1, Recommended)</option><option value="spatial-smooth">Smooth Spatial (AI=1 + Vocal Filter)</option><option value="amplify-3d">Cinema Loud (AI=0 + 3D)</option><option value="living-room">Warm Cinema (Open Cinema EQ)</option><option value="3d-surround">3D Surround (SM=1 + 3D)</option><option value="pure">Pure (Flat Standard)</option></select></div>\n' +
+        '    <div id="rowNightStyle" class="row"><div><div class="lbl">Night Style <span class="chip ok">Live</span></div><div class="hint">Night Deep uses SM=1 + AutoVolume AGC (AV=1) + Soft Night EQ for max bass cut &amp; late-night control; Night Spatial keeps full Amplify + AI=1 spatiality + AV=1 AGC + vocal/treble filter (smaller loudness gap); Night Gentle keeps AV=0 for matched loudness with Cinema/Dialog</div></div><select id="cfgNightStyle"><option value="deep">Night Deep (AV=1 AGC + Soft Night EQ, Recommended)</option><option value="spatial">Night Spatial (SM=5 + AI=1 + AV=1 + Vocal Filter)</option><option value="gentle">Night Gentle (Matched Loudness, AV=0)</option></select></div>\n' +
+        '    <div id="rowNightVolGuard" class="row"><div><div class="lbl">Night Volume Guard <span class="chip ok">Live</span></div><div class="hint">Automatically steps TV Master Volume downward (TV speakers only, works during pause/idle, never raises 0) right before exiting Night Deep (AV=1) so switching to Cinema, Dialog, or Original never blasts</div></div><input type="checkbox" id="cfgNightVolGuard"></div>\n' +
         '    <div class="sep">Advanced &amp; Layer 0A Engine</div>\n' +
         '    <div class="row"><div><div class="lbl">Enable Layer 0A Engine</div><div class="hint">Independent of Original mode · Disabling stops watcher &amp; restores stock (0 MB RAM)</div></div><input type="checkbox" id="cfgEnabled"></div>\n' +
         '    <div class="row"><div><div class="lbl">Dolby Digital (AC-3) Dialog Boost <span class="chip warn">Next stream</span></div><div class="hint">Enabled by default on TV speakers (outside Original mode): decodes plain Dolby Digital (AC-3, zero Atmos metadata) via Audio Bridge for true discrete Center-channel boost (+6/+9 dB). Keeps Original (TV Stock) and eARC/Pass-Through on stock HW.</div></div><input type="checkbox" id="cfgAc3Boost"></div>\n' +
@@ -99,7 +101,7 @@ function renderPage(version) {
         '    <div class="row"><div><div class="lbl">VOD Ring Buffer (MB) <span class="chip warn">Next stream</span></div><div class="hint">5 .. 128 MB (default 64 MB, next stream start)</div></div><input type="number" id="cfgRingMb" min="5" max="128" step="1" value="64"></div>\n' +
         '    <div class="row"><div><div class="lbl">VOD Buffering Time (s) <span class="chip warn">Next stream</span></div><div class="hint">1.0 .. 15.0 s (default 5.0 s, next stream start)</div></div><input type="number" id="cfgBufSec" min="1" max="15" step="0.5" value="5.0"></div>\n' +
         '    <div class="row"><div><div class="lbl">WRT 28.1.0 DeviceProfile CDP</div><div class="hint">Optional RAM runtime.js hook for WebApps</div></div><input type="checkbox" id="cfgWrt"></div>\n' +
-        '    <div id="hdrNote" class="hint" style="margin-top:8px">Live vs Next Stream: Sound modes, Cinema Style, Dialog Boost, Limiter, Samsung Amplify handling, 7-Band EQ, and SW Output Mode apply live mid-stream (0 ms); VOD HTTP buffer and Fast Rendering apply on next stream start.</div>\n' +
+        '    <div id="hdrNote" class="hint" style="margin-top:8px">Live vs Next Stream: Sound modes, Cinema Style, Night Style, Dialog Boost, Limiter, Samsung Amplify handling, 7-Band EQ, and SW Output Mode apply live mid-stream (0 ms); VOD HTTP buffer and Fast Rendering apply on next stream start.</div>\n' +
         '    <div class="actions"><button id="btnSave" class="primary">Apply Settings</button></div>\n' +
         '  </div>\n' +
         '</div>\n' +
@@ -296,6 +298,8 @@ function renderPage(version) {
         '      $("cfgAc3Boost").checked=c.ac3DialogBoost!==false;\n' +
         '      $("cfgEac3Boost").checked=c.eac3DialogBoost===true;\n' +
         '      $("cfgCinemaStyle").value=c.cinemaStyle||"spatial-ai";\n' +
+        '      if($("cfgNightStyle"))$("cfgNightStyle").value=c.nightStyle||"deep";\n' +
+        '      if($("cfgNightVolGuard"))$("cfgNightVolGuard").checked=c.nightVolumeGuard!==false;\n' +
         '      $("cfgHttpRoute").checked=c.routeHttpToMuse!==false;\n' +
         '      $("cfgOutputMode").value=c.outputMode||"auto-mch";\n' +
         '      $("cfgGuard").value=c.tvDspGuardMode||"full";\n' +
@@ -317,6 +321,8 @@ function renderPage(version) {
         '      setRowDisabled("rowGuard","cfgGuard",modesDisabled);\n' +
         '      setRowDisabled("rowLimiter","cfgLimiter",modesDisabled);\n' +
         '      setRowDisabled("rowCinemaStyle","cfgCinemaStyle",modesDisabled||lastSoundMode!=="cinema");\n' +
+        '      setRowDisabled("rowNightStyle","cfgNightStyle",modesDisabled||lastSoundMode!=="night");\n' +
+        '      setRowDisabled("rowNightVolGuard","cfgNightVolGuard",c.enabled===false);\n' +
         '      var mh=$("modeHint");\n' +
         '      if(mh){\n' +
         '        if(c.enabled===false)mh.textContent="Layer 0A Engine is Off — enable it below to use sound modes or DTS/TrueHD.";\n' +
@@ -324,7 +330,8 @@ function renderPage(version) {
         '        else if(lastSoundMode==="original")mh.textContent="Original (TV Stock) active — unlocks DTS / TrueHD / FLAC in 24-bit bit-exact bypass while leaving all Samsung TV sound modes, AI Sound+, AutoVolume, and EQ untouched.";\n' +
         '        else{\n' +
         '          var csLbl=c.cinemaStyle==="spatial-smooth"?"Smooth Spatial":(c.cinemaStyle==="amplify-3d"?"Cinema Loud":(c.cinemaStyle==="3d-surround"?"3D Surround":(c.cinemaStyle==="living-room"?"Warm Cinema":(c.cinemaStyle==="pure"?"Pure":"Spatial Cinema"))));\n' +
-        '          mh.textContent="Active mode: "+(lastSoundMode==="night"?"Night (AutoVolume + Soft Night EQ)":(lastSoundMode==="dialog"?((c.dialogBoostDb||0)+(c.extraDialog?3:0)>=9?"Max Dialog (C500 on HW/2.0/4.0; Spatial AI +9 dB FC on SW 3.0–7.1)":"Clear Dialog (Spatial AI + Vocal Filter on HW/2.0/4.0; Spatial AI +6 dB FC on SW 3.0–7.1)"):"Cinema ("+csLbl+")"))+".";\n' +
+        '          var nsLbl=c.nightStyle==="gentle"?"Night Gentle (Matched Loudness, AV=0 + Soft Night EQ)":(c.nightStyle==="spatial"?"Night Spatial (Amplify + AI=1 + AutoVolume AGC + Vocal Filter / SW FC)":"Night Deep (AutoVolume AGC + Soft Night EQ)");\n' +
+        '          mh.textContent="Active mode: "+(lastSoundMode==="night"?nsLbl:(lastSoundMode==="dialog"?((c.dialogBoostDb||0)+(c.extraDialog?3:0)>=9?"Max Dialog (C500 on HW/2.0/4.0; Spatial AI +9 dB FC on SW 3.0–7.1)":"Clear Dialog (Spatial AI + Vocal Filter on HW/2.0/4.0; Spatial AI +6 dB FC on SW 3.0–7.1)"):"Cinema ("+csLbl+")"))+".";\n' +
         '        }\n' +
         '      }\n' +
         '    }\n' +
@@ -357,13 +364,13 @@ function renderPage(version) {
         '    if(id==="preset.cinema"){p={soundMode:"cinema",tvParityGainDb:6,dialogBoostDb:0,extraDialog:false,limiterEnabled:true,nightMode:false};if(ext)p.earcDspMode="bit-exact";}\n' +
         '    else if(id==="preset.dialog"){p={soundMode:"dialog",tvParityGainDb:6,dialogBoostDb:6,extraDialog:false,limiterEnabled:true,nightMode:false};if(ext)p.earcDspMode="keep-dsp";}\n' +
         '    else if(id==="preset.maxdialog"){p={soundMode:"dialog",tvParityGainDb:6,dialogBoostDb:9,extraDialog:false,limiterEnabled:true,nightMode:false};if(ext)p.earcDspMode="keep-dsp";}\n' +
-        '    else if(id==="preset.night"){p={soundMode:"night",tvParityGainDb:6,dialogBoostDb:3,extraDialog:false,limiterEnabled:true,nightMode:true};if(ext)p.earcDspMode="keep-dsp";}\n' +
+        '    else if(id==="preset.night"){p={soundMode:"night",tvParityGainDb:6,dialogBoostDb:5,extraDialog:false,limiterEnabled:true,nightMode:true};if(ext)p.earcDspMode="keep-dsp";}\n' +
         '    else if(id==="preset.original")p={soundMode:"original",tvParityGainDb:6,dialogBoostDb:0,extraDialog:false,limiterEnabled:false,nightMode:false,earcDspMode:"bit-exact"};\n' +
         '    if(p)postConfig(p,"Mode applied.");\n' +
         '  }\n' +
-        '  var dirtyIds=["cfgEnabled","cfgAc3Boost","cfgEac3Boost","cfgCinemaStyle","cfgHttpRoute","cfgOutputMode","cfgGuard","cfgGain","cfgDialog","cfgLimiter","cfgEarc","cfgFr","cfgVod","cfgRingMb","cfgBufSec","cfgWrt"];\n' +
+        '  var dirtyIds=["cfgEnabled","cfgAc3Boost","cfgEac3Boost","cfgCinemaStyle","cfgNightStyle","cfgNightVolGuard","cfgHttpRoute","cfgOutputMode","cfgGuard","cfgGain","cfgDialog","cfgLimiter","cfgEarc","cfgFr","cfgVod","cfgRingMb","cfgBufSec","cfgWrt"];\n' +
         '  for(var i=0;i<dirtyIds.length;i++){\n' +
-        '    $(dirtyIds[i]).addEventListener("change",function(){dirty=true;});\n' +
+        '    if($(dirtyIds[i]))$(dirtyIds[i]).addEventListener("change",function(){dirty=true;});\n' +
         '  }\n' +
         '  $("cfgGain").addEventListener("input",function(){dirty=true;$("valGain").textContent=this.value;});\n' +
         '  $("cfgDialog").addEventListener("input",function(){dirty=true;$("valDialog").textContent=this.value;});\n' +
@@ -387,6 +394,8 @@ function renderPage(version) {
         '      eac3DialogBoost:$("cfgEac3Boost").checked,\n' +
         '      soundMode:lastSoundMode,\n' +
         '      cinemaStyle:$("cfgCinemaStyle").value,\n' +
+        '      nightStyle:$("cfgNightStyle")?$("cfgNightStyle").value:"deep",\n' +
+        '      nightVolumeGuard:$("cfgNightVolGuard")?$("cfgNightVolGuard").checked:true,\n' +
         '      extraDialog:false,\n' +
         '      routeHttpToMuse:$("cfgHttpRoute").checked,\n' +
         '      outputMode:$("cfgOutputMode").value,\n' +

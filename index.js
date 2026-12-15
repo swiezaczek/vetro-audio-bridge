@@ -54,6 +54,7 @@ function expectedHelperFingerprint(cfg) {
         cfg.enabled ? 'true' : 'false',
         cfg.soundMode,
         cfg.cinemaStyle,
+        cfg.nightStyle,
         Number(cfg.tvParityGainDb).toFixed(2),
         Number(cfg.dialogBoostDb).toFixed(2),
         cfg.extraDialog ? 'true' : 'false',
@@ -69,6 +70,23 @@ function expectedHelperFingerprint(cfg) {
         cfg.ac3DialogBoost ? 'true' : 'false',
         cfg.eac3DialogBoost ? 'true' : 'false'
     ].join('|');
+}
+
+function isNightAgcActiveConfig(cfg) {
+    return Boolean(cfg && cfg.enabled && cfg.soundMode === 'night' && cfg.tvDspGuardMode !== 'off' && cfg.nightStyle !== 'gentle');
+}
+
+function nightVolumeExitProfile(prev, next) {
+    if (prev && (prev.nightStyle === 'spatial' || prev.tvDspGuardMode === 'keep-tone')) return 'gentle';
+    if (!next || !next.enabled || next.soundMode === 'original' || next.tvDspGuardMode === 'off') return 'full';
+    if (next.soundMode === 'night' && next.nightStyle === 'gentle') return 'gentle';
+    if (next.soundMode === 'cinema' && (next.cinemaStyle === 'living-room' || next.cinemaStyle === '3d-surround' || next.cinemaStyle === 'pure')) return 'gentle';
+    return 'full';
+}
+
+function shouldRunNightVolumeGuard(prev, next) {
+    if (!next || next.nightVolumeGuard === false) return false;
+    return isNightAgcActiveConfig(prev) && !isNightAgcActiveConfig(next);
 }
 
 function sendJson(res, code, obj) {
@@ -103,6 +121,7 @@ module.exports = function (ctx) {
     var refreshInFlight = null;
     var refreshGen = 0;
     var lastDiagnosticReport = '';
+    var lastNightVolumeGuard = null;
     var queue = Promise.resolve();
 
     function invalidateStatusCache() {
@@ -368,6 +387,7 @@ module.exports = function (ctx) {
             lastVerify: tryReadLastVerify(),
             httpRouting: lastHttpStatus,
             wrt: lastWrtStatus,
+            lastNightVolumeGuard: lastNightVolumeGuard,
             lastError: lastError,
             logs: logs.slice()
         };
@@ -437,6 +457,57 @@ module.exports = function (ctx) {
         return p;
     }
 
+    function runNightVolumeGuardIfNeeded(prev, next) {
+        if (!shouldRunNightVolumeGuard(prev, next)) {
+            return Promise.resolve(null);
+        }
+        var profile = nightVolumeExitProfile(prev, next);
+        // [NV2]: Fast-skip root FIFO vconftool/dotnet spawn when fresh disk status.json (< 3 s) proves external output (speakerSelection != 0).
+        // Fail-closed: if status.json is missing, stale, or speakerSelection is null/0, always invoke helper.stepDownNightVolume(profile).
+        var diskH = tryReadDiskHelper();
+        if (diskH && typeof diskH.speakerSelection === 'number' && diskH.speakerSelection !== 0 && diskH.updatedAtUtc) {
+            var ageMs = Date.now() - Date.parse(diskH.updatedAtUtc);
+            if (isFinite(ageMs) && ageMs >= -1000 && ageMs < 3000) {
+                var skipped = {
+                    at: new Date().toISOString(),
+                    ok: true,
+                    adjusted: false,
+                    from: null,
+                    to: null,
+                    delta: 0,
+                    profile: profile,
+                    reason: 'external-output-cached'
+                };
+                lastNightVolumeGuard = skipped;
+                log('night volume guard: external-output-cached (spk=' + diskH.speakerSelection + ', ' + profile + ')');
+                return Promise.resolve(skipped);
+            }
+        }
+        return helper.stepDownNightVolume(profile).then(function (vr) {
+            if (vr && typeof vr === 'object') {
+                lastNightVolumeGuard = {
+                    at: new Date().toISOString(),
+                    ok: Boolean(vr.ok),
+                    adjusted: Boolean(vr.adjusted),
+                    from: typeof vr.from === 'number' ? vr.from : null,
+                    to: typeof vr.to === 'number' ? vr.to : null,
+                    delta: typeof vr.delta === 'number' ? vr.delta : 0,
+                    profile: vr.profile || profile,
+                    reason: vr.reason || ''
+                };
+                if (vr.adjusted) {
+                    log('night volume guard: TV volume ' + vr.from + ' -> ' + vr.to + ' (' + lastNightVolumeGuard.profile + ')');
+                } else if (vr.reason) {
+                    log('night volume guard: ' + vr.reason + ' (' + lastNightVolumeGuard.profile + ')');
+                }
+            }
+            return vr;
+        }).catch(function (vErr) {
+            log('night volume guard error (continuing): ' + (vErr && vErr.message || vErr));
+            return null;
+        });
+    }
+
     function applyConfigChange(patch) {
         return serial(function () {
             var prev = getConfig();
@@ -444,18 +515,18 @@ module.exports = function (ctx) {
             invalidateStatusCache();
             lastError = null;
             var watcherRestarted = false;
-            var p;
-            if (!next.enabled) {
-                // Keep 0 MB idle RAM when disabled and guarantee stock restoration without race
-                p = helper.stopUnitOnly().catch(function () {}).then(function () {
-                    return syncHttpRouting(false).catch(function (hErr) {
-                        log('http routing unmount error: ' + (hErr && hErr.message || hErr));
+            var p = runNightVolumeGuardIfNeeded(prev, next).then(function () {
+                if (!next.enabled) {
+                    // Keep 0 MB idle RAM when disabled and guarantee stock restoration without race
+                    return helper.stopUnitOnly().catch(function () {}).then(function () {
+                        return syncHttpRouting(false).catch(function (hErr) {
+                            log('http routing unmount error: ' + (hErr && hErr.message || hErr));
+                        });
+                    }).then(function () {
+                        return helper.restoreNow();
                     });
-                }).then(function () {
-                    return helper.restoreNow();
-                });
-            } else {
-                p = helper.readStatus().catch(function () {
+                }
+                return helper.readStatus().catch(function () {
                     return { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: null };
                 }).then(function (st) {
                     lastHelperStatus = st;
@@ -479,7 +550,7 @@ module.exports = function (ctx) {
                     }
                     return null;
                 });
-            }
+            });
             if (prev.wrtDeviceProfile !== next.wrtDeviceProfile) {
                 p = p.then(function () {
                     return syncWrtProfile(next.wrtDeviceProfile).catch(function (wErr) {
@@ -491,7 +562,7 @@ module.exports = function (ctx) {
                 });
             }
             return p.then(function () {
-                log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
+                log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' nightStyle=' + next.nightStyle + ' nightVolGuard=' + next.nightVolumeGuard + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
                 var expectedFp = expectedHelperFingerprint(next);
                 invalidateStatusCache();
                 function waitHelperSync(live, left) {
@@ -812,6 +883,9 @@ module.exports = function (ctx) {
             swChannels: h.swChannels != null ? h.swChannels : null,
             soundMode: cfg.soundMode,
             cinemaStyle: cfg.cinemaStyle,
+            nightStyle: cfg.nightStyle,
+            nightVolumeGuard: cfg.nightVolumeGuard,
+            lastNightVolumeGuard: lastNightVolumeGuard,
             effectiveDsp: Boolean(h.effectiveDsp),
             outputMode: h.effectiveOutputMode || cfg.outputMode,
             nightMode: cfg.nightMode,
@@ -896,11 +970,13 @@ module.exports = function (ctx) {
             : (cfg.cinemaStyle === 'living-room' ? 'Warm'
             : (cfg.cinemaStyle === 'pure' ? 'Pure' : ''))));
 
+        var nightVal = cfg.nightStyle === 'gentle' ? 'Gentle' : (cfg.nightStyle === 'spatial' ? 'Spatial' : '');
+
         var rows = [
             { id: 'preset.cinema',    label: 'Cinema',           value: cinemaVal, ticked: active === 'preset.cinema' },
             { id: 'preset.dialog',    label: 'Clear Dialog',     value: '',        ticked: active === 'preset.dialog' },
             { id: 'preset.maxdialog', label: 'Max Dialog',       value: '',        ticked: active === 'preset.maxdialog' },
-            { id: 'preset.night',     label: 'Night',            value: '',        ticked: active === 'preset.night' },
+            { id: 'preset.night',     label: 'Night',            value: nightVal,  ticked: active === 'preset.night' },
             { id: 'preset.original',  label: 'Original (TV Stock)', value: '',        ticked: active === 'preset.original' }
         ];
 
@@ -971,9 +1047,12 @@ module.exports = function (ctx) {
             serial(function () {
                 lastDiagnosticReport = '';
                 invalidateStatusCache();
-                saveConfig({ enabled: false, wrtDeviceProfile: false });
-                // Stop watcher FIRST so --restore-only never races with the running watcher on /proc/<pid>/mem!
-                return helper.stopUnitOnly().catch(function () {}).then(function () {
+                var prevRestoreCfg = getConfig();
+                var nextRestoreCfg = saveConfig({ enabled: false, wrtDeviceProfile: false });
+                // Step down TV Master Volume FIRST if exiting Night Deep, then stop watcher BEFORE --restore-only!
+                return runNightVolumeGuardIfNeeded(prevRestoreCfg, nextRestoreCfg).then(function () {
+                    return helper.stopUnitOnly().catch(function () {});
+                }).then(function () {
                     return syncWrtProfile(false).catch(function () {});
                 }).then(function () {
                     return syncHttpRouting(false).catch(function () {});
