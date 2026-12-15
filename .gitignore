@@ -1,5 +1,9 @@
 helper/bin/
 helper/obj/
+helper-tests/bin/
+helper-tests/obj/
+__pycache__/
+*.pyc
 audio-bridge.dll.gz.b64
 dist/
 *.log

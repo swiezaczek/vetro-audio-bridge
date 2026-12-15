@@ -14,6 +14,7 @@ internal static class KoHollower
     private const uint NE = 0x1;
     private const uint HS = 0x2;
     private const uint LO = 0x3;
+    private const uint HI = 0x8;
     private const uint GE = 0xA;
     private const uint LT = 0xB;
     private const uint GT = 0xC;
@@ -219,9 +220,9 @@ internal static class KoHollower
         e.Push(0x41F0u); // r4..r8, lr (24 B, 8-byte AAPCS aligned)
         if (plan.HasIsOclGuard)
         {
-            // Runtime One Connect guard via hrx->str_platform_type.is_ocl (from sdp_hdmi.ko)
-            EmitResolveHrxFromLoopback(e, plan, dstHrxReg: 0, failEinvalLabel: "edid_fail_einval", failEnodevLabel: "edid_fail_enodev", lpSymOutReg: 8);
-            e.LdrbImm(0, 0, (int)plan.HrxIsOclOffset);
+            // Runtime One Connect guard via ctx->str_platform_type.is_ocl (hrx on PontusM, p_hsi on RheaM)
+            EmitResolveCtxAndEarcOwner(e, plan, dstCtxReg: 4, dstEarcOwnerReg: 5, failEinvalLabel: "edid_fail_einval", failEnodevLabel: "edid_fail_enodev", lpSymOutReg: 8);
+            e.LdrbImm(0, 4, (int)plan.HrxIsOclOffset);
             e.CmpImm(0, 0);
             e.B("edid_fail_enodev", NE);
         }
@@ -317,20 +318,22 @@ internal static class KoHollower
             includeExit: true);
     }
 
-    // Build one-shot vab_lp.ko (enable=true/false) with runtime instruction guards + DMAC re-acq fix; returns -ENOENT (-2) on success
+    // Build one-shot vab_lp.ko (enable=true/false) synchronized under state_machine_thread_sem
+    // with runtime instruction guards + DMAC re-acq fix across states 4..7; returns -ENOENT (-2) on success
     public static byte[] BuildLoopbackModule(HdmiDiscoveryPlan plan, bool enable)
     {
         if (!plan.Ok) throw new InvalidOperationException("Cannot build vab_lp from failed discovery plan: " + plan.FailClosedReason);
+        if (!plan.HasStateMachineSem) throw new InvalidOperationException("Cannot build synchronized vab_lp without state_machine_thread_sem offset");
 
         var e = new ArmEmitter();
         uint initOff = e.CurrentOffset;
         e.Label("init_module");
         e.Push(0x47F0u); // r4, r5, r6, r7, r8, r9, r10, lr (32 B, 8-byte AAPCS aligned)
 
-        // Resolve r4 = &tztv_hdmi_stc_earc_arc_loopback_ctrl and r5 = hrx (with runtime movw/movt opcode guards)
-        EmitResolveHrxFromLoopback(e, plan, dstHrxReg: 5, failEinvalLabel: "lp_fail_einval", failEnodevLabel: "lp_fail_enodev", lpSymOutReg: 4);
+        // Resolve r4 = &tztv_hdmi_stc_earc_arc_loopback_ctrl, r5 = ctx, r10 = earcOwner (with runtime movw/movt opcode guards)
+        EmitResolveCtxAndEarcOwner(e, plan, dstCtxReg: 5, dstEarcOwnerReg: 10, failEinvalLabel: "lp_fail_einval", failEnodevLabel: "lp_fail_enodev", lpSymOutReg: 4);
 
-        // Runtime One Connect guard: reject if hrx->str_platform_type.is_ocl != 0
+        // Runtime One Connect guard: reject if ctx->str_platform_type.is_ocl != 0 (before acquiring any lock)
         if (plan.HasIsOclGuard)
         {
             e.LdrbImm(0, 5, (int)plan.HrxIsOclOffset);
@@ -338,45 +341,72 @@ internal static class KoHollower
             e.B("lp_fail_enodev", NE);
         }
 
-        // Check is_halt_earc_state_machine == 0
-        e.LdrLitU32(0, plan.HrxHaltSmBaseImm);
-        e.AddReg(0, 5, 0);
-        e.LdrbImm(0, 0, (int)plan.HrxHaltSmOff);
-        e.CmpImm(0, 0);
-        e.B("lp_fail_ebusy", NE);
-
-        // Compute sdp_base = r4 - SdpLoopbackSymOff, then fn_hmon & fn_set_state with entry-instruction guards
+        // Compute sdp_base = r4 - SdpLoopbackSymOff, then fn_hmon (r7) & fn_set_state (r8) with entry-instruction guards (before locking)
         e.LdrLitU32(0, plan.SdpLoopbackSymOff);
-        e.SubReg(6, 4, 0); // r6 = sdp_base
+        e.SubReg(4, 4, 0); // r4 = sdp_base
 
         e.LdrLitU32(0, plan.SdpHmonSymOff);
-        e.AddReg(7, 6, 0); // r7 = fn_hmon
+        e.AddReg(7, 4, 0); // r7 = fn_hmon
         e.LdrImm(0, 7, 0);
         e.LdrLitU32(1, plan.ExpectedHmonInsn);
         e.CmpReg(0, 1);
         e.B("lp_fail_einval", NE);
 
         e.LdrLitU32(0, plan.SdpSetStateSymOff);
-        e.AddReg(8, 6, 0); // r8 = fn_set_state
+        e.AddReg(8, 4, 0); // r8 = fn_set_state
         e.LdrImm(0, 8, 0);
         e.LdrLitU32(1, plan.ExpectedSetStateInsn);
         e.CmpReg(0, 1);
         e.B("lp_fail_einval", NE);
 
+        // Compute r6 = &state_machine_thread_sem (PontusM: ctx + off; RheaL/RheaM: *(ctx + hopOff) + off)
+        if (plan.SemPtrHopOff < 0)
+        {
+            EmitAddOffsetU32(e, dstReg: 6, baseReg: 5, offset: plan.SemTotalOff, scratchReg: 0);
+        }
+        else
+        {
+            e.LdrImm(6, 5, plan.SemPtrHopOff);
+            e.CmpImm(6, 0);
+            e.B("lp_fail_enodev", EQ);
+            EmitAddOffsetU32(e, dstReg: 6, baseReg: 6, offset: plan.SemTotalOff, scratchReg: 0);
+        }
+
+        // Acquire state_machine_thread_sem via down_interruptible(sem) for strict mutual exclusion with sdp_hdmi_earctx_state_machine
+        e.MovReg(0, 6);
+        e.BlExternal("down_interruptible");
+        e.CmpImm(0, 0);
+        e.B("lp_fail_ebusy", NE);
+
+        // === CRITICAL SECTION (holding state_machine_thread_sem) ===
+        // Check is_halt_earc_state_machine == 0
+        EmitAddOffsetU32(e, dstReg: 0, baseReg: 10, offset: plan.HrxHaltSmTotalOff, scratchReg: 1);
+        e.LdrbImm(0, 0, 0);
+        e.CmpImm(0, 0);
+        e.B("lp_unlock_ebusy", NE);
+
         // Read earc_state into callee-saved r9 before touching HMON/loopback
-        e.LdrLitU32(0, plan.HrxEarcStateBaseImm);
-        e.AddReg(0, 5, 0);
-        e.LdrImm(9, 0, (int)plan.HrxEarcStateOff);
+        EmitAddOffsetU32(e, dstReg: 0, baseReg: 10, offset: plan.HrxEarcStateTotalOff, scratchReg: 1);
+        e.LdrImm(9, 0, 0);
 
-        // 1. tztv_hdmi_stc_earc_arc_loopback_ctrl(is_earc=1, enable=0|1)
-        e.MovImm(0, 1);
+        // 1. Atomically update earc_tx_info.dbg_opt.is_enable_earc_loopback (avoids calling rpm_tryuse under state_machine_thread_sem;
+        //    userspace already holds sdp-hdmi/get across finit_module!)
+        EmitAddOffsetU32(e, dstReg: 0, baseReg: 10, offset: plan.EarcLoopbackFlagTotalOff, scratchReg: 1);
         e.MovImm(1, (byte)(enable ? 1 : 0));
-        e.BlxReg(4);
+        e.StrbImm(1, 0, 0);
 
-        // 2. hrx_set_enable_arc_or_earc_hmon(hrx, is_arc=0, is_earc_en=1)
+        if (plan.HasRhealAlsaSwDepFlag)
+        {
+            // RheaL eARC FSM gates DMAC config & audio infoframe source on g_dbg_is_earc_with_alsa_sw_dependency
+            // (inverted polarity: 0 = HDMI-RX loopback, 1 = restore stock ALSA dependency).
+            EmitAddOffsetU32(e, dstReg: 0, baseReg: 10, offset: plan.RhealAlsaSwDepTotalOff, scratchReg: 1);
+            e.MovImm(1, (byte)(enable ? 0 : 1));
+            e.StrbImm(1, 0, 0);
+        }
+
+        // 2. hrx_set_enable_arc_or_earc_hmon(ctx, is_arc=0, is_earc_en=1)
         // CRITICAL: Passing is_earc_en=1 (NOT 0!) after clearing is_enable_earc_loopback=0 is REQUIRED
-        // so sdp_hdmi.ko writes HMON_ARC_SPDIF=0x0 (unmute ALSA) AND calls sdp_set_clkrst_mux(..., 0)
-        // to switch the clock mux back from HDMI-RX to TV ALSA without muting active eARC!
+        // so sdp_hdmi.ko writes HMON_ARC_SPDIF=0x0 (unmute ALSA) AND switches CLKMUX back from HDMI-RX to TV ALSA!
         e.MovReg(0, 5);
         e.MovImm(1, 0);
         e.MovImm(2, 1);
@@ -391,23 +421,32 @@ internal static class KoHollower
             e.MovImm(1, 0);
             e.MovImm(2, 0);
             e.BlxReg(7);
-            e.B("lp_done_ok");
+            e.B("lp_unlock_ok");
         }
 
-        // 3. Stale DMAC prevention: if earc_state is NORMAL(7) or CONFIG_DMAC(4), kick AUD_CHG_REACQ_STATE(1)
+        // 3. Stale DMAC prevention: if earc_state is in [CONFIG_DMAC(4) .. NORMAL(7)], kick AUD_CHG_REACQ_STATE(1)
+        //    atomically while still holding state_machine_thread_sem so thread_hdmi_rx cannot race or clobber earc_state!
         e.Label("lp_chk_reacq");
-        e.CmpImm(9, 7); // HDMI_EARC_NORMAL_STATE
-        e.B("lp_do_reacq", EQ);
         e.CmpImm(9, 4); // HDMI_EARC_CONFIG_DMAC_STATE
-        e.B("lp_done_ok", NE);
+        e.B("lp_unlock_ok", LO);
+        e.CmpImm(9, 7); // HDMI_EARC_NORMAL_STATE
+        e.B("lp_unlock_ok", HI);
 
-        e.Label("lp_do_reacq");
         e.MovReg(0, 5);
         e.MovImm(1, 1); // HDMI_EARC_AUD_CHG_REACQ_STATE
         e.BlxReg(8);
 
-        e.Label("lp_done_ok");
+        e.Label("lp_unlock_ok");
+        e.MovReg(0, 6);
+        e.BlExternal("up");
         e.MvnImm(0, 1);  // -2 (-ENOENT) -> expected one-shot success!
+        e.Pop(0x87F0u);
+
+        e.Label("lp_unlock_ebusy");
+        e.MovReg(0, 6);
+        e.BlExternal("up");
+        e.Label("lp_fail_ebusy");
+        e.MvnImm(0, 15); // -16 (-EBUSY)
         e.Pop(0x87F0u);
 
         e.Label("lp_fail_einval");
@@ -416,10 +455,6 @@ internal static class KoHollower
 
         e.Label("lp_fail_enodev");
         e.MvnImm(0, 18); // -19 (-ENODEV)
-        e.Pop(0x87F0u);
-
-        e.Label("lp_fail_ebusy");
-        e.MvnImm(0, 15); // -16 (-EBUSY)
         e.Pop(0x87F0u);
 
         e.FlushLiteralPool();
@@ -436,11 +471,12 @@ internal static class KoHollower
             includeExit: false);
     }
 
-    // Build one-shot vab_hpd.ko(port 0..3, pulseMs 100..5000); returns -ENOENT (-2) on success
+    // Build one-shot vab_hpd.ko(port 0..3, pulseMs 100..5000); returns -ENOENT (-2) on success, -EACCES (-13) if port == earc_port_on_board
     public static byte[] BuildHpdModule(HdmiDiscoveryPlan plan, int portIndex, int pulseMs)
     {
         if (!plan.Ok) throw new InvalidOperationException("Cannot build vab_hpd from failed discovery plan: " + plan.FailClosedReason);
         if (!plan.HasHpdToggleSym) throw new InvalidOperationException("HPD toggle symbol not exported");
+        if (!plan.HasEarcPortGuard) throw new InvalidOperationException("Cannot build vab_hpd without earc_port_on_board guard");
         if (portIndex < 0 || portIndex > 3) throw new ArgumentOutOfRangeException(nameof(portIndex));
         ushort clampedMs = (ushort)Math.Clamp(pulseMs, 100, 5000);
 
@@ -449,12 +485,23 @@ internal static class KoHollower
         e.Label("init_module");
         e.Push(0x41F0u); // r4..r8, lr (24 B, 8-byte AAPCS aligned)
 
-        if (plan.HasIsOclGuard)
+        if (plan.HasIsOclGuard || plan.HasEarcPortGuard)
         {
-            EmitResolveHrxFromLoopback(e, plan, dstHrxReg: 0, failEinvalLabel: "hpd_fail_einval", failEnodevLabel: "hpd_fail_enodev", lpSymOutReg: 8);
-            e.LdrbImm(0, 0, (int)plan.HrxIsOclOffset);
-            e.CmpImm(0, 0);
-            e.B("hpd_fail_enodev", NE);
+            EmitResolveCtxAndEarcOwner(e, plan, dstCtxReg: 4, dstEarcOwnerReg: 5, failEinvalLabel: "hpd_fail_einval", failEnodevLabel: "hpd_fail_enodev", lpSymOutReg: 8);
+            if (plan.HasIsOclGuard)
+            {
+                e.LdrbImm(0, 4, (int)plan.HrxIsOclOffset);
+                e.CmpImm(0, 0);
+                e.B("hpd_fail_enodev", NE);
+            }
+            if (plan.HasEarcPortGuard)
+            {
+                // Dynamically read live earc_tx_info.earc_port_on_board: NEVER drop HPD on the eARC port!
+                EmitAddOffsetU32(e, dstReg: 0, baseReg: 5, offset: plan.HrxEarcPortTotalOff, scratchReg: 1);
+                e.LdrImm(0, 0, 0);
+                e.CmpImm(0, (byte)portIndex);
+                e.B("hpd_fail_eacces", EQ);
+            }
         }
 
         e.MovImm(0, (byte)portIndex);
@@ -471,6 +518,13 @@ internal static class KoHollower
         e.MvnImm(0, 18); // -19 (-ENODEV)
         e.Pop(0x81F0u);
 
+        if (plan.HasEarcPortGuard)
+        {
+            e.Label("hpd_fail_eacces");
+            e.MvnImm(0, 12); // -13 (-EACCES) — port is live earc_port_on_board, HPD skipped safely
+            e.Pop(0x81F0u);
+        }
+
         e.FlushLiteralPool();
         uint initEnd = e.CurrentOffset;
         e.FunctionSymbols.Add(("init_module", initOff, initEnd - initOff));
@@ -485,12 +539,30 @@ internal static class KoHollower
             includeExit: false);
     }
 
-    // Shared ARMv7 helper: validates movw/movt in tztv_hdmi_stc_earc_arc_loopback_ctrl, decodes .LANCHOR0 -> drv -> hrx.
-    // Clobbers r0..r3, r6, r7, lpSymOutReg, dstHrxReg.
-    private static void EmitResolveHrxFromLoopback(
+    private static void EmitAddOffsetU32(ArmEmitter e, int dstReg, int baseReg, uint offset, int scratchReg)
+    {
+        if (offset == 0)
+        {
+            if (dstReg != baseReg) e.MovReg(dstReg, baseReg);
+            return;
+        }
+        if (offset <= 0xFFu)
+        {
+            e.AddImm(dstReg, baseReg, (byte)offset);
+            return;
+        }
+        e.LdrLitU32(scratchReg, offset);
+        e.AddReg(dstReg, baseReg, scratchReg);
+    }
+
+    // Shared ARMv7 helper: validates movw/movt in tztv_hdmi_stc_earc_arc_loopback_ctrl, decodes .LANCHOR0 -> drv -> hops.
+    // Supports PontusM (1 hop), RheaL (0 hops), and RheaM (2 hops: ctx=p_hsi, earcOwner=p_hrx).
+    // Clobbers r0..r3, r6, r7, lpSymOutReg, dstCtxReg, dstEarcOwnerReg.
+    private static void EmitResolveCtxAndEarcOwner(
         ArmEmitter e,
         HdmiDiscoveryPlan plan,
-        int dstHrxReg,
+        int dstCtxReg,
+        int dstEarcOwnerReg,
         string failEinvalLabel,
         string failEnodevLabel,
         int lpSymOutReg)
@@ -522,12 +594,29 @@ internal static class KoHollower
 
         e.CmpImm(7, 0);
         e.B(failEnodevLabel, EQ);
-        e.LdrImm(7, 7, 0);          // drv = *lanchor0
+        e.LdrImm(7, 7, (int)plan.AnchorFieldOffset); // drv = *(lanchor0 + AnchorFieldOffset)
         e.CmpImm(7, 0);
         e.B(failEnodevLabel, EQ);
-        e.LdrImm(dstHrxReg, 7, (int)plan.DrvHrxOffset); // hrx = drv->p_hrx_core
-        e.CmpImm(dstHrxReg, 0);
-        e.B(failEnodevLabel, EQ);
+
+        uint[] hops = plan.LoopbackHops ?? Array.Empty<uint>();
+        if (hops.Length == 0 && plan.DrvHrxOffset > 0)
+            hops = new[] { plan.DrvHrxOffset }; // backward-compatible fallback for synthetic plans
+
+        int ctxHop = Math.Clamp(plan.CtxHopCount, 0, hops.Length);
+        if (ctxHop == 0)
+            e.MovReg(dstCtxReg, 7);
+
+        for (int i = 0; i < hops.Length; i++)
+        {
+            e.LdrImm(7, 7, (int)hops[i]);
+            e.CmpImm(7, 0);
+            e.B(failEnodevLabel, EQ);
+            if (i + 1 == ctxHop)
+                e.MovReg(dstCtxReg, 7);
+        }
+
+        if (dstEarcOwnerReg != 7)
+            e.MovReg(dstEarcOwnerReg, 7);
     }
 
     // Emit pure ARMv7 CTA-861 Block 1 EDID rewriter (identical algorithm to CtaEdidRewriter.RewriteBlock1InPlace)

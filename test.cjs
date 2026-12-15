@@ -143,7 +143,9 @@ function runAll() {
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
             assert(path.basename(res.outFile) === 'audio-bridge-1.5.2-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
+            assert(528384 - res.bundleBytes > 90 * 1024, 'bundle headroom below 90 KB target: ' + (528384 - res.bundleBytes) + ' B');
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
+            assert(pack.PLUGIN_FILES.indexOf('scripts/verify_hdmi_dump.py') < 0, 'verify_hdmi_dump.py must stay excluded from .vplugin');
             assert(res.helperInfo && res.helperInfo.dllBytes > 8000, 'helper DLL too small');
         });
     });
@@ -166,6 +168,26 @@ function runAll() {
             assert.strictEqual(parsed.tier1LiveProbe, true);
             assert.strictEqual(parsed.option2a, true);
             assert.strictEqual(parsed.semanticDiscovery, true);
+            assert.strictEqual(parsed.hdmiPassthroughFoundation, true);
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Dedicated host C# test suite (helper-tests/AudioBridge.Tests) passes full unit, mock, auto-HPD, sem-sync & PontusM/RheaL/RheaM tests', function () {
+            var dotnet = pack.resolveDotnetExe();
+            var csproj = path.join(__dirname, 'helper-tests', 'AudioBridge.Tests.csproj');
+            var b = childProcess.spawnSync(dotnet, ['build', csproj, '-c', 'Release', '--nologo'], {
+                cwd: __dirname,
+                encoding: 'utf8'
+            });
+            assert.strictEqual(b.status, 0, 'helper-tests build failed:\n' + b.stdout + '\n' + b.stderr);
+            var testDll = path.join(__dirname, 'helper-tests', 'bin', 'Release', 'netcoreapp3.1', 'AudioBridge.Tests.dll');
+            var r = childProcess.spawnSync(dotnet, ['--roll-forward', 'Major', testDll], {
+                encoding: 'utf8'
+            });
+            assert.strictEqual(r.status, 0, 'helper-tests failed:\n' + r.stdout + '\n' + r.stderr);
+            var parsed = helperLib.parseJsonLine(r.stdout);
+            assert(parsed && parsed.ok === true && parsed.selfTest === 'PASS', 'unexpected host test JSON: ' + r.stdout);
         });
     });
 
@@ -2485,6 +2507,30 @@ function runAll() {
                     assert.strictEqual(savedCfgH.hdmiPassthrough, false, 'POST /restore must reset hdmiPassthrough to false');
                 });
             });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('scripts/verify_hdmi_dump.py verifies S90C modules & ARMv7 CTA-861 EDID simulation when reference dump is present', function () {
+            var scriptPath = path.join(__dirname, 'scripts', 'verify_hdmi_dump.py');
+            assert(fs.existsSync(scriptPath), 'scripts/verify_hdmi_dump.py missing');
+            var pyCompile = childProcess.spawnSync('python', ['-m', 'py_compile', scriptPath], { encoding: 'utf8' });
+            assert.strictEqual(pyCompile.status, 0, 'verify_hdmi_dump.py syntax error: ' + pyCompile.stderr);
+            var refDir = 'E:\\tmp\\hdmi_ref';
+            if (fs.existsSync(path.join(refDir, 'sdp_hdmi.ko'))) {
+                var r = childProcess.spawnSync('python', [scriptPath, refDir, '--json'], { encoding: 'utf8' });
+                assert.strictEqual(r.status, 0, 'verify_hdmi_dump.py failed:\n' + r.stdout + '\n' + r.stderr);
+                var rep = JSON.parse(r.stdout);
+                assert.strictEqual(rep.verdict, 'PASS');
+                assert.strictEqual(rep.discovery.socTopology, 'pontusm-hrx');
+                assert.strictEqual(rep.discovery.hasStateMachineSem, true);
+                assert.strictEqual(rep.discovery.hasEarcPortGuard, true);
+                assert.strictEqual(rep.modules.length, 4);
+                assert.strictEqual(rep.edidSim.length, 8);
+                assert.strictEqual(rep.edgeGuards.nullPtr.ok, true);
+                assert.strictEqual(rep.edgeGuards['numBlocks=0'].ok, true);
+                assert.strictEqual(rep.edgeGuards['numBlocks=1'].ok, true);
+            }
         });
     });
 
