@@ -11,7 +11,7 @@ using AudioBridge;
 
 namespace AudioBridge.Tests;
 
-public static class TestRunner
+public static partial class TestRunner
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -2085,6 +2085,9 @@ public static class TestRunner
             }
         }
 
+            // 16. HdmiPassthrough foundation self-tests (KoElfParser, CtaEdidRewriter, KoHollower, HdmiPassthroughController, PontusM/RheaL/RheaM)
+        RunHdmiPassthroughSelfTests(Assert);
+
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             ok = true,
@@ -2098,7 +2101,8 @@ public static class TestRunner
             tier1LiveProbe = true,
             breakthroughB = true,
             option2a = true,
-            semanticDiscovery = true
+            semanticDiscovery = true,
+            hdmiPassthroughFoundation = true
         }, JsonOpts));
         return 0;
     }

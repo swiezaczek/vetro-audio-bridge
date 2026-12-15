@@ -21,7 +21,9 @@ var DEFAULTS = {
     routeHttpToMuse: true,
     wrtDeviceProfile: false,
     ac3DialogBoost: true,
-    eac3DialogBoost: false
+    eac3DialogBoost: false,
+    hdmiPassthrough: false,
+    hdmiPassthroughEdid: true
 };
 
 var VALID_SOUND_MODES = ['cinema', 'dialog', 'night', 'original'];
@@ -110,7 +112,9 @@ function normalize(raw) {
         routeHttpToMuse: raw.routeHttpToMuse !== false,
         wrtDeviceProfile: raw.wrtDeviceProfile === true,
         ac3DialogBoost: raw.ac3DialogBoost !== false,
-        eac3DialogBoost: raw.eac3DialogBoost === true
+        eac3DialogBoost: raw.eac3DialogBoost === true,
+        hdmiPassthrough: raw.hdmiPassthrough === true,
+        hdmiPassthroughEdid: raw.hdmiPassthroughEdid !== false
     };
 }
 

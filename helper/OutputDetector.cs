@@ -211,16 +211,87 @@ public static unsafe class OutputDetector
     private const int PRIO_PROCESS = 0;
     private const int SCHED_RR = 2;
     public const int FastSpeakerSelectionCacheMs = 3500;
+    public const int FastHdmiVconfCacheMs = 1000;
     public const int HttpThreadNice = -10;
     public const int HttpThreadRtPrio = 36;
 
     private static readonly object _fastSpkLock = new();
     private static int? _cachedFastSpk;
     private static DateTime _cachedFastSpkUtc = DateTime.MinValue;
+    private static int? _cachedPmState;
+    private static DateTime _cachedPmStateUtc = DateTime.MinValue;
+    private static int? _cachedSourceType;
+    private static DateTime _cachedSourceTypeUtc = DateTime.MinValue;
     private static bool _vconfUnavailable;
     private static bool _capiUnavailable;
     internal static bool DisableCapiFallback;
     internal static Func<bool, int?>? FastSpeakerSelectionOverride;
+    internal static Func<bool, int?>? PmStateOverride;
+    internal static Func<bool, int?>? SourceTypeOverride;
+
+    private const string PmStateVconfKey = "memory/pm/state";
+    private const string SourceTypeVconfKey = "memory/system/source_type";
+
+    private static int? TryGetCachedVconfInt(string key, ref int? cacheVal, ref DateTime cacheUtc, bool forceRefresh)
+    {
+        if (!Compat.IsLinux()) return null;
+        DateTime now = DateTime.UtcNow;
+        if (!forceRefresh)
+        {
+            lock (_fastSpkLock)
+            {
+                if (cacheUtc != DateTime.MinValue &&
+                    (now - cacheUtc).TotalMilliseconds < FastHdmiVconfCacheMs)
+                {
+                    return cacheVal;
+                }
+            }
+        }
+        int? fresh = null;
+        if (!Volatile.Read(ref _vconfUnavailable))
+        {
+            try
+            {
+                if (NativeVconfGetInt(key, out int v) == 0)
+                    fresh = v;
+            }
+            catch (DllNotFoundException)
+            {
+                Volatile.Write(ref _vconfUnavailable, true);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                Volatile.Write(ref _vconfUnavailable, true);
+            }
+            catch
+            {
+                fresh = null;
+            }
+        }
+        if (!fresh.HasValue && Volatile.Read(ref _vconfUnavailable))
+        {
+            var sh = RunShellResult($"vconftool get {key} 2>/dev/null", 1000);
+            if (sh.Ok) fresh = ParseVconfInt(sh.Stdout);
+        }
+        lock (_fastSpkLock)
+        {
+            cacheVal = fresh;
+            cacheUtc = DateTime.UtcNow;
+        }
+        return fresh;
+    }
+
+    public static int? TryGetPmState(bool forceRefresh = false)
+    {
+        if (PmStateOverride != null) return PmStateOverride(forceRefresh);
+        return TryGetCachedVconfInt(PmStateVconfKey, ref _cachedPmState, ref _cachedPmStateUtc, forceRefresh);
+    }
+
+    public static int? TryGetSourceType(bool forceRefresh = false)
+    {
+        if (SourceTypeOverride != null) return SourceTypeOverride(forceRefresh);
+        return TryGetCachedVconfInt(SourceTypeVconfKey, ref _cachedSourceType, ref _cachedSourceTypeUtc, forceRefresh);
+    }
 
     internal static int? TryReadSpeakerSelectionCore(
         Func<int?> vconfReader,

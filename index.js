@@ -68,7 +68,9 @@ function expectedHelperFingerprint(cfg) {
         String(cfg.httpMaxRingBufferBytes),
         Number(cfg.httpBufferingTimeSec).toFixed(2),
         cfg.ac3DialogBoost ? 'true' : 'false',
-        cfg.eac3DialogBoost ? 'true' : 'false'
+        cfg.eac3DialogBoost ? 'true' : 'false',
+        cfg.hdmiPassthrough ? 'true' : 'false',
+        cfg.hdmiPassthroughEdid ? 'true' : 'false'
     ].join('|');
 }
 
@@ -562,7 +564,7 @@ module.exports = function (ctx) {
                 });
             }
             return p.then(function () {
-                log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' nightStyle=' + next.nightStyle + ' nightVolGuard=' + next.nightVolumeGuard + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
+                log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' nightStyle=' + next.nightStyle + ' nightVolGuard=' + next.nightVolumeGuard + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' hdmiPt=' + next.hdmiPassthrough + ' hdmiEdid=' + next.hdmiPassthroughEdid + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
                 var expectedFp = expectedHelperFingerprint(next);
                 invalidateStatusCache();
                 function waitHelperSync(live, left) {
@@ -935,6 +937,9 @@ module.exports = function (ctx) {
             effectiveForceSwAc3: Boolean(h.effectiveForceSwAc3),
             eac3DialogBoost: cfg.eac3DialogBoost,
             effectiveForceSwEac3: Boolean(h.effectiveForceSwEac3),
+            hdmiPassthroughEnabled: cfg.hdmiPassthrough,
+            hdmiPassthroughEdid: cfg.hdmiPassthroughEdid,
+            hdmiPassthrough: h.hdmiPassthrough || null,
             lastError: lastError
         };
     }
@@ -1065,7 +1070,7 @@ module.exports = function (ctx) {
                 lastDiagnosticReport = '';
                 invalidateStatusCache();
                 var prevRestoreCfg = getConfig();
-                var nextRestoreCfg = saveConfig({ enabled: false, wrtDeviceProfile: false });
+                var nextRestoreCfg = saveConfig({ enabled: false, wrtDeviceProfile: false, hdmiPassthrough: false });
                 // Step down TV Master Volume FIRST if exiting Night Deep, then stop watcher BEFORE --restore-only!
                 return runNightVolumeGuardIfNeeded(prevRestoreCfg, nextRestoreCfg).then(function () {
                     return helper.stopUnitOnly().catch(function () {});
@@ -1162,19 +1167,21 @@ module.exports = function (ctx) {
         if (method === 'POST' && cleanSub === 'diagnostics/bundle') {
             readJsonBody(req, MAX_BODY).then(function (body) {
                 var includeSdp = Boolean(body && body.includeSdpAlsa === true);
+                var includeHdmi = Boolean(body && body.includeHdmiModules === true);
                 return serial(function () {
-                    return execChecked(diagnostics.buildArchiveCommand({ includeSdpAlsa: includeSdp }), 30000, 'diagnostics bundle').then(function (r) {
+                    return execChecked(diagnostics.buildArchiveCommand({ includeSdpAlsa: includeSdp, includeHdmiModules: includeHdmi }), 30000, 'diagnostics bundle').then(function (r) {
                         var parsed = diagnostics.parseArchiveOutput(r && r.stdout);
                         if (!parsed.bytes || !parsed.files.length) {
                             throw new Error('Diagnostics archive was empty');
                         }
-                        log('diagnostics bundle built (' + parsed.bytes + ' B, ' + parsed.files.length + ' files' + (includeSdp ? ', +sdp_alsa.ko' : '') + ')');
+                        log('diagnostics bundle built (' + parsed.bytes + ' B, ' + parsed.files.length + ' files' + (includeSdp ? ', +sdp_alsa.ko' : '') + (includeHdmi ? ', +hdmi' : '') + ')');
                         return {
                             ok: true,
                             bytes: parsed.bytes,
                             sha256: parsed.sha256,
                             files: parsed.files,
                             includeSdpAlsa: includeSdp,
+                            includeHdmiModules: includeHdmi,
                             filename: 'tizen-audio-bins.tar.gz'
                         };
                     });

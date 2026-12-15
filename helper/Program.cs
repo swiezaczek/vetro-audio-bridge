@@ -27,6 +27,10 @@ public static class Program
                 return RunVerifyStock();
             case "--discover-check":
                 return RunDiscoverCheck(args);
+            case "--hdmi-discover-check":
+                return RunHdmiDiscoverCheck(args);
+            case "--hdmi-live-smoke":
+                return RunHdmiLiveSmoke();
             case "--bench-native":
                 return RunBenchNative(args);
             case "--watch":
@@ -41,7 +45,7 @@ public static class Program
         }
     }
 
-    // Compact on-device ARMv7 smoke self-test (full ~1,750-line unit/mock suite lives in helper-tests/ to keep .vplugin slim).
+    // Compact on-device ARMv7 smoke self-test (full unit/mock suite lives in helper-tests/ to keep .vplugin slim).
     private static int RunSelfTest()
     {
         static void Assert(bool cond, string msg)
@@ -49,6 +53,7 @@ public static class Program
             if (!cond) throw new Exception("SELF-TEST FAIL: " + msg);
         }
 
+        // 1. Trampoline single-page geometry, 37 patches, and 76 B MmpcmCave
         Assert(Trampoline.OFF_3B_CODE == 0x1393e0 &&
                Trampoline.OFF_PROBE_CODE + (uint)Trampoline.CodeProbe.Length <= 0x139da8 &&
                (Trampoline.OFF_3B_CODE >> 12) == ((Trampoline.OFF_PROBE_CODE + (uint)Trampoline.CodeProbe.Length - 1) >> 12) &&
@@ -58,6 +63,7 @@ public static class Program
         foreach (var p in patches)
             Assert(p.Expected.Length == p.Replacement.Length && !p.Expected.SequenceEqual(p.Replacement), p.Label);
 
+        // 2. DSP matrices, EffectiveDspPlan, BuildHdr + BuildInitRegion, OutputDetector
         Assert(Trampoline.BuildMixMatrix(6, 6.0).Contains("0.5012") && Trampoline.BuildDownmixMatrix(8, 3.0).StartsWith("<<"), "mix matrices");
         var tvSpk = new AudioOutputState(true, 0, false, false, false, false, false, false);
         var earc = new AudioOutputState(true, 2, true, false, false, false, false, true, "MCH PCM", "off", 10);
@@ -69,6 +75,30 @@ public static class Program
         byte[] hdr = Trampoline.BuildHdr(0x70010000u, 0x70010000u + Trampoline.OFF_HDR, syms, cfg, pTv, mmpcmReady: true, hdrSeq: 2u);
         Assert(hdr.Length == Trampoline.HDR_LEN && Trampoline.BuildInitRegion(hdr).Length == Trampoline.REGION_LEN, "HDR/Region");
         Assert(OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 2\nEARC|  : values=on").Summary() == "earc", "OutputDetector");
+
+        // 3. HdmiPassthrough fail-closed defaults, AArch64 reject & KoHollower round-trip smoke
+        var defCfg = new DspConfig();
+        Assert(!defCfg.HdmiPassthrough && defCfg.HdmiPassthroughEdid, "HdmiPassthrough default");
+        var fake64 = new byte[64];
+        fake64[0] = 0x7f; fake64[1] = (byte)'E'; fake64[2] = (byte)'L'; fake64[3] = (byte)'F';
+        fake64[4] = 2; fake64[5] = 1; fake64[16] = 1; fake64[18] = 183;
+        Assert(KoElfParser.ParseBytes(fake64, out string e64) != null && e64 == "unsupported-arch-aarch64", "AArch64 guard");
+        var plan = new HdmiDiscoveryPlan
+        {
+            Ok = true, SocTopology = "pontusm-hrx", Vermagic = "5.4.77, release SMP preempt mod_unload ARMv7 ",
+            ThisModuleSize = 0x200, ThisModuleNameOffset = 0x0c, ThisModuleInitOffset = 0xd8, ThisModuleExitOffset = 0x1d8,
+            ApiAnchorSymOff = 0x2d5c, WriteEdidHookOff = 0x10144, WriteEdidExpectedInsn = 0xE1A02004u, EdidPtrReg = 7, EdidBlockCountReg = 4,
+            HasIsOclGuard = true, HrxIsOclOffset = 0xa, SdpLoopbackSymOff = 0xe0, LoopbackMovwRelOff = 0x0c, LoopbackMovtRelOff = 0x14,
+            LoopbackMovwMaskPattern = 0xE3003000u, LoopbackMovtMaskPattern = 0xE3403000u, LoopbackHops = new[] { 0xb0cu }, CtxHopCount = 1,
+            DrvHrxOffset = 0xb0c, EarcLoopbackFlagTotalOff = 0x22c24, SdpHmonSymOff = 0x27dd8, ExpectedHmonInsn = 0xE1A0C00Du,
+            SdpSetStateSymOff = 0x534bc, ExpectedSetStateInsn = 0xE1A0C00Du, HrxEarcStateTotalOff = 0x229b0,
+            HasEarcPortGuard = true, HrxEarcPortTotalOff = 0x229a8, HrxHaltSmTotalOff = 0x22c1c,
+            HasStateMachineSem = true, SemPtrHopOff = -1, SemTotalOff = 0x22078, HasHpdToggleSym = true
+        };
+        Assert(KoElfParser.ParseBytes(KoHollower.BuildEdidModule(plan), out string e1) != null && string.IsNullOrEmpty(e1) &&
+               KoElfParser.ParseBytes(KoHollower.BuildLoopbackModule(plan, true), out string e2) != null && string.IsNullOrEmpty(e2) &&
+               KoElfParser.ParseBytes(KoHollower.BuildLoopbackModule(plan, false), out string e3) != null && string.IsNullOrEmpty(e3) &&
+               KoElfParser.ParseBytes(KoHollower.BuildHpdModule(plan, 3, 1500), out string e4) != null && string.IsNullOrEmpty(e4), "KoHollower");
 
         Console.WriteLine(JsonSerializer.Serialize(new
         {
@@ -83,9 +113,225 @@ public static class Program
             tier1LiveProbe = true,
             breakthroughB = true,
             option2a = true,
-            semanticDiscovery = true
+            semanticDiscovery = true,
+            hdmiPassthroughFoundation = true
         }, JsonOpts));
         return 0;
+    }
+
+    private static int RunHdmiDiscoverCheck(string[] args)
+    {
+        string cmacPath, sdpPath, apiPath;
+        string? edidDir = null;
+        string? emitDir = null;
+
+        var positional = new List<string>();
+        for (int i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--emit-dir" && i + 1 < args.Length) { emitDir = args[++i]; }
+            else positional.Add(args[i]);
+        }
+
+        if (positional.Count == 0 && Compat.IsLinux())
+        {
+            var resolved = LinuxHdmiSysOps.ResolveKernelPaths();
+            cmacPath = resolved.CmacPath;
+            sdpPath = resolved.SdpHdmiPath;
+            apiPath = resolved.SwitchApiPath;
+            edidDir = resolved.EdidDir;
+        }
+        else if (positional.Count >= 3)
+        {
+            cmacPath = positional[0];
+            sdpPath = positional[1];
+            apiPath = positional[2];
+            if (positional.Count >= 4) edidDir = positional[3];
+        }
+        else
+        {
+            Console.Error.WriteLine("Usage: --hdmi-discover-check [<cmac.ko> <sdp_hdmi.ko> <tztv_hdmi_switch_api.ko> [edidDir]] [--emit-dir <dir>]");
+            return 2;
+        }
+
+        var plan = HdmiKernelDiscovery.DiscoverFromFiles(cmacPath, sdpPath, apiPath, edidDir);
+        var emitted = new Dictionary<string, object>();
+        if (plan.Ok && !string.IsNullOrEmpty(emitDir))
+        {
+            Directory.CreateDirectory(emitDir);
+            byte[] edidKo = KoHollower.BuildEdidModule(plan);
+            byte[] lpOnKo = KoHollower.BuildLoopbackModule(plan, true);
+            byte[] lpOffKo = KoHollower.BuildLoopbackModule(plan, false);
+            File.WriteAllBytes(Path.Combine(emitDir, "vab_edid.ko"), edidKo);
+            File.WriteAllBytes(Path.Combine(emitDir, "vab_lp_on.ko"), lpOnKo);
+            File.WriteAllBytes(Path.Combine(emitDir, "vab_lp_off.ko"), lpOffKo);
+            emitted["vab_edid.ko"] = new { bytes = edidKo.Length, sha256 = Compat.Sha256HexLower(edidKo) };
+            emitted["vab_lp_on.ko"] = new { bytes = lpOnKo.Length, sha256 = Compat.Sha256HexLower(lpOnKo) };
+            emitted["vab_lp_off.ko"] = new { bytes = lpOffKo.Length, sha256 = Compat.Sha256HexLower(lpOffKo) };
+            if (plan.HasHpdToggleSym && plan.HasEarcPortGuard)
+            {
+                byte[] hpdKo = KoHollower.BuildHpdModule(plan, 3, 1500);
+                File.WriteAllBytes(Path.Combine(emitDir, "vab_hpd_p3.ko"), hpdKo);
+                emitted["vab_hpd_p3.ko"] = new { bytes = hpdKo.Length, sha256 = Compat.Sha256HexLower(hpdKo) };
+            }
+        }
+
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok = plan.Ok,
+            failClosedReason = plan.FailClosedReason,
+            socTopology = plan.SocTopology,
+            firmwareKey = plan.FirmwareKey,
+            vermagic = plan.Vermagic,
+            cmacSha256 = plan.CmacSha256,
+            sdpHdmiSha256 = plan.SdpHdmiSha256,
+            switchApiSha256 = plan.SwitchApiSha256,
+            thisModuleSize = plan.ThisModuleSize,
+            thisModuleNameOffset = $"0x{plan.ThisModuleNameOffset:x}",
+            thisModuleInitOffset = $"0x{plan.ThisModuleInitOffset:x}",
+            thisModuleExitOffset = $"0x{plan.ThisModuleExitOffset:x}",
+            apiAnchorSymOff = $"0x{plan.ApiAnchorSymOff:x}",
+            writeEdidFuncOff = $"0x{plan.WriteEdidFuncOff:x}",
+            writeEdidHookOff = $"0x{plan.WriteEdidHookOff:x}",
+            writeEdidExpectedInsn = $"0x{plan.WriteEdidExpectedInsn:x8}",
+            edidPtrReg = plan.EdidPtrReg,
+            edidBlockCountReg = plan.EdidBlockCountReg,
+            hrxIsOclOffset = $"0x{plan.HrxIsOclOffset:x}",
+            hasIsOclGuard = plan.HasIsOclGuard,
+            sdpLoopbackSymOff = $"0x{plan.SdpLoopbackSymOff:x}",
+            loopbackMovwRelOff = $"0x{plan.LoopbackMovwRelOff:x}",
+            loopbackMovtRelOff = $"0x{plan.LoopbackMovtRelOff:x}",
+            anchorFieldOffset = $"0x{plan.AnchorFieldOffset:x}",
+            loopbackHops = plan.LoopbackHops.Select(h => $"0x{h:x}").ToArray(),
+            ctxHopCount = plan.CtxHopCount,
+            drvHrxOffset = $"0x{plan.DrvHrxOffset:x}",
+            earcLoopbackFlagTotalOff = $"0x{plan.EarcLoopbackFlagTotalOff:x}",
+            sdpHmonSymOff = $"0x{plan.SdpHmonSymOff:x}",
+            expectedHmonInsn = $"0x{plan.ExpectedHmonInsn:x8}",
+            sdpSetStateSymOff = $"0x{plan.SdpSetStateSymOff:x}",
+            expectedSetStateInsn = $"0x{plan.ExpectedSetStateInsn:x8}",
+            hrxEarcStateOffset = $"0x{plan.HrxEarcStateTotalOff:x}",
+            hasEarcPortGuard = plan.HasEarcPortGuard,
+            hrxEarcPortOffset = $"0x{plan.HrxEarcPortTotalOff:x}",
+            hrxHaltSmOffset = $"0x{plan.HrxHaltSmTotalOff:x}",
+            hasRhealAlsaSwDepFlag = plan.HasRhealAlsaSwDepFlag,
+            rhealAlsaSwDepOffset = $"0x{plan.RhealAlsaSwDepTotalOff:x}",
+            hasStateMachineSem = plan.HasStateMachineSem,
+            semPtrHopOff = plan.SemPtrHopOff >= 0 ? $"0x{plan.SemPtrHopOff:x}" : "none",
+            semTotalOff = $"0x{plan.SemTotalOff:x}",
+            hasHpdToggleSym = plan.HasHpdToggleSym,
+            edidChecks = plan.EdidChecks,
+            emitted = emitted.Count > 0 ? emitted : null
+        }, JsonOpts));
+        return plan.Ok ? 0 : 1;
+    }
+
+    // Opt-in RAM-only live smoke test of LinuxHdmiSysOps (direct syscall finit_module/delete_module + guarded VIDIOC_S_CTRL DATA_RELOAD + 1:1 rollback)
+    private static int RunHdmiLiveSmoke()
+    {
+        if (!Compat.IsLinux())
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = "linux-only" }, JsonOpts));
+            return 2;
+        }
+        var sys = new LinuxHdmiSysOps();
+        var plan = sys.RunDiscovery();
+        int? pmState = sys.GetPmState();
+        int? srcType = sys.GetSourceType();
+        string? videoDev = sys.FindHdmiSwitchVideoDevice();
+        bool hasPmPaths = sys.TryGetSdpHdmiPmPaths(out string getP, out string putP);
+        if (!plan.Ok || pmState != 1 || string.IsNullOrEmpty(videoDev) || !hasPmPaths)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "preflight-failed",
+                planOk = plan.Ok,
+                failClosedReason = plan.FailClosedReason,
+                pmState,
+                srcType,
+                videoDev,
+                hasPmPaths
+            }, JsonOpts));
+            return 1;
+        }
+
+        byte[] edidKo = KoHollower.BuildEdidModule(plan);
+        int rc1 = sys.FinitModule(KoHollower.ModNameEdid, edidKo, out int err1);
+        bool loaded1 = sys.IsModuleLoaded(KoHollower.ModNameEdid);
+        bool reloadHookedOk = false;
+        int ioctlErr1 = 0;
+        bool reloadStockOk = false;
+        int ioctlErr2 = 0;
+        int rmRc1 = -1, rmErr1 = 0;
+        bool loadedAfterRm1 = true;
+        int rc2 = -1, err2 = 0;
+        bool loaded2 = false;
+        int rmRc2 = -1, rmErr2 = 0;
+        bool loadedAfterRm2 = true;
+
+        try
+        {
+            if (rc1 == 0 && loaded1)
+            {
+                if (sys.WriteSysfsOne(getP))
+                {
+                    try
+                    {
+                        reloadHookedOk = sys.IoctlEdidDataReload(videoDev, out ioctlErr1);
+                        if (reloadHookedOk) sys.SleepMs(HdmiPassthroughController.EdidReloadSettleMs);
+                    }
+                    finally { for (int a = 0; a < 3; a++) { if (sys.WriteSysfsOne(putP)) break; sys.SleepMs(50); } }
+                }
+                rmRc1 = sys.DeleteModule(KoHollower.ModNameEdid, out rmErr1);
+                loadedAfterRm1 = sys.IsModuleLoaded(KoHollower.ModNameEdid);
+                if (!loadedAfterRm1 && sys.WriteSysfsOne(getP))
+                {
+                    try
+                    {
+                        reloadStockOk = sys.IoctlEdidDataReload(videoDev, out ioctlErr2);
+                        if (reloadStockOk) sys.SleepMs(HdmiPassthroughController.EdidReloadSettleMs);
+                    }
+                    finally { for (int a = 0; a < 3; a++) { if (sys.WriteSysfsOne(putP)) break; sys.SleepMs(50); } }
+                }
+                // 2nd load proves cleanup_module restored exact WriteEDID instruction bit-for-bit!
+                if (!loadedAfterRm1)
+                {
+                    rc2 = sys.FinitModule(KoHollower.ModNameEdid, edidKo, out err2);
+                    loaded2 = sys.IsModuleLoaded(KoHollower.ModNameEdid);
+                    if (loaded2)
+                    {
+                        rmRc2 = sys.DeleteModule(KoHollower.ModNameEdid, out rmErr2);
+                        loadedAfterRm2 = sys.IsModuleLoaded(KoHollower.ModNameEdid);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (sys.IsModuleLoaded(KoHollower.ModNameEdid))
+                sys.DeleteModule(KoHollower.ModNameEdid, out _);
+            sys.DeleteStateFileAndKmodDir();
+        }
+
+        bool finalClean = !sys.IsModuleLoaded(KoHollower.ModNameEdid);
+        bool allOk = rc1 == 0 && loaded1 && reloadHookedOk && rmRc1 == 0 && !loadedAfterRm1 &&
+                     reloadStockOk && rc2 == 0 && loaded2 && rmRc2 == 0 && !loadedAfterRm2 && finalClean;
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok = allOk,
+            firmwareKey = plan.FirmwareKey,
+            pmState,
+            srcType,
+            videoDev,
+            rc1, err1, loaded1,
+            reloadHookedOk, ioctlErr1,
+            rmRc1, rmErr1, loadedAfterRm1,
+            reloadStockOk, ioctlErr2,
+            rc2, err2, loaded2,
+            rmRc2, rmErr2, loadedAfterRm2,
+            finalClean
+        }, JsonOpts));
+        return allOk ? 0 : 1;
     }
 
     private static int RunDiscoverCheck(string[] args)
@@ -156,7 +402,8 @@ public static class Program
         int MappedCount,
         List<RxpVerifyEntry> Entries,
         string Source,
-        string Timestamp);
+        string Timestamp,
+        bool HdmiEdidHookLoaded = false);
 
     internal static VerifyStockReport BuildVerifyStockReport(int pid, string source)
     {
@@ -168,8 +415,9 @@ public static class Program
         var entries = pid > 1 ? MusePatcher.VerifyStockRxp(pid, preParsedMaps) : new List<RxpVerifyEntry>();
         bool hasMmf = entries.Any(e => e.Library.Contains("libmmfplayer.so", StringComparison.Ordinal));
         bool allMatch = pid <= 1 || (hasMmf && entries.All(e => e.Match));
+        bool hdmiEdidLoaded = LinuxHdmiSysOps.IsKernelModuleLoaded(KoHollower.ModNameEdid);
         return new VerifyStockReport(
-            Ok: fw.Ok && allMatch,
+            Ok: fw.Ok && allMatch && !hdmiEdidLoaded,
             MusePid: pid,
             FirmwareDiskOk: fw.Ok,
             FirmwareDetail: fw.Detail,
@@ -177,7 +425,8 @@ public static class Program
             MappedCount: entries.Count,
             Entries: entries,
             Source: source,
-            Timestamp: DateTime.UtcNow.ToString("o"));
+            Timestamp: DateTime.UtcNow.ToString("o"),
+            HdmiEdidHookLoaded: hdmiEdidLoaded);
     }
 
     internal static bool PersistVerifyStockReport(VerifyStockReport report, string? path = null)
@@ -205,6 +454,7 @@ public static class Program
         int pid = MusePatcher.FindMuseServerPid();
         var res = MusePatcher.RestoreToStock(pid);
         bool tvDspRestored = TvDspGuard.RestoreUnconditional();
+        bool hdmiRestored = HdmiPassthroughController.RestoreFromDiskStateIfNeeded();
         VerifyStockReport? verify = null;
         try
         {
@@ -214,17 +464,19 @@ public static class Program
         catch { }
         Console.WriteLine(JsonSerializer.Serialize(new
         {
-            ok = res.Ok && tvDspRestored,
+            ok = res.Ok && tvDspRestored && hdmiRestored,
             musePid = res.MusePid,
             restored = res.RestoredCount,
             total = res.TotalCount,
             tvDspRestored,
+            hdmiRestored,
             verifyOk = verify?.Ok,
             firmwareDiskOk = verify?.FirmwareDiskOk,
             allRxpStock = verify?.AllRxpStock,
+            hdmiEdidHookLoaded = verify?.HdmiEdidHookLoaded,
             message = res.Message
         }, JsonOpts));
-        return (res.Ok && tvDspRestored) ? 0 : 1;
+        return (res.Ok && tvDspRestored && hdmiRestored) ? 0 : 1;
     }
 
     private static int RunVerifyStock()
@@ -437,6 +689,7 @@ public static class Program
         string lastTelFp = "";
         string lastNonSceneTelFp = "";
         string lastGuardFp = "";
+        string lastHdmiFp = "";
         long lastGuardEventSeq = 0;
         bool prevMmpcmOpen = false;
         bool prevHwComprOpen = false;
@@ -456,6 +709,8 @@ public static class Program
         int? fastPrevSpk = output.SpeakerSelection;
         int? cachedSwCh = null;
         TvDspGuardSnapshot guardSnap = TvDspGuard.GetSnapshot();
+        var hdmiCtrl = new HdmiPassthroughController();
+        HdmiPassthroughSnapshot hdmiSnap = HdmiPassthroughSnapshot.Disabled;
         Task<AudioOutputState>? probeTask = null;
         int probeEpoch = 0;
         int activeProbeEpoch = 0;
@@ -552,6 +807,18 @@ public static class Program
                     effectiveForceSwAc3 = plan.ForceSwAc3,
                     eac3DialogBoost = cfg.Eac3DialogBoost,
                     effectiveForceSwEac3 = plan.ForceSwEac3,
+                    hdmiPassthrough = new
+                    {
+                        enabled = hdmiSnap.Enabled,
+                        state = hdmiSnap.State,
+                        reason = hdmiSnap.Reason,
+                        loopbackActive = hdmiSnap.LoopbackActive,
+                        edidHooked = hdmiSnap.EdidHooked,
+                        activePort = hdmiSnap.ActivePort,
+                        pmState = hdmiSnap.PmState,
+                        vermagic = hdmiSnap.Vermagic,
+                        failClosedReason = hdmiSnap.FailClosedReason
+                    },
                     configFingerprint = cfg.Fingerprint().ToLowerInvariant(),
                     liveDspSupported = deviceCaps == null || deviceCaps.PatchMode != "tv-dsp-only",
                     firmwareProfile,
@@ -1097,11 +1364,17 @@ public static class Program
                         }
                     }
                 }
+                // Update opt-in HDMI-IN -> eARC passthrough strictly OUTSIDE stateLock (0 work when HdmiPassthrough==false)
+                var nextHdmi = hdmiCtrl.Update(cfgSnap, outSnap, sinkSnap, nextActivePath, tickNowUtc);
+                string hfp = nextHdmi.Fingerprint();
+                bool hdmiChanged = hfp != lastHdmiFp;
+                if (hdmiChanged) lastHdmiFp = hfp;
                 lock (stateLock)
                 {
                     activePath = nextActivePath;
                     lastSwChannels = curSwCh;
                     guardSnap = nextGuard;
+                    hdmiSnap = nextHdmi;
                 }
 
                 if (curMusePid <= 1)
@@ -1319,9 +1592,9 @@ public static class Program
                             }
                         }
                     }
-                    bool sceneOnlyTelChange = telChanged && !nonSceneTelChanged && !hdrUpdatedEarly && !guardChanged && !cfgChanged && !outChanged;
+                    bool sceneOnlyTelChange = telChanged && !nonSceneTelChanged && !hdrUpdatedEarly && !guardChanged && !hdmiChanged && !cfgChanged && !outChanged;
                     bool shouldWriteTelemetry = telChanged && (!sceneOnlyTelChange || (tickNowUtc - lastStatusWriteUtc).TotalMilliseconds >= 5000);
-                    if (!wroteStatus && (hdrUpdatedEarly || guardChanged || shouldWriteTelemetry || cfgChanged || outChanged))
+                    if (!wroteStatus && (hdrUpdatedEarly || guardChanged || hdmiChanged || shouldWriteTelemetry || cfgChanged || outChanged))
                     {
                         WriteStatus();
                     }
@@ -1329,7 +1602,7 @@ public static class Program
 
                 int loopWaitMs;
                 if (parentGoneSinceUtc.HasValue || waitingMmfPid > 1 || alsaCoalescer.HasPendingDsp ||
-                    pendingHttpBoostUtc.HasValue || TvDspGuard.HasPendingFastWork || probeTask != null ||
+                    pendingHttpBoostUtc.HasValue || TvDspGuard.HasPendingFastWork || hdmiCtrl.HasPendingFastWork || probeTask != null ||
                     state == "error" || state == "starting")
                 {
                     loopWaitMs = 250;
@@ -1431,17 +1704,20 @@ public static class Program
             }
             bool dspRestored = false;
             try { dspRestored = TvDspGuard.RestoreUnconditional(); } catch { }
+            bool hdmiRestored = false;
+            try { hdmiRestored = hdmiCtrl.RestoreAll(); } catch { }
             VerifyStockReport? stopVerify = null;
             try
             {
                 int verifyPid = targetPid > 1 ? targetPid : MusePatcher.FindMuseServerPid();
                 stopVerify = BuildVerifyStockReport(verifyPid, "watcher-stop");
                 PersistVerifyStockReport(stopVerify);
-                Console.WriteLine($"[audio-bridge] post-stop verify pid={stopVerify.MusePid}: ok={stopVerify.Ok} diskFw={stopVerify.FirmwareDiskOk} allRxpStock={stopVerify.AllRxpStock}");
+                Console.WriteLine($"[audio-bridge] post-stop verify pid={stopVerify.MusePid}: ok={stopVerify.Ok} diskFw={stopVerify.FirmwareDiskOk} allRxpStock={stopVerify.AllRxpStock} hdmiEdidHookLoaded={stopVerify.HdmiEdidHookLoaded}");
             }
             catch { }
             bool verifyClean = !shouldRestore || (stopVerify != null && stopVerify.AllRxpStock);
-            if (restoreOk && dspRestored && verifyClean)
+            bool hdmiClean = stopVerify == null || !stopVerify.HdmiEdidHookLoaded;
+            if (restoreOk && dspRestored && hdmiRestored && verifyClean && hdmiClean)
             {
                 try { File.WriteAllText(CLEAN_STOP_SENTINEL, "ok\n"); } catch { }
             }

@@ -50,7 +50,8 @@ Additional live controls in the Web UI:
 - **External Audio (`eARC`, `ARC`, `Optical`, `Bluetooth`, `Q-Symphony`, `Wi-Fi`)**:
   - Automatically detects the active output and displays it in Control Center & Web UI.
   - **Standard Bitstream Pass-Through (`AC-3` / `E-AC-3` / `DD+ Atmos`)**: Preserved untouched — TV DSP Guard and software AC-3/E-AC-3 routing step aside automatically, and Control Center displays `Pass-Through · Bitstream`.
-  - **Lossless Audio over eARC (`TrueHD` / `DTS-HD MA` / `DTS:X` / `FLAC`)**: Delivered as lossless 24-bit 48 kHz **5.1 / 7.1 multichannel LPCM (`MCH PCM`)** with automatic **`eARC Bit-Exact`** (`0 dB`) bypass and read-only `MCH PCM` channel telemetry on 2026 S95H eARC firmware. Raw object-metadata bitstream passthrough (**TrueHD Atmos MAT 2.0 / DTS-HD HBR / DTS:X**) is **not** yet supported in `v1.5.2-beta`.
+  - **Lossless Audio over eARC (`TrueHD` / `DTS-HD MA` / `DTS:X` / `FLAC`)**: Internal TV apps deliver lossless 24-bit 48 kHz **5.1 / 7.1 multichannel LPCM (`MCH PCM`)** with automatic **`eARC Bit-Exact`** (`0 dB`) bypass and read-only `MCH PCM` channel telemetry on 2026 S95H eARC firmware. Raw object-metadata bitstream passthrough from internal TV apps is **not** yet supported.
+  - **Experimental Opt-In External HDMI-IN → eARC Bitstream Passthrough (default OFF)**: On direct-SoC ARMv7 Samsung TVs (`PontusM`, `RheaL`, `RheaM`; One Connect Box and `aarch64` models fail closed safely), adds an opt-in, 100% RAM-only HDMI-IN → eARC bitstream passthrough engine for **DTS**, **DTS-HD MA**, **DTS:X**, and **Dolby TrueHD / Atmos** from external HDMI 1–4 players, with dynamic on-device kernel symbol discovery, universal HDMI 2.0 (`0x733F`) + HDMI 2.1 (`2.1FS` / `0x7340`) CTA-861 EDID injection, automatic coordination with internal TV apps, and 1:1 rollback on disable or stop.
   - **Standard ARC (non-eARC) & Optical**: Hardware-limited to `2.0 PCM` — use **`Stereo 2.0 Downmix`** in the Web UI.
   - **Samsung Q-Symphony (`HDMI`, `Optical`, `Wi-Fi`)**:
     - Automatically detects all three Q-Symphony transports (`symphony`, `optical-symphony`, `wifi-symphony`, including `wifi symphony tv enable`) and exposes strictly **read-only** Q-Symphony telemetry (mode, stereo mode, TV `main out delay` vs S/PDIF delay, DSP version, soundbar info) in `status.json`, `GET /plugins/audio-bridge`, and the Web UI (**Q-Symphony** row, hidden when inactive).
@@ -83,7 +84,7 @@ Additional live controls in the Web UI:
 
 ## Help Us Support Your TV! (Testing on Other Tizen Versions & Models)
 
-`v1.5.2-beta` is **verified live end-to-end on Samsung `QE65S90CATXXH` (2023 Tizen 9, `armv7l`) and Samsung S95H / RoseM (`T-RSMFDEUC-0090`, 2026 Tizen 9, `armv7l` + HW-Q995GH over eARC)**, and engineered to adapt dynamically across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
+The core Layer-0A engine (`v1.5.2-beta` baseline) is **verified live end-to-end on Samsung `QE65S90CATXXH` (2023 Tizen 9, `armv7l`) and Samsung S95H / RoseM (`T-RSMFDEUC-0090`, 2026 Tizen 9, `armv7l` + HW-Q995GH over eARC)**; the opt-in HDMI-IN eARC passthrough engine is **offline-verified (`VERDICT: PASS`) on both EU (`T-PTMCDEUC-0090`) and NA (`T-PTMCAKUC-0090-REL-202603190200`) Samsung S90C firmware dumps** (pending live eARC soundbar E2E testing), and engineered to adapt dynamically across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
 
 If you test `v1.5.2-beta` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
 
