@@ -456,9 +456,9 @@ public static class TestRunner
         var parsedBtEarc = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 5\nEARC|  : values=on\nPT|  : values=on");
         Assert(parsedBtEarc.Summary() == "bluetooth" && !parsedBtEarc.IsEffectivePassThrough, "Bluetooth + lingering eARC/PT reports bluetooth and NOT Pass-Through");
 
-        // Q-Symphony & stale ALSA flag fixes (v1.5.0-beta.1):
-        // 1) Authoritative SpeakerSelection == 0 beats stale SYMPH/EARC/ARC/WIFI/BT flags
-        var parsedTvStale = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection: Int32: 0\nSYMPH|  : values=on\nEARC|  : values=on\nARC|  : values=on\nWIFI|  : values=1\nBT|  : values=on");
+        // Q-Symphony & stale ALSA flag fixes (v1.5.0-beta.1 + Phase 1):
+        // 1) Authoritative SpeakerSelection == 0 beats stale SYMPH/WIFISYMPH/EARC/ARC/WIFI/BT flags
+        var parsedTvStale = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection: Int32: 0\nSYMPH|  : values=on\nWIFISYMPH|  : values=on\nEARC|  : values=on\nARC|  : values=on\nWIFI|  : values=1\nBT|  : values=on");
         Assert(parsedTvStale.Ok && parsedTvStale.SpeakerSelection == 0 && !parsedTvStale.ExternalSpeaker && parsedTvStale.IsStandaloneTvSpeakers && parsedTvStale.Summary() == "tv-speakers",
             $"SpeakerSelection=0 with stale ALSA flags must be tv-speakers standalone, got summary={parsedTvStale.Summary()} ext={parsedTvStale.ExternalSpeaker}");
         var tvStaleDspCfg = new DspConfig { Enabled = true, SoundMode = "cinema", TvParityGainDb = 6.0, Ac3DialogBoost = true };
@@ -466,26 +466,136 @@ public static class TestRunner
         Assert(Math.Abs(tvStalePlan.BaseGainDb - 6.0) < 0.01, $"SpeakerSelection=0 with stale ALSA flags must still apply TV Parity Gain 6.0 dB, got {tvStalePlan.BaseGainDb}");
         Assert(Trampoline.ComputeForceSwAc3(tvStaleDspCfg, parsedTvStale), "SpeakerSelection=0 with stale ALSA flags must allow ComputeForceSwAc3");
 
-        // 2) Optical Q-Symphony (9, 18), HDMI Q-Symphony (8, 12, 17), Wi-Fi Q-Symphony (10, 16) with stale EARC=on & keep-dsp must NOT force SW AC3
+        // 2) Optical Q-Symphony (9/18 + SYMPH=on), Wi-Fi Q-Symphony (10/16 or WIFISYMPH=on), Soundframe HDMI (17),
+        //    and ARC-only Q-Symphony must NOT force SW AC3; wired eARC Q-Symphony (8/12 + EARC=on + PT=off + keep-dsp) DOES!
         var keepDspAc3Cfg = new DspConfig { Enabled = true, SoundMode = "dialog", DialogBoostDb = 6.0, Ac3DialogBoost = true, EarcDspMode = "keep-dsp" };
-        foreach (int qSpk in new[] { 8, 9, 10, 12, 16, 17, 18 })
+        var bitExactAc3Cfg = new DspConfig { Enabled = true, SoundMode = "dialog", DialogBoostDb = 6.0, Ac3DialogBoost = true, EarcDspMode = "bit-exact" };
+        var eac3KeepCfg = new DspConfig { Enabled = true, SoundMode = "dialog", DialogBoostDb = 6.0, Ac3DialogBoost = true, Eac3DialogBoost = true, EarcDspMode = "keep-dsp" };
+        foreach (int qSpk in new[] { 9, 10, 16, 17, 18 })
         {
-            var pQ = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {qSpk}\nEARC|  : values=on\nPT|  : values=off");
+            var pQ = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {qSpk}\nSYMPH|  : values=on\nEARC|  : values=on\nPT|  : values=off");
             Assert(!Trampoline.ComputeForceSwAc3(keepDspAc3Cfg, pQ), $"SpeakerSelection={qSpk} + stale EARC=on must NOT force SW AC3");
+            Assert(!Trampoline.ComputeForceSwEac3(eac3KeepCfg, pQ), $"SpeakerSelection={qSpk} must NEVER force SW E-AC-3");
+        }
+        foreach (int wiredQSpk in new[] { 8, 12 })
+        {
+            var pWiredEarc = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {wiredQSpk}\nSYMPH|  : values=on\nEARC|  : values=on\nPT|  : values=off");
+            var pWiredEarcPt = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {wiredQSpk}\nSYMPH|  : values=on\nEARC|  : values=on\nPT|  : values=on");
+            var pWiredArcOnly = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {wiredQSpk}\nSYMPH|  : values=on\nEARC|  : values=off\nARC|  : values=on\nPT|  : values=off");
+            Assert(Trampoline.ComputeForceSwAc3(keepDspAc3Cfg, pWiredEarc), $"Wired eARC Q-Symphony SpeakerSelection={wiredQSpk} + keep-dsp MUST allow ComputeForceSwAc3");
+            Assert(!Trampoline.ComputeForceSwAc3(bitExactAc3Cfg, pWiredEarc), $"Wired eARC Q-Symphony SpeakerSelection={wiredQSpk} + bit-exact must NOT force SW AC3");
+            Assert(!Trampoline.ComputeForceSwAc3(keepDspAc3Cfg, pWiredEarcPt), $"Wired eARC Q-Symphony SpeakerSelection={wiredQSpk} + Pass-Through must NOT force SW AC3");
+            Assert(!Trampoline.ComputeForceSwAc3(keepDspAc3Cfg, pWiredArcOnly), $"ARC-only Q-Symphony SpeakerSelection={wiredQSpk} must NOT force SW AC3");
+            Assert(!Trampoline.ComputeForceSwEac3(eac3KeepCfg, pWiredEarc), $"Wired eARC Q-Symphony SpeakerSelection={wiredQSpk} must NEVER force SW E-AC-3");
         }
         var pRealEarc = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 2\nEARC|  : values=on\nPT|  : values=off");
         Assert(Trampoline.ComputeForceSwAc3(keepDspAc3Cfg, pRealEarc), "Real eARC (SpeakerSelection=2 + EARC=on) with keep-dsp MUST allow ComputeForceSwAc3");
 
-        // 3) Wi-Fi Q-Symphony (10, 16) is excluded from IsDigitalPassThroughOutput / IsEffectivePassThrough; HDMI Q-Symphony (8) is included
+        // 3) All 3 Q-Symphony transports (HDMI, Optical, Wi-Fi), WIFISYMPH fallback, Pass-Through rules, EffectiveDsp reason labels & telemetry isolation
         foreach (int wSpk in new[] { 10, 16 })
         {
             var pWifiSymph = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {wSpk}\nPT|  : values=on");
-            Assert(pWifiSymph.Summary() == "wifi-symphony" && !pWifiSymph.IsDigitalPassThroughOutput && !pWifiSymph.IsEffectivePassThrough,
+            Assert(pWifiSymph.Summary() == "wifi-symphony" && pWifiSymph.IsQsymphonyOutput && !pWifiSymph.IsDigitalPassThroughOutput && !pWifiSymph.IsEffectivePassThrough,
                 $"Wi-Fi Q-Symphony SpeakerSelection={wSpk} must NOT report Pass-Through");
         }
+        var pWifiSymphFlagOnly = OutputDetector.Parse("WIFISYMPH|  : values=on\nEARC|  : values=on\nPT|  : values=on");
+        Assert(pWifiSymphFlagOnly.Ok && pWifiSymphFlagOnly.SpeakerSelection == null && pWifiSymphFlagOnly.WifiSymphonyTv &&
+            pWifiSymphFlagOnly.Summary() == "wifi-symphony" && pWifiSymphFlagOnly.IsQsymphonyOutput &&
+            !pWifiSymphFlagOnly.IsDigitalPassThroughOutput && !pWifiSymphFlagOnly.IsEffectivePassThrough &&
+            !Trampoline.ComputeForceSwAc3(keepDspAc3Cfg, pWifiSymphFlagOnly),
+            "WIFISYMPH=on with null SpeakerSelection must report wifi-symphony without Pass-Through or ForceSwAc3");
+        var pWiredBeatsStaleWifi = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 8\nWIFISYMPH|  : values=on\nEARC|  : values=on");
+        Assert(pWiredBeatsStaleWifi.Summary() == "symphony", "Explicit SpeakerSelection=8 must stay symphony even if WIFISYMPH is stale on");
+        foreach (int optQSpk in new[] { 9, 18 })
+        {
+            var pOptSymph = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {optQSpk}\nSYMPH|  : values=on\nPT|  : values=off");
+            var pOptSymphPt = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {optQSpk}\nSYMPH|  : values=on\nPT|  : values=on");
+            var pOptPlain = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {optQSpk}\nSYMPH|  : values=off\nPT|  : values=off");
+            Assert(pOptSymph.Summary() == "optical-symphony" && pOptSymph.IsQsymphonyOutput && pOptSymph.IsDigitalPassThroughOutput && !pOptSymph.IsEffectivePassThrough,
+                $"SpeakerSelection={optQSpk} + SYMPH=on must report optical-symphony");
+            Assert(pOptSymphPt.Summary() == "optical-symphony" && pOptSymphPt.IsEffectivePassThrough,
+                $"SpeakerSelection={optQSpk} + SYMPH=on + PT=on must report Pass-Through");
+            Assert(pOptPlain.Summary() == "optical" && !pOptPlain.IsQsymphonyOutput,
+                $"SpeakerSelection={optQSpk} + SYMPH=off must stay plain optical");
+        }
         var pHdmiSymphPt = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 8\nPT|  : values=on");
-        Assert(pHdmiSymphPt.Summary() == "symphony" && pHdmiSymphPt.IsDigitalPassThroughOutput && pHdmiSymphPt.IsEffectivePassThrough,
+        Assert(pHdmiSymphPt.Summary() == "symphony" && pHdmiSymphPt.IsQsymphonyOutput && pHdmiSymphPt.IsDigitalPassThroughOutput && pHdmiSymphPt.IsEffectivePassThrough,
             "HDMI Q-Symphony SpeakerSelection=8 with PT=on MUST report Pass-Through");
+
+        // ComputeEffectiveDsp reason strings & BaseGainDb == 0 across all 3 Q-Symphony transports
+        var forceDspAc3Cfg = new DspConfig { Enabled = true, SoundMode = "dialog", DialogBoostDb = 6.0, Ac3DialogBoost = true, EarcDspMode = "force-dsp" };
+        var pHdmiSymph = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 8\nSYMPH|  : values=on\nEARC|  : values=on\nPT|  : values=off");
+        var pOptSymphClean = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 9\nSYMPH|  : values=on\nPT|  : values=off");
+        var pOptSymphPtClean = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 9\nSYMPH|  : values=on\nPT|  : values=on");
+        var pWifiSymphClean = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 10\nWIFISYMPH|  : values=on\nPT|  : values=off");
+        Assert(Trampoline.ComputeEffectiveDsp(bitExactAc3Cfg, pHdmiSymph).Reason == "symphony-bit-exact", "HDMI Q-Symphony bit-exact reason");
+        Assert(Trampoline.ComputeEffectiveDsp(bitExactAc3Cfg, pWifiSymphClean).Reason == "wifi-symphony-bit-exact", "Wi-Fi Q-Symphony bit-exact reason");
+        Assert(Trampoline.ComputeEffectiveDsp(bitExactAc3Cfg, pOptSymphClean).Reason == "optical-symphony-bit-exact", "Optical Q-Symphony bit-exact reason");
+        var planHdmiKeep = Trampoline.ComputeEffectiveDsp(keepDspAc3Cfg, pHdmiSymph);
+        var planWifiKeep = Trampoline.ComputeEffectiveDsp(keepDspAc3Cfg, pWifiSymphClean);
+        var planOptKeep = Trampoline.ComputeEffectiveDsp(keepDspAc3Cfg, pOptSymphClean);
+        var planHdmiForce = Trampoline.ComputeEffectiveDsp(forceDspAc3Cfg, pHdmiSymph);
+        Assert(planHdmiKeep.EnableDsp && planHdmiKeep.Reason == "symphony-keep-dsp" && Math.Abs(planHdmiKeep.BaseGainDb) < 1e-6 && planHdmiKeep.ForceSwAc3, "HDMI Q-Symphony keep-dsp plan");
+        Assert(planWifiKeep.EnableDsp && planWifiKeep.Reason == "wifi-symphony-keep-dsp" && Math.Abs(planWifiKeep.BaseGainDb) < 1e-6 && !planWifiKeep.ForceSwAc3, "Wi-Fi Q-Symphony keep-dsp plan");
+        Assert(planOptKeep.EnableDsp && planOptKeep.Reason == "optical-symphony-keep-dsp" && Math.Abs(planOptKeep.BaseGainDb) < 1e-6 && !planOptKeep.ForceSwAc3, "Optical Q-Symphony keep-dsp plan");
+        Assert(planHdmiForce.EnableDsp && planHdmiForce.Reason == "symphony-force-dsp" && Math.Abs(planHdmiForce.BaseGainDb) < 1e-6 && planHdmiForce.ForceSwAc3, "HDMI Q-Symphony force-dsp plan");
+        Assert(Trampoline.ComputeEffectiveDsp(keepDspAc3Cfg, pHdmiSymphPt).Reason == "symphony-passthrough-bypass", "HDMI Q-Symphony Pass-Through reason");
+        Assert(Trampoline.ComputeEffectiveDsp(keepDspAc3Cfg, pOptSymphPtClean).Reason == "symphony-passthrough-bypass", "Optical Q-Symphony Pass-Through reason");
+
+        // Read-only Q-Symphony ALSA telemetry parsing & Fingerprint() vs TelemetryFingerprint() isolation
+        var pQTel1 = OutputDetector.Parse(
+            "SPK|file/private/sound/feature/SpeakerSelection, value = 8\nSYMPH|  : values=on\nEARC|  : values=on\n" +
+            "SYMPHMODE|  : values=2\nSYMPHSTEREO|  : values=1\nSYMPHDSP|  : values=25071717\nSYMPHSB|  : values=512\n" +
+            "MAINDELAY|  : values=113\nSPDIFDELAY|  : values=43\nOBJGAIN|  : values=10,20,30,40");
+        var pQTel2 = OutputDetector.Parse(
+            "SPK|file/private/sound/feature/SpeakerSelection, value = 8\nSYMPH|  : values=on\nEARC|  : values=on\n" +
+            "SYMPHMODE|  : values=3\nSYMPHSTEREO|  : values=0\nSYMPHDSP|  : values=25071717\nSYMPHSB|  : values=512\n" +
+            "MAINDELAY|  : values=120\nSPDIFDELAY|  : values=43\nOBJGAIN|  : values=10,25,30,40");
+        Assert(pQTel1.SymphonyMode == 2 && pQTel1.SymphonyStereoMode == 1 && pQTel1.SymphonyDspVersion == 25071717 &&
+            pQTel1.SymphonySoundbarInfo == 512 && pQTel1.MainOutDelayMs == 113 && pQTel1.SpdifOutDelayMs == 43 &&
+            pQTel1.SoundObjectGain == "10,20,30,40", "Q-Symphony telemetry parsing failed");
+        Assert(pQTel1.Fingerprint() == pQTel2.Fingerprint(), "Q-Symphony telemetry fields must NOT trigger UpdateLiveHdr Fingerprint() changes");
+        Assert(pQTel1.TelemetryFingerprint() != pQTel2.TelemetryFingerprint(), "Q-Symphony telemetry fields MUST update TelemetryFingerprint()");
+        Assert(pQTel1.NonSceneTelemetryFingerprint() != pQTel2.NonSceneTelemetryFingerprint(), "Q-Symphony telemetry fields MUST update NonSceneTelemetryFingerprint()");
+        var pQTelSceneOnly = pQTel1 with { DnseScene = 42 };
+        Assert(pQTel1.TelemetryFingerprint() != pQTelSceneOnly.TelemetryFingerprint() && pQTel1.NonSceneTelemetryFingerprint() == pQTelSceneOnly.NonSceneTelemetryFingerprint(),
+            "DnseScene-only change must still be classified as scene-only by NonSceneTelemetryFingerprint()");
+        var pWifiFpOff = OutputDetector.Parse("EARC|  : values=off\nWIFISYMPH|  : values=off");
+        var pWifiFpOn = OutputDetector.Parse("EARC|  : values=off\nWIFISYMPH|  : values=on");
+        Assert(pWifiFpOff.Fingerprint() != pWifiFpOn.Fingerprint(), "WifiSymphonyTv routing change MUST update Fingerprint()");
+
+        // Explicit non-Q-Symphony routes MUST beat stale WifiSymphonyTv / SymphonyOn flags, and IsQsymphonyRouting MUST match IsQsymphonyOutput 1-to-1
+        var pEarcStaleWifi = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 2\nEARC|  : values=on\nWIFISYMPH|  : values=on\nPT|  : values=off");
+        var pEarcStaleWifiPt = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 2\nEARC|  : values=on\nWIFISYMPH|  : values=on\nPT|  : values=on");
+        Assert(pEarcStaleWifi.Summary() == "earc" && !pEarcStaleWifi.IsQsymphonyOutput && Trampoline.ComputeForceSwAc3(keepDspAc3Cfg, pEarcStaleWifi),
+            $"SpeakerSelection=2 + EARC=on + stale WIFISYMPH=on must stay earc with ForceSwAc3 enabled, got {pEarcStaleWifi.Summary()}");
+        Assert(pEarcStaleWifiPt.Summary() == "earc" && pEarcStaleWifiPt.IsEffectivePassThrough,
+            "SpeakerSelection=2 + EARC=on + PT=on + stale WIFISYMPH=on must preserve eARC Pass-Through");
+        var pBtStaleSymph = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 5\nSYMPH|  : values=on\nWIFISYMPH|  : values=on\nEARC|  : values=on\nPT|  : values=on");
+        Assert(pBtStaleSymph.Summary() == "bluetooth" && !pBtStaleSymph.IsQsymphonyOutput && !pBtStaleSymph.IsEffectivePassThrough && !Trampoline.ComputeForceSwAc3(keepDspAc3Cfg, pBtStaleSymph),
+            $"SpeakerSelection=5 (BT) must beat stale SYMPH/WIFISYMPH/EARC/PT, got {pBtStaleSymph.Summary()}");
+        foreach (var (nonQSpk, nonQName) in new (int, string)[] { (1, "optical"), (3, "sound-share"), (6, "bluetooth"), (11, "optical"), (13, "headphones"), (14, "line-out"), (15, "usb-headset"), (19, "auracast") })
+        {
+            var pNonQ = OutputDetector.Parse($"SPK|file/private/sound/feature/SpeakerSelection, value = {nonQSpk}\nSYMPH|  : values=on\nWIFISYMPH|  : values=on");
+            Assert(pNonQ.Summary() == nonQName && !pNonQ.IsQsymphonyOutput && !AudioOutputState.IsQsymphonyRouting(nonQSpk, true, true),
+                $"SpeakerSelection={nonQSpk} must stay '{nonQName}' despite stale Q-Symphony flags, got '{pNonQ.Summary()}'");
+        }
+        var pSpk4WifiQ = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 4\nWIFISYMPH|  : values=on");
+        var pSpk4StaleHdmi = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 4\nSYMPH|  : values=on\nWIFISYMPH|  : values=off");
+        Assert(pSpk4WifiQ.Summary() == "wifi-symphony" && pSpk4WifiQ.IsQsymphonyOutput, "SpeakerSelection=4 + WIFISYMPH=on reports wifi-symphony");
+        Assert(pSpk4StaleHdmi.Summary() == "wifi-speaker" && !pSpk4StaleHdmi.IsQsymphonyOutput, "SpeakerSelection=4 + stale SYMPH=on stays wifi-speaker");
+        foreach (int? testSpk in new int?[] { null, 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 })
+        {
+            foreach (bool sFlag in new[] { false, true })
+            {
+                foreach (bool wFlag in new[] { false, true })
+                {
+                    var probeState = new AudioOutputState(true, testSpk, false, false, sFlag, false, false, testSpk != 0, WifiSymphonyTv: wFlag);
+                    Assert(probeState.IsQsymphonyOutput == AudioOutputState.IsQsymphonyRouting(testSpk, sFlag, wFlag),
+                        $"IsQsymphonyRouting mismatch for spk={testSpk} symph={sFlag} wifiSymph={wFlag}: summary={probeState.Summary()}");
+                }
+            }
+        }
 
         // Bug #1 & Bug C: ShouldAllow7BandEq uses live swChannels (when present) to allow full vocal EQ on SW 1.0/2.0/4.0 (no discrete FC)
         // while keeping SW 3.0/5.0/5.1/7.1 (with discrete FC) on SM=5 + FC / non-vocal Night EQ
@@ -1332,17 +1442,27 @@ public static class TestRunner
                 $"Unengaged pre-apply freshSpk!=0 must abort with 0 AVOC calls: engaged={snapExt3.Engaged} state={snapExt3.State} scriptsDelta={executedScripts.Count - scriptsBeforeUnengExt}");
             OutputDetector.FastSpeakerSelectionOverride = null;
 
-            // 4) Q-Symphony DNSE gating (v1.5.0-beta.1): on SpeakerSelection=8 with DnseScene=1 & Dnse3dOn=true,
-            //    neither TvDspGuard.Update() nor unengaged RestoreUnconditional() may touch DNSE 3D or AI sound!
+            // 4) Q-Symphony DNSE gating (v1.5.0-beta.1 + Phase 1): across ALL Q-Symphony SpeakerSelection values
+            //    (8, 9, 10, 12, 16, 17, 18) and WifiSymphonyTv=true (SpeakerSelection=null), neither TvDspGuard.Update()
+            //    nor unengaged RestoreUnconditional() may engage or touch DNSE 3D / AI sound!
             int scriptsBeforeQsymph = executedScripts.Count;
             var tQsymph = tExt3.AddSeconds(2);
-            var outQsymph = new AudioOutputState(true, 8, true, false, true, false, false, true, "PCM", "on", 10, true, "EAC3", false, 6, false, 1, true, tQsymph, TvDspGuard.StockAiSoundValue, 0, 5);
-            OutputDetector.FastSpeakerSelectionOverride = _ => 8;
-            var snapQsymph = TvDspGuard.Update(nightBaseCfg, outQsymph, Trampoline.ComputeEffectiveDsp(nightBaseCfg, outQsymph), new MuseSinkSnapshot(false, true), tQsymph);
-            bool qsymphRestoreOk = TvDspGuard.RestoreUnconditional(tQsymph.AddMilliseconds(100));
-            OutputDetector.FastSpeakerSelectionOverride = null;
-            Assert(!snapQsymph.Engaged && qsymphRestoreOk && executedScripts.Count == scriptsBeforeQsymph,
-                $"Q-Symphony DNSE gating failed: engaged={snapQsymph.Engaged} restoreOk={qsymphRestoreOk} scriptsDelta={executedScripts.Count - scriptsBeforeQsymph}");
+            foreach (int? qSpkVal in new int?[] { 8, 9, 10, 12, 16, 17, 18, null })
+            {
+                bool isWifiFlag = qSpkVal == null;
+                var outQsymph = new AudioOutputState(
+                    true, qSpkVal, qSpkVal is 8 or 12 or 17, false, !isWifiFlag, isWifiFlag, false, true,
+                    "PCM", "off", 10, true, "EAC3", false, 6, false, 1, true, tQsymph, TvDspGuard.StockAiSoundValue, 0, 5,
+                    WifiSymphonyTv: isWifiFlag);
+                OutputDetector.FastSpeakerSelectionOverride = _ => qSpkVal;
+                var snapQsymph = TvDspGuard.Update(nightBaseCfg, outQsymph, Trampoline.ComputeEffectiveDsp(nightBaseCfg, outQsymph), new MuseSinkSnapshot(false, true), tQsymph);
+                bool qsymphRestoreOk = qSpkVal.HasValue ? TvDspGuard.RestoreUnconditional(tQsymph.AddMilliseconds(100)) : true;
+                OutputDetector.FastSpeakerSelectionOverride = null;
+                Assert(!snapQsymph.Engaged && snapQsymph.State == "standby" && snapQsymph.Detail == "standby-external" &&
+                    qsymphRestoreOk && executedScripts.Count == scriptsBeforeQsymph,
+                    $"Q-Symphony DNSE gating failed (spk={qSpkVal?.ToString() ?? "null/wifi"}): engaged={snapQsymph.Engaged} state={snapQsymph.State} detail={snapQsymph.Detail} restoreOk={qsymphRestoreOk} scriptsDelta={executedScripts.Count - scriptsBeforeQsymph}");
+                tQsymph = tQsymph.AddMilliseconds(250);
+            }
 
             // Scenario J: Failed standby-idle hysteresis restore stays in retrying across 1000ms cooldown (never flickers back to hysteresis-hold),
             // and resuming playback on TV speakers after a failed restore triggers resume-after-restore-fail re-apply!
@@ -1412,6 +1532,7 @@ public static class TestRunner
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("earc out enable") == AlsaWakeKind.Routing, "Classify earc out enable as Routing");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("arc out enable") == AlsaWakeKind.Routing, "Classify arc out enable as Routing");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("symphony sound enable") == AlsaWakeKind.Routing, "Classify symphony sound enable as Routing");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("wifi symphony tv enable") == AlsaWakeKind.Routing, "Classify wifi symphony tv enable as Routing");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("wifi speaker connected") == AlsaWakeKind.Routing, "Classify wifi speaker connected as Routing");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("bt kernel out buffer enable") == AlsaWakeKind.Routing, "Classify bt kernel out buffer enable as Routing");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("pass through out") == AlsaWakeKind.Routing, "Classify pass through out as Routing");
@@ -1420,8 +1541,26 @@ public static class TestRunner
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse auto vol") == AlsaWakeKind.Dsp, "Classify dnse auto vol as Dsp");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse 3d sound enable") == AlsaWakeKind.Dsp, "Classify dnse 3d sound enable as Dsp");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse ai sound") == AlsaWakeKind.Dsp, "Classify dnse ai sound as Dsp");
-        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse scene info") == AlsaWakeKind.Telemetry, "Classify dnse scene info as Telemetry");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse scene info") == AlsaWakeKind.SceneTelemetry, "[QS1] Classify dnse scene info as SceneTelemetry");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("mch pcm output channel") == AlsaWakeKind.Telemetry, "Classify mch pcm output channel as Telemetry");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("symphony sound mode") == AlsaWakeKind.Telemetry, "Classify symphony sound mode as Telemetry");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("symphony stereo mode") == AlsaWakeKind.Telemetry, "Classify symphony stereo mode as Telemetry");
+
+        // [QS1] Verify SceneTelemetry (dnse scene info) is completely suppressed on Q-Symphony/external outputs (allowSceneTelemetryWake=false),
+        // while Telemetry (symphony sound mode) coalesces with deadline-driven GetNextDeferredWaitMs (no 250ms spin)
+        {
+            var qsCoal = new AlsaWakeCoalescer();
+            var tQs = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
+            qsCoal.NotifyProbeCompleted(tQs);
+            var dSceneOnQs = qsCoal.Evaluate(AlsaWakeKind.SceneTelemetry, tQs.AddSeconds(10), allowTelemetryWake: true, allowSceneTelemetryWake: false);
+            Assert(!dSceneOnQs.ShouldProbe && !dSceneOnQs.HasPendingDeferred,
+                "[QS1] dnse scene info (SceneTelemetry) must NEVER wake Q-Symphony/external outputs");
+            var dSymMode = qsCoal.Evaluate(AlsaWakeKind.Telemetry, tQs.AddMilliseconds(1000), allowTelemetryWake: true, allowSceneTelemetryWake: false);
+            Assert(!dSymMode.ShouldProbe && dSymMode.HasPendingDeferred && !qsCoal.HasPendingDsp,
+                "[QS1] symphony sound mode must defer within 5000 ms window without setting HasPendingDsp");
+            int remMs = qsCoal.GetNextDeferredWaitMs(tQs.AddMilliseconds(1000));
+            Assert(remMs >= 3900 && remMs <= 4100, $"[QS1] GetNextDeferredWaitMs should return ~4000 ms (not 250 ms), got {remMs}");
+        }
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("master playback volume") == AlsaWakeKind.None, "Unmonitored volume control returns None");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("") == AlsaWakeKind.None && NativeAlsa.AlsaEventMonitor.ClassifyControl(null) == AlsaWakeKind.None, "Empty/null control returns None");
 

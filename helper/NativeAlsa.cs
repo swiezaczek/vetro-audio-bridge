@@ -10,7 +10,8 @@ public enum AlsaWakeKind
     Stream = 1,
     Routing = 2,
     Dsp = 4,
-    Telemetry = 8
+    Telemetry = 8,
+    SceneTelemetry = 16
 }
 
 public readonly record struct AlsaWakeDecision(
@@ -29,6 +30,28 @@ public sealed class AlsaWakeCoalescer
     private DateTime _pendingDspSinceUtc = DateTime.MinValue;
     private bool _pendingTelemetry;
     private DateTime _pendingTelemetrySinceUtc = DateTime.MinValue;
+
+    public bool HasPendingDsp => _pendingDsp;
+
+    public int GetNextDeferredWaitMs(DateTime nowUtc)
+    {
+        int waitMs = int.MaxValue;
+        if (_pendingDsp)
+        {
+            double rem = _lastProbeUtc == DateTime.MinValue
+                ? 0
+                : DspCoalesceWindowMs - (nowUtc - _lastProbeUtc).TotalMilliseconds;
+            waitMs = Math.Min(waitMs, Math.Max(50, (int)Math.Ceiling(rem)));
+        }
+        if (_pendingTelemetry)
+        {
+            double rem = _lastTelemetryProbeUtc == DateTime.MinValue
+                ? 0
+                : TelemetryCoalesceWindowMs - (nowUtc - _lastTelemetryProbeUtc).TotalMilliseconds;
+            waitMs = Math.Min(waitMs, Math.Max(100, (int)Math.Ceiling(rem)));
+        }
+        return waitMs;
+    }
 
     public void NotifyProbeCompleted(DateTime completedUtc, DateTime? probeStartedUtc = null)
     {
@@ -49,8 +72,9 @@ public sealed class AlsaWakeCoalescer
         }
     }
 
-    public AlsaWakeDecision Evaluate(AlsaWakeKind incoming, DateTime nowUtc, bool allowTelemetryWake = true)
+    public AlsaWakeDecision Evaluate(AlsaWakeKind incoming, DateTime nowUtc, bool allowTelemetryWake = true, bool? allowSceneTelemetryWake = null)
     {
+        bool allowScene = allowSceneTelemetryWake ?? allowTelemetryWake;
         bool critical = (incoming & (AlsaWakeKind.Stream | AlsaWakeKind.Routing)) != AlsaWakeKind.None;
         if (critical)
         {
@@ -68,12 +92,16 @@ public sealed class AlsaWakeCoalescer
             _pendingDsp = true;
             _pendingDspSinceUtc = nowUtc;
         }
-        if (allowTelemetryWake && (incoming & AlsaWakeKind.Telemetry) != AlsaWakeKind.None)
+        bool incomingTelAllowed =
+            (allowTelemetryWake && (incoming & AlsaWakeKind.Telemetry) != AlsaWakeKind.None) ||
+            (allowScene && (incoming & AlsaWakeKind.SceneTelemetry) != AlsaWakeKind.None);
+        bool anyTelAllowed = allowTelemetryWake || allowScene;
+        if (incomingTelAllowed)
         {
             _pendingTelemetry = true;
             _pendingTelemetrySinceUtc = nowUtc;
         }
-        else if (!allowTelemetryWake)
+        else if (!anyTelAllowed)
         {
             _pendingTelemetry = false;
             _pendingTelemetrySinceUtc = DateTime.MinValue;
@@ -91,7 +119,7 @@ public sealed class AlsaWakeCoalescer
             return new AlsaWakeDecision(ShouldProbe: true, ShouldFullSinkScan: false, HasPendingDeferred: false);
         }
 
-        if (allowTelemetryWake && _pendingTelemetry &&
+        if (anyTelAllowed && _pendingTelemetry &&
             (_lastTelemetryProbeUtc == DateTime.MinValue || (nowUtc - _lastTelemetryProbeUtc).TotalMilliseconds >= TelemetryCoalesceWindowMs))
         {
             _lastProbeUtc = nowUtc;
@@ -106,7 +134,7 @@ public sealed class AlsaWakeCoalescer
         return new AlsaWakeDecision(
             ShouldProbe: false,
             ShouldFullSinkScan: false,
-            HasPendingDeferred: _pendingDsp || (allowTelemetryWake && _pendingTelemetry));
+            HasPendingDeferred: _pendingDsp || (anyTelAllowed && _pendingTelemetry));
     }
 }
 
@@ -760,7 +788,8 @@ public static class NativeAlsa
             ["dnse ai sound"] = AlsaWakeKind.Dsp,
 
             // High-frequency / telemetry controls: gated/coalesced, never triggers full sink scan
-            ["dnse scene info"] = AlsaWakeKind.Telemetry,
+            // [QS1]: Separate TV-speaker-only dnse scene info (SceneTelemetry) from external/Q-Symphony telemetry
+            ["dnse scene info"] = AlsaWakeKind.SceneTelemetry,
             ["mch pcm output channel"] = AlsaWakeKind.Telemetry,
             ["symphony sound mode"] = AlsaWakeKind.Telemetry,
             ["symphony stereo mode"] = AlsaWakeKind.Telemetry

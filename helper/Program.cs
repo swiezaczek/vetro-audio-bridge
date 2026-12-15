@@ -599,8 +599,8 @@ public static class Program
                         {
                             Compat.InterlockedOr(ref alsaWakeMask, (int)evKind);
                             // Wake the main loop immediately for Stream/Routing/Dsp events;
-                            // pure Telemetry (dnse scene info) rides the normal tick so bursts cannot spin the main thread.
-                            if ((evKind & ~AlsaWakeKind.Telemetry) != AlsaWakeKind.None)
+                            // pure Telemetry / SceneTelemetry rides the normal tick so bursts cannot spin the main thread.
+                            if ((evKind & ~(AlsaWakeKind.Telemetry | AlsaWakeKind.SceneTelemetry)) != AlsaWakeKind.None)
                             {
                                 try { alsaWakeEvent.Set(); } catch { }
                             }
@@ -896,10 +896,11 @@ public static class Program
 
                 var plan = GetCachedPlan(cfgSnap, outSnap);
                 AlsaWakeKind rawAlsaWake = (AlsaWakeKind)Interlocked.Exchange(ref alsaWakeMask, 0);
-                // Suppress noisy dnse scene info telemetry wakes on standalone TV speakers during steady-state AI=1 playback;
-                // never suppress telemetry wakes on eARC/external outputs so live 'mch pcm output channel' updates surface promptly.
-                bool allowTelemetryWake = !(outSnap.IsStandaloneTvSpeakers && outSnap.DnseScene > 0 && outSnap.Dnse3dOn != true);
-                AlsaWakeDecision alsaDecision = alsaCoalescer.Evaluate(rawAlsaWake, tickNowUtc, allowTelemetryWake);
+                // [QS1]: Separate TV-speaker-only dnse scene info (SceneTelemetry) from external/Q-Symphony telemetry
+                // so dnse scene info NEVER wakes Q-Symphony/eARC every 5 s, while live mch/symphony updates surface cleanly.
+                bool allowSceneTelemetryWake = outSnap.IsStandaloneTvSpeakers && !(outSnap.DnseScene > 0 && outSnap.Dnse3dOn != true);
+                bool allowTelemetryWake = !outSnap.IsStandaloneTvSpeakers;
+                AlsaWakeDecision alsaDecision = alsaCoalescer.Evaluate(rawAlsaWake, tickNowUtc, allowTelemetryWake, allowSceneTelemetryWake);
 
                 // Fast O(1) SRC/LOCK/SPK checks run BEFORE sink probe so stream transitions trigger immediate full sink scan.
                 // When alsaMonitor.IsActive, ALSA events wake us in <1 ms on SRC/LOCK changes so skip redundant per-tick ioctls.
@@ -1327,7 +1328,7 @@ public static class Program
                 }
 
                 int loopWaitMs;
-                if (parentGoneSinceUtc.HasValue || waitingMmfPid > 1 || alsaDecision.HasPendingDeferred ||
+                if (parentGoneSinceUtc.HasValue || waitingMmfPid > 1 || alsaCoalescer.HasPendingDsp ||
                     pendingHttpBoostUtc.HasValue || TvDspGuard.HasPendingFastWork || probeTask != null ||
                     state == "error" || state == "starting")
                 {
@@ -1340,6 +1341,12 @@ public static class Program
                 else
                 {
                     loopWaitMs = alsaMonitor.IsActive ? 2500 : 500;
+                }
+                // [QS1]: Do not spin at 4 Hz (250 ms) while waiting for a deferred Telemetry coalesce window; sleep until its deadline.
+                if (alsaDecision.HasPendingDeferred && !alsaCoalescer.HasPendingDsp)
+                {
+                    int telRemMs = alsaCoalescer.GetNextDeferredWaitMs(tickNowUtc);
+                    if (telRemMs < loopWaitMs) loopWaitMs = telRemMs;
                 }
 
                 try

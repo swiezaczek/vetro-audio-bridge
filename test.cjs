@@ -3642,7 +3642,41 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 assert(djF.ok && djF.report.indexOf('Tizen 6.0') >= 0 && djF.report.indexOf('ffdec_truehd') >= 0 &&
                     djF.report.indexOf('(probe error:') >= 0 && djF.report.indexOf('timed out') >= 0,
                     'Step-3 failure report must keep System/Audio probes and include Q-Symphony probe error note');
-                return runUiWithPayload({ helper: { state: 'active', output: 'tv-speakers' }, config: { enabled: true } });
+
+                // [QS3]: Standalone tv-speakers skips 30-44 fork Q-Symphony probe & buxton2ctl checked once
+                var qCmd3 = diag.buildQsymphonyProbeCommand();
+                assert(qCmd3.indexOf('command -v buxton2ctl') >= 0, '[QS3] buildQsymphonyProbeCommand must check buxton2ctl once to skip 14x vconftool fallback forks');
+                fs.writeFileSync(stPathQ, JSON.stringify({ state: 'active', output: 'tv-speakers', symphonyOn: false, wifiSymphonyTv: false }), 'utf8');
+                var qsProbeCalledOnTv = 0;
+                var pluginQTv = pluginFactory({
+                    dir: __dirname,
+                    statusPath: stPathQ,
+                    config: { get: function () { return configLib.normalize({ enabled: true }); }, set: function () {} },
+                    execute: function (cmd) {
+                        if (cmd.indexOf('=== Q-SYMPHONY ===') >= 0) {
+                            qsProbeCalledOnTv++;
+                            return Promise.resolve({ stdout: '=== Q-SYMPHONY ===\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('ARCH & TIZEN') >= 0) return Promise.resolve({ stdout: 'armv7l\nTizen 9.0\n', exit_code: 0 });
+                        if (cmd.indexOf('GSTREAMER') >= 0) return Promise.resolve({ stdout: 'ffdec_truehd\n', exit_code: 0 });
+                        return Promise.resolve({ stdout: '', exit_code: 0 });
+                    }
+                });
+                return new Promise(function (resolve) {
+                    var reqT = new EventEmitter(); reqT.method = 'POST';
+                    var resT = {
+                        statusCode: 0, body: '', writableEnded: false,
+                        writeHead: function (c) { resT.statusCode = c; },
+                        end: function (b) { resT.body = String(b || ''); resT.writableEnded = true; resolve(resT); }
+                    };
+                    pluginQTv.route(reqT, resT, 'diagnostics/report');
+                }).then(function (rTv) {
+                    assert.strictEqual(rTv.statusCode, 200);
+                    assert.strictEqual(qsProbeCalledOnTv, 0, '[QS3] standalone tv-speakers must skip 30-44 fork Q-Symphony diagnostics probe');
+                    var djT = JSON.parse(rTv.body);
+                    assert(djT.report.indexOf('skipped: standalone tv-speakers') >= 0, '[QS3] report must note skipped Q-Symphony probe on tv-speakers');
+                    return runUiWithPayload({ helper: { state: 'active', output: 'tv-speakers' }, config: { enabled: true } });
+                });
             }).then(function (elsTv) {
                 assert.strictEqual(elsTv.rowSymphony.style.display, 'none', '#rowSymphony must stay hidden on tv-speakers');
                 assert.strictEqual(elsTv.stSymphony.textContent, '-');

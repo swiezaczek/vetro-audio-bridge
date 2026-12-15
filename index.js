@@ -1105,6 +1105,12 @@ module.exports = function (ctx) {
                     return execChecked(diagnostics.buildAudioProbeCommand(), 12000, 'diagnostics audio probe');
                 }).then(function (r2) {
                     audioOut = String(r2 && r2.stdout || '');
+                    // [QS3]: Skip 30-44 fork Q-Symphony diagnostics probe when TV is on standalone tv-speakers with no Q-Symphony flags
+                    var hPre = readFreshHelper();
+                    var isStandaloneTv = hPre && hPre.output === 'tv-speakers' && !hPre.symphonyOn && !hPre.wifiSymphonyTv;
+                    if (isStandaloneTv) {
+                        return { stdout: '=== Q-SYMPHONY ===\n(skipped: standalone tv-speakers)\n' };
+                    }
                     return execChecked(diagnostics.buildQsymphonyProbeCommand(), 12000, 'diagnostics q-symphony probe').catch(function (qErr) {
                         return { stdout: '=== Q-SYMPHONY ===\n(probe error: ' + String(qErr && qErr.message || qErr) + ')\n' };
                     });
