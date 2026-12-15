@@ -29,8 +29,10 @@ public static class Program
                 return RunDiscoverCheck(args);
             case "--hdmi-discover-check":
                 return RunHdmiDiscoverCheck(args);
+#if HDMI_DIAG
             case "--hdmi-live-smoke":
                 return RunHdmiLiveSmoke();
+#endif
             case "--bench-native":
                 return RunBenchNative(args);
             case "--watch":
@@ -82,7 +84,8 @@ public static class Program
         var fake64 = new byte[64];
         fake64[0] = 0x7f; fake64[1] = (byte)'E'; fake64[2] = (byte)'L'; fake64[3] = (byte)'F';
         fake64[4] = 2; fake64[5] = 1; fake64[16] = 1; fake64[18] = 183;
-        Assert(KoElfParser.ParseBytes(fake64, out string e64) != null && e64 == "unsupported-arch-aarch64", "AArch64 guard");
+        using (var r64 = KoElfStreamReader.OpenBytes(fake64, false, out string e64))
+            Assert(r64 == null && e64 == "unsupported-arch-aarch64", "AArch64 guard");
         var plan = new HdmiDiscoveryPlan
         {
             Ok = true, SocTopology = "pontusm-hrx", Vermagic = "5.4.77, release SMP preempt mod_unload ARMv7 ",
@@ -95,10 +98,14 @@ public static class Program
             HasEarcPortGuard = true, HrxEarcPortTotalOff = 0x229a8, HrxHaltSmTotalOff = 0x22c1c,
             HasStateMachineSem = true, SemPtrHopOff = -1, SemTotalOff = 0x22078, HasHpdToggleSym = true
         };
-        Assert(KoElfParser.ParseBytes(KoHollower.BuildEdidModule(plan), out string e1) != null && string.IsNullOrEmpty(e1) &&
-               KoElfParser.ParseBytes(KoHollower.BuildLoopbackModule(plan, true), out string e2) != null && string.IsNullOrEmpty(e2) &&
-               KoElfParser.ParseBytes(KoHollower.BuildLoopbackModule(plan, false), out string e3) != null && string.IsNullOrEmpty(e3) &&
-               KoElfParser.ParseBytes(KoHollower.BuildHpdModule(plan, 3, 1500), out string e4) != null && string.IsNullOrEmpty(e4), "KoHollower");
+        using (var r1 = KoElfStreamReader.OpenBytes(KoHollower.BuildEdidModule(plan), false, out string e1))
+        using (var r2 = KoElfStreamReader.OpenBytes(KoHollower.BuildLoopbackModule(plan, true), false, out string e2))
+        using (var r3 = KoElfStreamReader.OpenBytes(KoHollower.BuildLoopbackModule(plan, false), false, out string e3))
+        using (var r4 = KoElfStreamReader.OpenBytes(KoHollower.BuildHpdModule(plan, 3, 1500), false, out string e4))
+            Assert(r1 != null && string.IsNullOrEmpty(e1) &&
+                   r2 != null && string.IsNullOrEmpty(e2) &&
+                   r3 != null && string.IsNullOrEmpty(e3) &&
+                   r4 != null && string.IsNullOrEmpty(e4), "KoHollower");
 
         Console.WriteLine(JsonSerializer.Serialize(new
         {
@@ -122,7 +129,6 @@ public static class Program
     private static int RunHdmiDiscoverCheck(string[] args)
     {
         string cmacPath, sdpPath, apiPath;
-        string? edidDir = null;
         string? emitDir = null;
 
         var positional = new List<string>();
@@ -138,14 +144,12 @@ public static class Program
             cmacPath = resolved.CmacPath;
             sdpPath = resolved.SdpHdmiPath;
             apiPath = resolved.SwitchApiPath;
-            edidDir = resolved.EdidDir;
         }
         else if (positional.Count >= 3)
         {
             cmacPath = positional[0];
             sdpPath = positional[1];
             apiPath = positional[2];
-            if (positional.Count >= 4) edidDir = positional[3];
         }
         else
         {
@@ -153,7 +157,7 @@ public static class Program
             return 2;
         }
 
-        var plan = HdmiKernelDiscovery.DiscoverFromFiles(cmacPath, sdpPath, apiPath, edidDir);
+        var plan = HdmiKernelDiscovery.DiscoverFromFiles(cmacPath, sdpPath, apiPath, computeSha256: true);
         var emitted = new Dictionary<string, object>();
         if (plan.Ok && !string.IsNullOrEmpty(emitDir))
         {
@@ -219,12 +223,13 @@ public static class Program
             semPtrHopOff = plan.SemPtrHopOff >= 0 ? $"0x{plan.SemPtrHopOff:x}" : "none",
             semTotalOff = $"0x{plan.SemTotalOff:x}",
             hasHpdToggleSym = plan.HasHpdToggleSym,
-            edidChecks = plan.EdidChecks,
+            edidChecks = Array.Empty<object>(),
             emitted = emitted.Count > 0 ? emitted : null
         }, JsonOpts));
         return plan.Ok ? 0 : 1;
     }
 
+#if HDMI_DIAG
     // Opt-in RAM-only live smoke test of LinuxHdmiSysOps (direct syscall finit_module/delete_module + guarded VIDIOC_S_CTRL DATA_RELOAD + 1:1 rollback)
     private static int RunHdmiLiveSmoke()
     {
@@ -333,6 +338,7 @@ public static class Program
         }, JsonOpts));
         return allOk ? 0 : 1;
     }
+#endif
 
     private static int RunDiscoverCheck(string[] args)
     {
@@ -689,7 +695,6 @@ public static class Program
         string lastTelFp = "";
         string lastNonSceneTelFp = "";
         string lastGuardFp = "";
-        string lastHdmiFp = "";
         long lastGuardEventSeq = 0;
         bool prevMmpcmOpen = false;
         bool prevHwComprOpen = false;
@@ -709,7 +714,7 @@ public static class Program
         int? fastPrevSpk = output.SpeakerSelection;
         int? cachedSwCh = null;
         TvDspGuardSnapshot guardSnap = TvDspGuard.GetSnapshot();
-        var hdmiCtrl = new HdmiPassthroughController();
+        HdmiPassthroughController? hdmiCtrl = null; // [H6]: Lazy-init only when opt-in HdmiPassthrough is enabled
         HdmiPassthroughSnapshot hdmiSnap = HdmiPassthroughSnapshot.Disabled;
         Task<AudioOutputState>? probeTask = null;
         int probeEpoch = 0;
@@ -1364,11 +1369,31 @@ public static class Program
                         }
                     }
                 }
-                // Update opt-in HDMI-IN -> eARC passthrough strictly OUTSIDE stateLock (0 work when HdmiPassthrough==false)
-                var nextHdmi = hdmiCtrl.Update(cfgSnap, outSnap, sinkSnap, nextActivePath, tickNowUtc);
-                string hfp = nextHdmi.Fingerprint();
-                bool hdmiChanged = hfp != lastHdmiFp;
-                if (hdmiChanged) lastHdmiFp = hfp;
+                // Update opt-in HDMI-IN -> eARC passthrough strictly OUTSIDE stateLock ([H6]: 0 alloc / 0 work when OFF)
+                HdmiPassthroughSnapshot nextHdmi;
+                if (hdmiCtrl == null && !cfgSnap.HdmiPassthrough)
+                {
+                    nextHdmi = HdmiPassthroughSnapshot.Disabled;
+                }
+                else
+                {
+                    hdmiCtrl ??= new HdmiPassthroughController();
+                    nextHdmi = hdmiCtrl.Update(
+                        cfgSnap, outSnap, sinkSnap, nextActivePath, tickNowUtc,
+                        onBeforeBlockingWork: preSnap =>
+                        {
+                            lock (stateLock)
+                            {
+                                activePath = nextActivePath;
+                                lastSwChannels = curSwCh;
+                                guardSnap = nextGuard;
+                                hdmiSnap = preSnap;
+                                WriteStatusUnlocked();
+                            }
+                        },
+                        isStopping: () => stopScope.IsCancellationRequested);
+                }
+                bool hdmiChanged = !ReferenceEquals(nextHdmi, hdmiSnap);
                 lock (stateLock)
                 {
                     activePath = nextActivePath;
@@ -1602,7 +1627,7 @@ public static class Program
 
                 int loopWaitMs;
                 if (parentGoneSinceUtc.HasValue || waitingMmfPid > 1 || alsaCoalescer.HasPendingDsp ||
-                    pendingHttpBoostUtc.HasValue || TvDspGuard.HasPendingFastWork || hdmiCtrl.HasPendingFastWork || probeTask != null ||
+                    pendingHttpBoostUtc.HasValue || TvDspGuard.HasPendingFastWork || (hdmiCtrl != null && hdmiCtrl.HasPendingFastWork) || probeTask != null ||
                     state == "error" || state == "starting")
                 {
                     loopWaitMs = 250;
@@ -1674,6 +1699,21 @@ public static class Program
                 targetPid = patchedPid > 1 ? patchedPid : MusePatcher.FindMuseServerPid();
                 shouldRestore = targetPid > 1 && (corePatched || MusePatcher.HasAppliedPlanForPid(targetPid));
             }
+            // [H2]: If opt-in HDMI passthrough was active, run its independent teardown (vab_lp/vab_edid + 600 ms
+            // EdidTask settle) in parallel with MusePatcher.RestoreToStock + TvDspGuard.RestoreUnconditional to stay
+            // comfortably inside TimeoutStopSec=8s / STOP_BUDGET_MS=9000ms. Pre-read pmState/srcType on main thread.
+            Task<bool>? hdmiRestoreTask = null;
+            if (hdmiCtrl != null && hdmiCtrl.NeedsRestore)
+            {
+                int? prePm = OutputDetector.TryGetPmState();
+                int? preSrc = OutputDetector.TryGetSourceType();
+                var ctrlToRestore = hdmiCtrl;
+                hdmiRestoreTask = Task.Run(() =>
+                {
+                    try { return ctrlToRestore.RestoreAll(prePm, preSrc); }
+                    catch { return false; }
+                });
+            }
             bool restoreOk = true;
             if (shouldRestore)
             {
@@ -1704,8 +1744,11 @@ public static class Program
             }
             bool dspRestored = false;
             try { dspRestored = TvDspGuard.RestoreUnconditional(); } catch { }
-            bool hdmiRestored = false;
-            try { hdmiRestored = hdmiCtrl.RestoreAll(); } catch { }
+            bool hdmiRestored = true;
+            if (hdmiRestoreTask != null)
+            {
+                try { hdmiRestored = hdmiRestoreTask.GetAwaiter().GetResult(); } catch { hdmiRestored = false; }
+            }
             VerifyStockReport? stopVerify = null;
             try
             {
@@ -1728,6 +1771,7 @@ public static class Program
             lock (stateLock)
             {
                 if (finalGuard != null) guardSnap = finalGuard;
+                hdmiSnap = hdmiCtrl?.Snapshot ?? HdmiPassthroughSnapshot.Disabled;
                 patchedPid = 0;
                 patchedMuseStart = -1;
                 mmfBase = 0;

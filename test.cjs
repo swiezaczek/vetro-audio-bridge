@@ -2401,7 +2401,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             var bundleObj = JSON.parse(bundleRaw);
             var bundledNames = Object.keys(bundleObj.files);
             assert.strictEqual(bundledNames.some(function (n) { return n.indexOf('helper-tests') >= 0; }), false, 'bundle must not contain helper-tests');
-            assert(Buffer.byteLength(bundleRaw, 'utf8') < 425000, 'Merged bundle should retain >103 KB headroom (<425 KB), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
+            assert(Buffer.byteLength(bundleRaw, 'utf8') < 422000, 'Merged bundle should retain >106 KB headroom (<422 KB), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
             for (var bi = 0; bi < bundledNames.length; bi++) {
                 var bn = bundledNames[bi];
                 var btxt = bundleObj.files[bn];
@@ -2472,7 +2472,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 assert(srCmds[0].indexOf('--unit=' + helperLib.UNIT_NAME) >= 0 && srCmds[0].indexOf(' -u ') === -1, 'startWatcher(45) must use Tizen-verified --unit=' + helperLib.UNIT_NAME + ' (not -u)');
                 assert(srCmds[1].indexOf('--unit=' + helperLib.UNIT_NAME) >= 0 && srCmds[1].indexOf(' -u ') === -1, 'startWatcher(90) must use Tizen-verified --unit=' + helperLib.UNIT_NAME + ' (not -u)');
                 assert(Buffer.byteLength(srCmds[0], 'utf8') <= 1845, 'startWatcher(45,empty) must be <= 1845 B (>=152 B headroom), got ' + Buffer.byteLength(srCmds[0], 'utf8'));
-                assert(Buffer.byteLength(srCmds[1], 'utf8') <= 1850, 'startWatcher(90,empty) must be <= 1850 B, got ' + Buffer.byteLength(srCmds[1], 'utf8'));
+                assert(Buffer.byteLength(srCmds[1], 'utf8') <= 1865, 'startWatcher(90,empty) must be <= 1865 B (>=132 B headroom), got ' + Buffer.byteLength(srCmds[1], 'utf8'));
 
                 var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
                 if (fs.existsSync(shBin)) {

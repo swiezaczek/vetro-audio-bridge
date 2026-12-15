@@ -126,7 +126,7 @@ internal static class KoHollower
 
         public void BlExternal(string symName)
         {
-            Relocs.Add(new TextReloc { Offset = CurrentOffset, RelType = KoElfImage.R_ARM_CALL, SymName = symName });
+            Relocs.Add(new TextReloc { Offset = CurrentOffset, RelType = KoElfConst.R_ARM_CALL, SymName = symName });
             EmitWord(0xEBFFFFFEu); // ARM BL with -2 word addend for R_ARM_CALL
         }
 
@@ -156,7 +156,7 @@ internal static class KoHollower
                     Relocs.Add(new TextReloc
                     {
                         Offset = (uint)(poolWordIdx * 4),
-                        RelType = KoElfImage.R_ARM_ABS32,
+                        RelType = KoElfConst.R_ARM_ABS32,
                         SymName = lit.SymName
                     });
                 }
@@ -1133,7 +1133,7 @@ internal static class KoHollower
         for (int i = 0; i < tmRels.Count; i++)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(relThisModBytes.AsSpan(i * 8, 4), tmRels[i].Off);
-            BinaryPrimitives.WriteUInt32LittleEndian(relThisModBytes.AsSpan(i * 8 + 4, 4), ((uint)tmRels[i].SymIdx << 8) | KoElfImage.R_ARM_ABS32);
+            BinaryPrimitives.WriteUInt32LittleEndian(relThisModBytes.AsSpan(i * 8 + 4, 4), ((uint)tmRels[i].SymIdx << 8) | KoElfConst.R_ARM_ABS32);
         }
 
         // 6. Serialize .symtab & .strtab
@@ -1216,18 +1216,18 @@ internal static class KoHollower
         // Append 12 Elf32_Shdr entries (40 bytes each)
         uint[] types =
         {
-            KoElfImage.SHT_NULL,
-            KoElfImage.SHT_PROGBITS,
-            KoElfImage.SHT_REL,
-            KoElfImage.SHT_PROGBITS,
-            KoElfImage.SHT_PROGBITS,
-            KoElfImage.SHT_PROGBITS,
-            KoElfImage.SHT_REL,
-            KoElfImage.SHT_PROGBITS,
-            KoElfImage.SHT_PROGBITS,
-            KoElfImage.SHT_STRTAB,
-            KoElfImage.SHT_SYMTAB,
-            KoElfImage.SHT_STRTAB
+            KoElfConst.SHT_NULL,
+            KoElfConst.SHT_PROGBITS,
+            KoElfConst.SHT_REL,
+            KoElfConst.SHT_PROGBITS,
+            KoElfConst.SHT_PROGBITS,
+            KoElfConst.SHT_PROGBITS,
+            KoElfConst.SHT_REL,
+            KoElfConst.SHT_PROGBITS,
+            KoElfConst.SHT_PROGBITS,
+            KoElfConst.SHT_STRTAB,
+            KoElfConst.SHT_SYMTAB,
+            KoElfConst.SHT_STRTAB
         };
         uint[] flags = { 0, 0x6, 0x40, 0x3, 0x2, 0x3, 0x40, 0x3, 0x3, 0, 0, 0 };
         uint[] links = { 0, 0, SH_SYMTAB, 0, 0, 0, SH_SYMTAB, 0, 0, 0, SH_STRTAB, 0 };
@@ -1257,8 +1257,8 @@ internal static class KoHollower
         result[4] = 1; // ELFCLASS32
         result[5] = 1; // ELFDATA2LSB
         result[6] = 1; // EV_CURRENT
-        BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(16, 2), KoElfImage.ET_REL);
-        BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(18, 2), KoElfImage.EM_ARM);
+        BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(16, 2), KoElfConst.ET_REL);
+        BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(18, 2), KoElfConst.EM_ARM);
         BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(20, 4), 1); // EV_CURRENT
         BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(32, 4), shOff);
         BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(36, 4), 0x05000000u); // EF_ARM_EABI_VER5

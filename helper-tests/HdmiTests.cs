@@ -85,7 +85,7 @@ public static partial class TestRunner
         }
         public int? GetPmState() => PmState;
         public int? GetSourceType() => SourceType;
-        public bool IsModuleLoaded(string modName) => LoadedModules.Contains(modName);
+        public bool IsModuleLoaded(string modName) { IsModuleLoadedCalls++; return LoadedModules.Contains(modName); }
         public int FinitModule(string modName, byte[] koBytes, out int errno)
         {
             FinitCalls++;
@@ -159,7 +159,12 @@ public static partial class TestRunner
         public bool PersistedEdid;
         public bool PersistedLoopback;
         public int? PersistedPort;
-        public void SleepMs(int ms) { }
+        public HdmiDiscoveryPlan? PersistedPlan;
+        public int PersistPlanCalls;
+        public int LoadPlanCalls;
+        public int IsModuleLoadedCalls;
+        public readonly List<int> SleepMsLog = new();
+        public void SleepMs(int ms) { SleepMsLog.Add(ms); Events.Add($"sleep:{ms}"); }
         public void PersistStateFile(bool edidHooked, bool loopbackActive, int? activePort)
         {
             PersistCalls++;
@@ -175,6 +180,16 @@ public static partial class TestRunner
             activePort = PersistedPort;
             return PersistedExists;
         }
+        public void PersistPlan(HdmiDiscoveryPlan plan)
+        {
+            PersistPlanCalls++;
+            PersistedPlan = plan;
+        }
+        public HdmiDiscoveryPlan? TryLoadPersistedPlan()
+        {
+            LoadPlanCalls++;
+            return PersistedPlan;
+        }
         public void DeleteStateFileAndKmodDir()
         {
             CleanCalls++;
@@ -182,6 +197,7 @@ public static partial class TestRunner
             PersistedEdid = false;
             PersistedLoopback = false;
             PersistedPort = null;
+            PersistedPlan = null;
         }
     }
 
@@ -696,6 +712,9 @@ public static partial class TestRunner
         return img;
     }
 
+    private static HdmiDiscoveryPlan DiscoverFromImages(KoElfImage cmac, KoElfImage sdp, KoElfImage api) =>
+        HdmiKernelDiscovery.DiscoverFromBytes(cmac.RawBytes, sdp.RawBytes, api.RawBytes);
+
     private static void RunMultiSocDiscoveryTests(Action<bool, string> Assert)
     {
         const string vm = "5.4.77, release SMP preempt mod_unload ARMv7 ";
@@ -805,7 +824,7 @@ public static partial class TestRunner
         var rhealSdp = BuildSyntheticKo("sdp_hdmi", vm, rhealWords.ToArray(), rhealSyms, rhealRels,
             exportedSyms: new[] { "tztv_hdmi_stc_earc_arc_loopback_ctrl", "tztv_hdmi_soc_switch_request_hpd_toggle_w_time" });
 
-        var rhealPlan = HdmiKernelDiscovery.DiscoverFromImages(cmac, rhealSdp, api);
+        var rhealPlan = DiscoverFromImages(cmac, rhealSdp, api);
         Assert(rhealPlan.Ok, $"RheaL discovery failed: {rhealPlan.FailClosedReason}");
         Assert(rhealPlan.SocTopology == "rheal-direct" && rhealPlan.LoopbackHops.Length == 0 && rhealPlan.CtxHopCount == 0 &&
                rhealPlan.AnchorFieldOffset == 4 && rhealPlan.EarcLoopbackFlagTotalOff == 0x520 &&
@@ -835,7 +854,7 @@ public static partial class TestRunner
         var rhealNoDepWords = new List<uint>(rhealWords);
         int smWordIdx = (int)(rhealSyms.First(s => s.Item1 == "sdp_hdmi_earctx_state_machine").Item2 / 4);
         rhealNoDepWords[smWordIdx + 6] = 0xE1A00000u; // nop out ldrb [r4, #0x511]
-        var rhealNoDepPlan = HdmiKernelDiscovery.DiscoverFromImages(cmac,
+        var rhealNoDepPlan = DiscoverFromImages(cmac,
             BuildSyntheticKo("sdp_hdmi", vm, rhealNoDepWords.ToArray(), rhealSyms, rhealRels, exportedSyms: new[] { "tztv_hdmi_stc_earc_arc_loopback_ctrl" }), api);
         Assert(!rhealNoDepPlan.Ok && rhealNoDepPlan.FailClosedReason == "sdp-rheal-alsa-dep-mismatch",
             $"RheaL missing alsa_sw_dep in SM must fail closed with sdp-rheal-alsa-dep-mismatch, got {rhealNoDepPlan.FailClosedReason}");
@@ -844,7 +863,7 @@ public static partial class TestRunner
         var rhealMovwClobber = new List<uint>(rhealWords);
         int rSetIdx = (int)(rhealSyms.First(s => s.Item1 == "sdp_hdmi_earctx_set_state").Item2 / 4);
         rhealMovwClobber[rSetIdx + 2] = 0xE3010234u; // movw r0, #0x1234 clobbers ctx in r0!
-        var rhealClobberPlan = HdmiKernelDiscovery.DiscoverFromImages(cmac,
+        var rhealClobberPlan = DiscoverFromImages(cmac,
             BuildSyntheticKo("sdp_hdmi", vm, rhealMovwClobber.ToArray(), rhealSyms, rhealRels, exportedSyms: new[] { "tztv_hdmi_stc_earc_arc_loopback_ctrl" }), api);
         Assert(!rhealClobberPlan.Ok && rhealClobberPlan.FailClosedReason == "sdp-earc-state-offset-mismatch",
             $"movw clobbering r0 must invalidate ctx tracker, got ok={rhealClobberPlan.Ok} reason={rhealClobberPlan.FailClosedReason}");
@@ -924,7 +943,7 @@ public static partial class TestRunner
         var rheamSdp = BuildSyntheticKo("sdp_hdmi", vm, rheamWords.ToArray(), rheamSyms, rheamRels,
             exportedSyms: new[] { "tztv_hdmi_stc_earc_arc_loopback_ctrl", "tztv_hdmi_soc_switch_request_hpd_toggle_w_time" });
 
-        var rheamPlan = HdmiKernelDiscovery.DiscoverFromImages(cmac, rheamSdp, api);
+        var rheamPlan = DiscoverFromImages(cmac, rheamSdp, api);
         Assert(rheamPlan.Ok, $"RheaM discovery failed: {rheamPlan.FailClosedReason}");
         Assert(rheamPlan.SocTopology == "rheam-hsi-hrx" && rheamPlan.LoopbackHops.SequenceEqual(new[] { 0x80u, 0x10u }) &&
                rheamPlan.CtxHopCount == 1 && rheamPlan.HasIsOclGuard && rheamPlan.HrxIsOclOffset == 0x0c &&
@@ -944,7 +963,7 @@ public static partial class TestRunner
         badWords[setStateWordIdx + 2] = 0xE5906014u; // wrong hop +0x14 != +0x10
         var badTopoSdp = BuildSyntheticKo("sdp_hdmi", vm, badWords.ToArray(), rheamSyms, rheamRels,
             exportedSyms: new[] { "tztv_hdmi_stc_earc_arc_loopback_ctrl" });
-        var badTopoPlan = HdmiKernelDiscovery.DiscoverFromImages(cmac, badTopoSdp, api);
+        var badTopoPlan = DiscoverFromImages(cmac, badTopoSdp, api);
         Assert(!badTopoPlan.Ok && badTopoPlan.FailClosedReason == "sdp-ctx-topology-mismatch",
             $"Mismatched p_hrx hop must fail closed with sdp-ctx-topology-mismatch, got ok={badTopoPlan.Ok} reason={badTopoPlan.FailClosedReason}");
 
@@ -952,7 +971,7 @@ public static partial class TestRunner
         var noSemRels = rheamRels.Where(r => r.Item3 != "down_interruptible").ToList();
         var noSemSdp = BuildSyntheticKo("sdp_hdmi", vm, rheamWords.ToArray(), rheamSyms, noSemRels,
             exportedSyms: new[] { "tztv_hdmi_stc_earc_arc_loopback_ctrl" });
-        var noSemPlan = HdmiKernelDiscovery.DiscoverFromImages(cmac, noSemSdp, api);
+        var noSemPlan = DiscoverFromImages(cmac, noSemSdp, api);
         Assert(!noSemPlan.Ok && noSemPlan.FailClosedReason == "sdp-sem-offset-mismatch",
             $"Missing state_machine_thread_sem must fail closed with sdp-sem-offset-mismatch, got ok={noSemPlan.Ok} reason={noSemPlan.FailClosedReason}");
 
@@ -960,9 +979,155 @@ public static partial class TestRunner
         var rhealBadSemWords = new List<uint>(rhealWords);
         int rSwiIdx = (int)(rhealSyms.First(s => s.Item1 == "sdp_swi_toggle_port_hpd_w_time").Item2 / 4);
         rhealBadSemWords[rSwiIdx + 2] = 0xE1A03004u; // mov r3, r4 (direct instead of ldr r3, [r4, #0x18])
-        var rhealBadSemPlan = HdmiKernelDiscovery.DiscoverFromImages(cmac,
+        var rhealBadSemPlan = DiscoverFromImages(cmac,
             BuildSyntheticKo("sdp_hdmi", vm, rhealBadSemWords.ToArray(), rhealSyms, rhealRels, exportedSyms: new[] { "tztv_hdmi_stc_earc_arc_loopback_ctrl" }), api);
         Assert(!rhealBadSemPlan.Ok && rhealBadSemPlan.FailClosedReason == "sdp-sem-topology-mismatch",
             $"RheaL direct sem without ->p_hrx hop must fail closed with sdp-sem-topology-mismatch, got {rhealBadSemPlan.FailClosedReason}");
+
+        // 6. [H1]/[H4] Streaming sequential DiscoverFromFiles parity vs DiscoverFromImages (RheaL & RheaM, with/without SHA-256)
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"vab-hdmi-stream-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string cmacFile = Path.Combine(tmpDir, "cmac.ko");
+            string apiFile = Path.Combine(tmpDir, "tztv_hdmi_switch_api.ko");
+            string rhealFile = Path.Combine(tmpDir, "sdp_hdmi_rheal.ko");
+            string rheamFile = Path.Combine(tmpDir, "sdp_hdmi_rheam.ko");
+            File.WriteAllBytes(cmacFile, cmac.RawBytes);
+            File.WriteAllBytes(apiFile, api.RawBytes);
+            File.WriteAllBytes(rhealFile, rhealSdp.RawBytes);
+            File.WriteAllBytes(rheamFile, rheamSdp.RawBytes);
+
+            var streamRhealLive = HdmiKernelDiscovery.DiscoverFromFiles(cmacFile, rhealFile, apiFile, computeSha256: false);
+            Assert(streamRhealLive.Ok && streamRhealLive.SocTopology == "rheal-direct" &&
+                   string.IsNullOrEmpty(streamRhealLive.CmacSha256) && string.IsNullOrEmpty(streamRhealLive.SdpHdmiSha256) &&
+                   streamRhealLive.FirmwareKey.EndsWith(":live", StringComparison.Ordinal) &&
+                   streamRhealLive.WriteEdidHookOff == rhealPlan.WriteEdidHookOff &&
+                   streamRhealLive.EarcLoopbackFlagTotalOff == rhealPlan.EarcLoopbackFlagTotalOff &&
+                   streamRhealLive.HasRhealAlsaSwDepFlag == rhealPlan.HasRhealAlsaSwDepFlag &&
+                   streamRhealLive.RhealAlsaSwDepTotalOff == rhealPlan.RhealAlsaSwDepTotalOff &&
+                   streamRhealLive.SemPtrHopOff == rhealPlan.SemPtrHopOff &&
+                   streamRhealLive.SemTotalOff == rhealPlan.SemTotalOff,
+                $"[H1]/[H4] streaming RheaL live discovery parity failed: ok={streamRhealLive.Ok} reason={streamRhealLive.FailClosedReason}");
+
+            var streamRheamSha = HdmiKernelDiscovery.DiscoverFromFiles(cmacFile, rheamFile, apiFile, computeSha256: true);
+            Assert(streamRheamSha.Ok && streamRheamSha.SocTopology == "rheam-hsi-hrx" &&
+                   streamRheamSha.CmacSha256.Length == 64 && streamRheamSha.SdpHdmiSha256.Length == 64 && streamRheamSha.SwitchApiSha256.Length == 64 &&
+                   streamRheamSha.LoopbackHops.SequenceEqual(rheamPlan.LoopbackHops) &&
+                   streamRheamSha.HrxEarcStateTotalOff == rheamPlan.HrxEarcStateTotalOff &&
+                   streamRheamSha.HrxEarcPortTotalOff == rheamPlan.HrxEarcPortTotalOff &&
+                   streamRheamSha.SemPtrHopOff == rheamPlan.SemPtrHopOff &&
+                   streamRheamSha.SemTotalOff == rheamPlan.SemTotalOff &&
+                   KoHollower.BuildEdidModule(streamRheamSha).SequenceEqual(KoHollower.BuildEdidModule(rheamPlan)) &&
+                   KoHollower.BuildLoopbackModule(streamRheamSha, true).SequenceEqual(KoHollower.BuildLoopbackModule(rheamPlan, true)),
+                $"[H1] streaming RheaM SHA-256 discovery & KoHollower bit-parity failed: ok={streamRheamSha.Ok} reason={streamRheamSha.FailClosedReason}");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+
+        // 7. [H2]/[H6] Non-blocking progress flush, isStopping abort, RAM-only plan cache in --restore-only,
+        //    missing SleepMs(600) fix in RestoreFromDiskStateIfNeeded & zero-alloc ReferenceEquals steady-state snapshots
+        {
+            var earcOut = new AudioOutputState(true, 2, true, false, false, false, false, true, "MCH PCM", "off", 10);
+            var idleSinks = new MuseSinkSnapshot(false, false);
+            var cfgOff = new DspConfig { Enabled = true, HdmiPassthrough = false, HdmiPassthroughEdid = true };
+            var cfgOn  = new DspConfig { Enabled = true, HdmiPassthrough = true,  HdmiPassthroughEdid = true };
+
+            // 7a. [H6] Idle-OFF RestoreAll() does ZERO IsModuleLoaded / DeleteStateFileAndKmodDir calls
+            var sysOff = new MockHdmiSysOps();
+            var ctrlOff = new HdmiPassthroughController(sysOff);
+            var snapOff1 = ctrlOff.Update(cfgOff, earcOut, idleSinks, "idle", DateTime.UtcNow);
+            var snapOff2 = ctrlOff.Update(cfgOff, earcOut, idleSinks, "idle", DateTime.UtcNow.AddSeconds(2));
+            Assert(ReferenceEquals(snapOff1, HdmiPassthroughSnapshot.Disabled) && ReferenceEquals(snapOff1, snapOff2),
+                "[H6] Idle-OFF must return singleton Disabled snapshot");
+            Assert(!ctrlOff.NeedsRestore && ctrlOff.RestoreAll() && sysOff.IsModuleLoadedCalls == 0 && sysOff.CleanCalls == 0,
+                "[H6] Idle-OFF RestoreAll must do 0 IsModuleLoaded / 0 CleanCalls");
+
+            // 7b. [H2] isStopping=true aborts before RunDiscovery()
+            var sysStop = new MockHdmiSysOps();
+            var ctrlStop = new HdmiPassthroughController(sysStop);
+            ctrlStop.Update(cfgOn, earcOut, idleSinks, "idle", DateTime.UtcNow, isStopping: () => true);
+            Assert(sysStop.DiscoveryCalls == 0, "[H2] isStopping=true must skip RunDiscovery()");
+
+            // 7c. [H2]/[H6] onBeforeBlockingWork flushes 'discovering' & 'arming-edid' BEFORE blocking ops,
+            //     PersistPlan caches plan, and steady-state Update returns same snapshot reference (0 alloc)
+            var sysH2 = new MockHdmiSysOps { PmState = 1, SourceType = 16 }; // HDMI 4
+            var ctrlH2 = new HdmiPassthroughController(sysH2);
+            var progressEvents = new List<string>();
+            DateTime t0 = new DateTime(2026, 12, 15, 12, 0, 0, DateTimeKind.Utc);
+            var sWake1 = ctrlH2.Update(cfgOn, earcOut, idleSinks, "idle", t0,
+                onBeforeBlockingWork: ps => progressEvents.Add($"{ps.State}:{ps.Reason}|disc={sysH2.DiscoveryCalls}"));
+            Assert(progressEvents.Count == 1 && progressEvents[0] == "starting:discovering|disc=0",
+                $"[H2] onBeforeBlockingWork must fire BEFORE RunDiscovery: {string.Join(",", progressEvents)}");
+            Assert(sysH2.PersistPlanCalls == 1 && sysH2.PersistedPlan != null, "[H2] successful preflight must persist plan cache");
+            var sWake2 = ctrlH2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(2));
+            Assert(ReferenceEquals(sWake1, sWake2), "[H6] steady standby-wait must reuse existing snapshot reference");
+
+            progressEvents.Clear();
+            var sActive1 = ctrlH2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12),
+                onBeforeBlockingWork: ps => progressEvents.Add($"{ps.State}:{ps.Reason}|edid={sysH2.LoadedModules.Contains(KoHollower.ModNameEdid)}"));
+            Assert(progressEvents.Count == 1 && progressEvents[0] == "starting:arming-edid|edid=False",
+                $"[H2] onBeforeBlockingWork must fire BEFORE InstallEdidHook: {string.Join(",", progressEvents)}");
+            Assert(sActive1.State == "loopback-active" && sActive1.Reason == "hdmi4", $"expected loopback-active/hdmi4, got {sActive1.State}/{sActive1.Reason}");
+            var sActive2 = ctrlH2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(14));
+            Assert(ReferenceEquals(sActive1, sActive2), "[H6] steady loopback-active must reuse existing snapshot reference");
+
+            // 7d. [H2] RestoreFromDiskStateIfNeeded uses persisted plan (0 RunDiscovery calls!) AND sleeps 600 ms between DATA_RELOAD and vab_hpd
+            var sysRec = new MockHdmiSysOps
+            {
+                PmState = 1,
+                SourceType = 16,
+                PersistedExists = true,
+                PersistedEdid = true,
+                PersistedLoopback = true,
+                PersistedPort = 4,
+                PersistedPlan = sysH2.PersistedPlan
+            };
+            sysRec.LoadedModules.Add(KoHollower.ModNameEdid);
+            Assert(HdmiPassthroughController.RestoreFromDiskStateIfNeeded(sysRec), "[H2] crash recovery with cached plan must succeed");
+            Assert(sysRec.DiscoveryCalls == 0 && sysRec.LoadPlanCalls >= 1,
+                $"[H2] RestoreFromDiskStateIfNeeded with cached plan must do 0 RunDiscovery calls (got {sysRec.DiscoveryCalls})");
+            int idxIoctl = sysRec.Events.IndexOf("ioctl:reload");
+            int idxSleep = sysRec.Events.IndexOf($"sleep:{HdmiPassthroughController.EdidReloadSettleMs}");
+            int idxHpd = sysRec.Events.IndexOf("finit:vab_hpd");
+            Assert(idxIoctl >= 0 && idxSleep > idxIoctl && idxHpd > idxSleep,
+                $"[H2] RestoreFromDiskStateIfNeeded must sleep {HdmiPassthroughController.EdidReloadSettleMs} ms between ioctl:reload and finit:vab_hpd: {string.Join(" -> ", sysRec.Events)}");
+
+            // 7e. [H2] RestoreFromDiskStateIfNeeded falls back to RunDiscovery() when cached plan is null
+            //     + verify PersistedHdmiPlanDto System.Text.Json 3.1 round-trip preserves all KoHollower offsets
+            var planDto = new PersistedHdmiPlanDto
+            {
+                OsRelease = "5.4.77",
+                CmacLen = 6198, CmacMtimeTicks = 123456,
+                SdpLen = 1591462, SdpMtimeTicks = 234567,
+                ApiLen = 530806, ApiMtimeTicks = 345678,
+                Plan = rheamPlan
+            };
+            var planDtoBack = System.Text.Json.JsonSerializer.Deserialize<PersistedHdmiPlanDto>(
+                System.Text.Json.JsonSerializer.Serialize(planDto));
+            Assert(planDtoBack?.Plan != null && planDtoBack.Plan.Ok &&
+                   planDtoBack.OsRelease == "5.4.77" &&
+                   planDtoBack.Plan.LoopbackHops.SequenceEqual(rheamPlan.LoopbackHops) &&
+                   planDtoBack.Plan.SemPtrHopOff == rheamPlan.SemPtrHopOff &&
+                   planDtoBack.Plan.SemTotalOff == rheamPlan.SemTotalOff &&
+                   KoHollower.BuildLoopbackModule(planDtoBack.Plan, false).SequenceEqual(KoHollower.BuildLoopbackModule(rheamPlan, false)),
+                "[H2] PersistedHdmiPlanDto JSON round-trip must preserve all KoHollower offsets bit-for-bit");
+
+            var sysFallback = new MockHdmiSysOps
+            {
+                PmState = 1,
+                SourceType = 16,
+                PersistedExists = true,
+                PersistedEdid = true,
+                PersistedLoopback = true,
+                PersistedPort = 4,
+                PersistedPlan = null
+            };
+            sysFallback.LoadedModules.Add(KoHollower.ModNameEdid);
+            Assert(HdmiPassthroughController.RestoreFromDiskStateIfNeeded(sysFallback), "[H2] crash recovery fallback must succeed");
+            Assert(sysFallback.DiscoveryCalls == 1, $"[H2] missing plan cache must fall back to RunDiscovery once (got {sysFallback.DiscoveryCalls})");
+        }
     }
 }

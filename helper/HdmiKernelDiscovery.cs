@@ -3,37 +3,6 @@ using System.Text;
 
 namespace AudioBridge;
 
-internal sealed class EdidRewriteResult
-{
-    public bool Modified { get; set; }
-    public bool Valid { get; set; }
-    public string PathUsed { get; set; } = ""; // "lossless-2.1" | "compact-2.0" | "already-patched" | "noop-*"
-    public ushort ProductId { get; set; }
-    public byte OrigDtdOff { get; set; }
-    public byte NewDtdOff { get; set; }
-    public int OrigFreePad { get; set; }
-    public int NewFreePad { get; set; }
-    public int AdbOffset { get; set; }
-    public int OrigAdbLen { get; set; }
-    public int NewAdbLen { get; set; }
-    public int VsdbTrimBytes { get; set; }
-    public bool OverwroteLpcm2Ch { get; set; }
-    public byte ChecksumSumAfter { get; set; }
-}
-
-internal sealed class EdidTemplateCheck
-{
-    public string RelativePath { get; set; } = "";
-    public bool Ok { get; set; }
-    public string PathUsed { get; set; } = "";
-    public string ProductIdHex { get; set; } = "";
-    public int OrigFreePad { get; set; }
-    public int NewFreePad { get; set; }
-    public int VsdbTrimBytes { get; set; }
-    public bool OverwroteLpcm2Ch { get; set; }
-    public bool IdempotentOk { get; set; }
-}
-
 internal sealed class HdmiDiscoveryPlan
 {
     public bool Ok { get; set; }
@@ -86,450 +55,519 @@ internal sealed class HdmiDiscoveryPlan
     public int SemPtrHopOff { get; set; } = -1;      // -1 = direct ctx + SemTotalOff (PontusM), >=0 = *(ctx + SemPtrHopOff) + SemTotalOff (RheaL/RheaM)
     public uint SemTotalOff { get; set; }            // e.g. 0x22078 on PontusM
     public bool HasHpdToggleSym { get; set; }        // __ksymtab_tztv_hdmi_soc_switch_request_hpd_toggle_w_time
-
-    public List<EdidTemplateCheck> EdidChecks { get; set; } = new();
-}
-
-internal static class CtaEdidRewriter
-{
-    // Target SADs: DTS 6ch (3D 07 C0), DTS-HD MA 8ch (5F 7E 03), DTS:X 8ch (5F 7E 01)
-    public static readonly byte[] SadDts   = { 0x3D, 0x07, 0xC0 };
-    public static readonly byte[] SadDtsHd = { 0x5F, 0x7E, 0x03 };
-    public static readonly byte[] SadDtsX  = { 0x5F, 0x7E, 0x01 };
-
-    public static byte[]? LoadEdidFile(string path)
-    {
-        if (!File.Exists(path)) return null;
-        byte[] raw = File.ReadAllBytes(path);
-        if (raw.Length >= 256 && raw[0] == 0x00 && raw[1] == 0xFF && raw[2] == 0xFF)
-            return raw;
-        // Samsung /lib/firmware/hdmiedid/4K_1/* stores uppercase ASCII hex (e.g. 1024 chars = 512 bytes)
-        string txt = Encoding.ASCII.GetString(raw).Trim();
-        var hex = new StringBuilder(txt.Length);
-        for (int i = 0; i < txt.Length; i++)
-        {
-            char c = txt[i];
-            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
-                hex.Append(c);
-        }
-        if (hex.Length < 512 || (hex.Length & 1) != 0) return null;
-        return Compat.FromHexString(hex.ToString());
-    }
-
-    // Pure managed reference implementation mirroring the exact ARMv7 vab_edid_rewrite_cta algorithm.
-    public static EdidRewriteResult RewriteBlock1InPlace(byte[] edid)
-    {
-        var res = new EdidRewriteResult();
-        if (edid == null || edid.Length < 256)
-        {
-            res.PathUsed = "noop-short-buffer";
-            return res;
-        }
-
-        res.ProductId = BinaryPrimitives.ReadUInt16LittleEndian(edid.AsSpan(10, 2));
-        Span<byte> b1 = edid.AsSpan(128, 128);
-        if (b1[0] != 0x02 || b1[1] != 0x03)
-        {
-            res.PathUsed = "noop-not-cta861";
-            return res;
-        }
-        byte dtdOff = b1[2];
-        res.OrigDtdOff = dtdOff;
-        res.NewDtdOff = dtdOff;
-        if (dtdOff < 4 || dtdOff > 127)
-        {
-            res.PathUsed = "noop-bad-dtd-off";
-            return res;
-        }
-
-        int adbOff = 0;
-        int adbLen = 0;
-        int vsdbOff = 0;
-        int vsdbLen = 0;
-
-        int pos = 4;
-        while (pos < dtdOff)
-        {
-            byte hdr = b1[pos];
-            int tag = (hdr >> 5) & 7;
-            int blen = hdr & 0x1F;
-            if (pos + 1 + blen > dtdOff)
-            {
-                res.PathUsed = "noop-corrupt-dbc";
-                return res;
-            }
-            if (tag == 1 && adbOff == 0)
-            {
-                if (blen % 3 != 0)
-                {
-                    res.PathUsed = "noop-bad-adb-len";
-                    return res;
-                }
-                adbOff = pos;
-                adbLen = blen;
-            }
-            else if (tag == 3 && vsdbOff == 0 && blen >= 10 &&
-                     b1[pos + 1] == 0x03 && b1[pos + 2] == 0x0C && b1[pos + 3] == 0x00)
-            {
-                vsdbOff = pos;
-                vsdbLen = blen;
-            }
-            pos += 1 + blen;
-        }
-        if (pos != dtdOff)
-        {
-            res.PathUsed = "noop-dbc-misaligned";
-            return res;
-        }
-        if (adbOff == 0)
-        {
-            res.PathUsed = "noop-no-adb";
-            return res;
-        }
-
-        res.AdbOffset = adbOff;
-        res.OrigAdbLen = adbLen;
-        res.NewAdbLen = adbLen;
-
-        bool hasDts = false;
-        bool hasDtsHd = false;
-        bool hasLpcmMch = false;
-        int lpcm2Off = 0;
-
-        for (int i = 0; i < adbLen; i += 3)
-        {
-            byte s0 = b1[adbOff + 1 + i];
-            int fmt = (s0 >> 3) & 0x0F;
-            int chM1 = s0 & 0x07;
-            if (fmt == 7) hasDts = true;
-            else if (fmt == 11) hasDtsHd = true;
-            else if (fmt == 1)
-            {
-                if (chM1 >= 5) hasLpcmMch = true;
-                else if (chM1 <= 1 && lpcm2Off == 0) lpcm2Off = adbOff + 1 + i;
-            }
-        }
-
-        if (hasDts && hasDtsHd)
-        {
-            res.Valid = ComputeChecksumSum(b1) == 0;
-            res.PathUsed = "already-patched";
-            res.ChecksumSumAfter = ComputeChecksumSum(b1);
-            return res;
-        }
-
-        // Walk 18-byte DTDs from dtdOff
-        int endOfDtds = dtdOff;
-        while (endOfDtds + 18 <= 127)
-        {
-            if (b1[endOfDtds] == 0 && b1[endOfDtds + 1] == 0) break;
-            endOfDtds += 18;
-        }
-        for (int z = endOfDtds; z < 127; z++)
-        {
-            if (b1[z] != 0)
-            {
-                res.PathUsed = "noop-nonzero-tail";
-                return res;
-            }
-        }
-        int freePad = 127 - endOfDtds;
-        res.OrigFreePad = freePad;
-        res.NewFreePad = freePad;
-
-        Span<byte> addBuf = stackalloc byte[9];
-        int needBytes = 0;
-        if (!hasDts)
-        {
-            SadDts.CopyTo(addBuf.Slice(needBytes, 3));
-            needBytes += 3;
-        }
-        if (!hasDtsHd)
-        {
-            SadDtsHd.CopyTo(addBuf.Slice(needBytes, 3));
-            needBytes += 3;
-            SadDtsX.CopyTo(addBuf.Slice(needBytes, 3));
-            needBytes += 3;
-        }
-
-        bool useOverwrite = false;
-        int extraBytes = needBytes;
-
-        if (freePad >= needBytes && adbLen + needBytes <= 31)
-        {
-            // Path A: Lossless insertion (e.g. HDMI 2.1FS with 10 free bytes)
-            res.PathUsed = "lossless-2.1";
-        }
-        else
-        {
-            // Path B: Overwrite redundant 2ch LPCM if multi-channel LPCM is present, then trim VSDB HDMI_VIC if still short
-            if (hasLpcmMch && lpcm2Off != 0 && needBytes >= 3)
-            {
-                useOverwrite = true;
-                extraBytes = needBytes - 3;
-            }
-            if (adbLen + extraBytes > 31)
-            {
-                res.PathUsed = "noop-adb-overflow";
-                return res;
-            }
-            if (freePad < extraBytes)
-            {
-                int deficit = extraBytes - freePad;
-                if (vsdbOff == 0 || vsdbLen < 10)
-                {
-                    res.PathUsed = "noop-no-space-no-vsdb";
-                    return res;
-                }
-                byte flags7 = b1[vsdbOff + 8];
-                if ((flags7 & 0x20) == 0)
-                {
-                    res.PathUsed = "noop-vsdb-no-video";
-                    return res;
-                }
-                int vicHdrRel = 10;
-                if ((flags7 & 0x80) != 0) vicHdrRel += 2;
-                if ((flags7 & 0x40) != 0) vicHdrRel += 2;
-                if (vicHdrRel > vsdbLen)
-                {
-                    res.PathUsed = "noop-vsdb-truncated";
-                    return res;
-                }
-                byte vicHdr = b1[vsdbOff + vicHdrRel];
-                int vicLen = (vicHdr >> 5) & 7;
-                if (vicLen < deficit || vicHdrRel + vicLen > vsdbLen)
-                {
-                    res.PathUsed = "noop-vsdb-short-vic";
-                    return res;
-                }
-
-                int trimStart = vsdbOff + vicHdrRel + 1 + (vicLen - deficit);
-                int trimEnd = trimStart + deficit;
-                for (int i = trimEnd; i < endOfDtds; i++)
-                    b1[i - deficit] = b1[i];
-                for (int i = endOfDtds - deficit; i < endOfDtds; i++)
-                    b1[i] = 0;
-
-                b1[vsdbOff] = (byte)((3 << 5) | (vsdbLen - deficit));
-                b1[vsdbOff + vicHdrRel] = (byte)(((vicLen - deficit) << 5) | (vicHdr & 0x1F));
-
-                dtdOff = (byte)(dtdOff - deficit);
-                endOfDtds -= deficit;
-                freePad += deficit;
-                if (vsdbOff < adbOff)
-                {
-                    adbOff -= deficit;
-                    if (lpcm2Off > trimStart) lpcm2Off -= deficit;
-                }
-                res.VsdbTrimBytes = deficit;
-            }
-            res.PathUsed = "compact-2.0";
-        }
-
-        if (useOverwrite)
-        {
-            b1[lpcm2Off]     = addBuf[0];
-            b1[lpcm2Off + 1] = addBuf[1];
-            b1[lpcm2Off + 2] = addBuf[2];
-            res.OverwroteLpcm2Ch = true;
-        }
-
-        int srcStart = useOverwrite ? 3 : 0;
-        if (extraBytes > 0)
-        {
-            int adbEnd = adbOff + 1 + adbLen;
-            for (int i = endOfDtds - 1; i >= adbEnd; i--)
-                b1[i + extraBytes] = b1[i];
-            for (int i = 0; i < extraBytes; i++)
-                b1[adbEnd + i] = addBuf[srcStart + i];
-            adbLen += extraBytes;
-            b1[adbOff] = (byte)((1 << 5) | adbLen);
-            dtdOff = (byte)(dtdOff + extraBytes);
-            endOfDtds += extraBytes;
-            freePad -= extraBytes;
-        }
-
-        b1[2] = dtdOff;
-        int sum = 0;
-        for (int i = 0; i < 127; i++) sum += b1[i];
-        b1[127] = (byte)((-sum) & 0xFF);
-
-        res.Modified = true;
-        res.Valid = ComputeChecksumSum(b1) == 0;
-        res.NewDtdOff = dtdOff;
-        res.NewFreePad = freePad;
-        res.NewAdbLen = adbLen;
-        res.ChecksumSumAfter = ComputeChecksumSum(b1);
-        return res;
-    }
-
-    public static byte ComputeChecksumSum(ReadOnlySpan<byte> block128)
-    {
-        int sum = 0;
-        for (int i = 0; i < 128; i++) sum += block128[i];
-        return (byte)(sum & 0xFF);
-    }
 }
 
 internal static class HdmiKernelDiscovery
 {
+    // Pre-encoded ASCII symbol names for zero-allocation raw-byte matching during streaming discovery ([H1])
+    private static readonly byte[] SymOcmPrefix         = Encoding.ASCII.GetBytes("ocm_hdmi_");
+    private static readonly byte[] SymApiAnchorExport   = Encoding.ASCII.GetBytes("__ksymtab_tztv_hdmi_switch_get_audio_cap");
+    private static readonly byte[] SymApiAnchor         = Encoding.ASCII.GetBytes("tztv_hdmi_switch_get_audio_cap");
+    private static readonly byte[] SymWriteEdid         = Encoding.ASCII.GetBytes("WriteEDID");
+    private static readonly byte[] SymHdmiSwitchOps     = Encoding.ASCII.GetBytes("hdmi_switch_ops");
+    private static readonly byte[] SymSocSetEdid        = Encoding.ASCII.GetBytes("tztv_hdmi_soc_switch_set_edid");
+    private static readonly byte[] SymExtWriteEdid      = Encoding.ASCII.GetBytes("ext_switch_WriteEdid");
+    private static readonly byte[] SymLpExport          = Encoding.ASCII.GetBytes("__ksymtab_tztv_hdmi_stc_earc_arc_loopback_ctrl");
+    private static readonly byte[] SymHpdExport         = Encoding.ASCII.GetBytes("__ksymtab_tztv_hdmi_soc_switch_request_hpd_toggle_w_time");
+    private static readonly byte[] SymLpCtrl            = Encoding.ASCII.GetBytes("tztv_hdmi_stc_earc_arc_loopback_ctrl");
+    private static readonly byte[] SymHmon              = Encoding.ASCII.GetBytes("hrx_set_enable_arc_or_earc_hmon");
+    private static readonly byte[] SymSetState          = Encoding.ASCII.GetBytes("sdp_hdmi_earctx_set_state");
+    private static readonly byte[] SymStateMachine      = Encoding.ASCII.GetBytes("sdp_hdmi_earctx_state_machine");
+    private static readonly byte[] SymHpdSwi            = Encoding.ASCII.GetBytes("sdp_swi_toggle_port_hpd_w_time");
+    private static readonly byte[] SymStaTask           = Encoding.ASCII.GetBytes("sta_hrx_processing_task");
+    private static readonly byte[] SymSdpTask           = Encoding.ASCII.GetBytes("sdp_hdmi_rx_processing_task");
+
+    private static string MapOpenError(string prefix, string err)
+    {
+        if (err == "unsupported-arch-aarch64" ||
+            err.StartsWith("not-et-rel(", StringComparison.Ordinal) ||
+            err.StartsWith("unsupported-arch(", StringComparison.Ordinal))
+            return err;
+        return prefix + err;
+    }
+
+    private readonly struct SymSpan
+    {
+        public readonly int Index;
+        public readonly uint Value;
+        public readonly uint Size;
+        public SymSpan(int index, uint value, uint size) { Index = index; Value = value; Size = size; }
+    }
+
+    private static bool InWindow(uint off, uint start, uint len) => len > 0 && off >= start && off < start + len;
+
+    private delegate KoElfStreamReader? OpenReaderFn(out string error);
+
+    /// <summary>
+    /// Sequential, zero-LOH streaming discovery across cmac.ko -> sdp_hdmi.ko -> tztv_hdmi_switch_api.ko ([H1]/[H4]).
+    /// Opens and disposes one .ko file at a time; never loads full .ko files or full .text/.rel.text into memory.
+    /// </summary>
     public static HdmiDiscoveryPlan DiscoverFromFiles(
         string cmacPath,
         string sdpHdmiPath,
         string switchApiPath,
-        string? edidDir = null)
+        bool computeSha256 = false)
     {
-        var cmac = KoElfParser.ParseFile(cmacPath, out string cmacErr);
-        if (cmac == null) return Fail("cmac-missing:" + cmacErr);
-        if (!string.IsNullOrEmpty(cmacErr)) return Fail(cmacErr);
+        if (string.IsNullOrEmpty(cmacPath) || !File.Exists(cmacPath))
+            return Fail("cmac-missing:file-not-found");
+        if (string.IsNullOrEmpty(sdpHdmiPath) || !File.Exists(sdpHdmiPath))
+            return Fail("sdp-hdmi-missing:file-not-found");
+        if (string.IsNullOrEmpty(switchApiPath) || !File.Exists(switchApiPath))
+            return Fail("switch-api-missing:file-not-found");
 
-        var sdp = KoElfParser.ParseFile(sdpHdmiPath, out string sdpErr);
-        if (sdp == null) return Fail("sdp-hdmi-missing:" + sdpErr);
-        if (!string.IsNullOrEmpty(sdpErr)) return Fail(sdpErr);
-
-        var api = KoElfParser.ParseFile(switchApiPath, out string apiErr);
-        if (api == null) return Fail("switch-api-missing:" + apiErr);
-        if (!string.IsNullOrEmpty(apiErr)) return Fail(apiErr);
-
-        return DiscoverFromImages(cmac, sdp, api, edidDir);
+        return DiscoverCore(
+            (out string err) => KoElfStreamReader.Open(cmacPath, computeSha256, out err),
+            (out string err) => KoElfStreamReader.Open(sdpHdmiPath, computeSha256, out err),
+            (out string err) => KoElfStreamReader.Open(switchApiPath, computeSha256, out err));
     }
 
-    public static HdmiDiscoveryPlan DiscoverFromImages(
-        KoElfImage cmac,
-        KoElfImage sdp,
-        KoElfImage api,
-        string? edidDir = null)
+    public static HdmiDiscoveryPlan DiscoverFromBytes(
+        byte[] cmacBytes,
+        byte[] sdpBytes,
+        byte[] switchApiBytes,
+        bool computeSha256 = false)
     {
-        if (cmac.Is64Bit || cmac.Machine == KoElfImage.EM_AARCH64 ||
-            sdp.Is64Bit || sdp.Machine == KoElfImage.EM_AARCH64 ||
-            api.Is64Bit || api.Machine == KoElfImage.EM_AARCH64)
+        return DiscoverCore(
+            (out string err) => KoElfStreamReader.OpenBytes(cmacBytes, computeSha256, out err),
+            (out string err) => KoElfStreamReader.OpenBytes(sdpBytes, computeSha256, out err),
+            (out string err) => KoElfStreamReader.OpenBytes(switchApiBytes, computeSha256, out err));
+    }
+
+    private static HdmiDiscoveryPlan DiscoverCore(
+        OpenReaderFn openCmac,
+        OpenReaderFn openSdp,
+        OpenReaderFn openApi)
+    {
+        var plan = new HdmiDiscoveryPlan();
+
+        // 1. Donor cmac.ko metadata & struct module offsets (opened & disposed before sdp_hdmi.ko)
+        using (var cmac = openCmac(out string cmacErr))
         {
-            return Fail("unsupported-arch-aarch64");
-        }
-        if (cmac.Machine != KoElfImage.EM_ARM || sdp.Machine != KoElfImage.EM_ARM || api.Machine != KoElfImage.EM_ARM)
-            return Fail("unsupported-arch");
+            if (cmac == null) return Fail(MapOpenError("cmac-missing:", cmacErr));
+            plan.CmacSha256 = cmac.Sha256;
 
-        var plan = new HdmiDiscoveryPlan
-        {
-            CmacSha256 = cmac.Sha256,
-            SdpHdmiSha256 = sdp.Sha256,
-            SwitchApiSha256 = api.Sha256
-        };
+            var modInfo = cmac.ParseModInfo();
+            string? vermagic = GetModInfoValue(modInfo, "vermagic");
+            if (string.IsNullOrWhiteSpace(vermagic))
+                return Fail("cmac-no-vermagic");
+            plan.Vermagic = vermagic;
 
-        // 1. Donor cmac.ko metadata & struct module offsets
-        string? vermagic = cmac.GetModInfoValue("vermagic");
-        if (string.IsNullOrWhiteSpace(vermagic))
-            return Fail("cmac-no-vermagic");
-        plan.Vermagic = vermagic;
+            var thisModSec = cmac.FindSection(".gnu.linkonce.this_module");
+            if (thisModSec == null || thisModSec.Size < 0x100 || thisModSec.Size > 0x1000)
+                return Fail("cmac-no-this-module");
+            plan.ThisModuleSize = thisModSec.Size;
 
-        var thisModSec = cmac.FindSection(".gnu.linkonce.this_module");
-        if (thisModSec == null || thisModSec.Size < 0x100 || thisModSec.Size > 0x1000)
-            return Fail("cmac-no-this-module");
-        plan.ThisModuleSize = thisModSec.Size;
+            byte[] thisModBytes = cmac.ReadSectionBytes(thisModSec);
+            string donorName = GetModInfoValue(modInfo, "name") ?? "cmac";
+            int nameOff = FindAsciiString(thisModBytes, donorName);
+            if (nameOff < 0)
+                return Fail("cmac-this-module-name-not-found");
+            plan.ThisModuleNameOffset = (uint)nameOff;
 
-        var thisModBytes = cmac.GetSectionSpan(thisModSec);
-        string donorName = cmac.GetModInfoValue("name") ?? "cmac";
-        int nameOff = FindAsciiString(thisModBytes, donorName);
-        if (nameOff < 0)
-            return Fail("cmac-this-module-name-not-found");
-        plan.ThisModuleNameOffset = (uint)nameOff;
-
-        var thisModRels = cmac.GetRelocationsForSection(thisModSec.Index);
-        uint initOff = uint.MaxValue;
-        uint exitOff = uint.MaxValue;
-        foreach (var r in thisModRels)
-        {
-            if (r.RelType != KoElfImage.R_ARM_ABS32) continue;
-            if (string.Equals(r.SymName, "init_module", StringComparison.Ordinal))
-                initOff = r.Offset;
-            else if (string.Equals(r.SymName, "cleanup_module", StringComparison.Ordinal))
-                exitOff = r.Offset;
-        }
-        if (initOff == uint.MaxValue || exitOff == uint.MaxValue || initOff + 4 > thisModSec.Size || exitOff + 4 > thisModSec.Size)
-            return Fail("cmac-this-module-relocs-missing");
-        plan.ThisModuleInitOffset = initOff;
-        plan.ThisModuleExitOffset = exitOff;
-
-        // 2. One Connect static guard check on sdp_hdmi.ko
-        if (sdp.HasSymbolPrefix("ocm_hdmi_"))
-            return Fail("one-connect-unsupported");
-
-        // 3. tztv_hdmi_switch_api.ko semantic discovery
-        var apiTextSec = api.FindSection(".text");
-        if (apiTextSec == null)
-            return Fail("api-no-text");
-        var apiText = api.GetSectionSpan(apiTextSec);
-        var apiTextRels = api.GetRelocationsForSection(apiTextSec.Index);
-
-        if (!api.HasExportedSymbol("tztv_hdmi_switch_get_audio_cap"))
-            return Fail("api-anchor-not-exported");
-        var apiAnchorSym = api.FindDefinedSymbol("tztv_hdmi_switch_get_audio_cap", apiTextSec.Index);
-        if (apiAnchorSym == null)
-            return Fail("api-anchor-missing");
-        plan.ApiAnchorSymOff = apiAnchorSym.Value;
-
-        // Locate primary TV WriteEDID via hdmi_switch_ops in .rel.data (fallback to WriteEDID calling ext_switch_WriteEdid + tztv_hdmi_soc_switch_set_edid)
-        var writeEdidSyms = api.FindSymbolsByName("WriteEDID")
-            .Where(s => !s.IsUndefined && s.Shndx == apiTextSec.Index && s.Size >= 0x40)
-            .ToList();
-        if (writeEdidSyms.Count == 0)
-            return Fail("api-write-edid-missing");
-
-        KoSymbol? primaryWriteEdid = null;
-        var apiDataSec = api.FindSection(".data");
-        var switchOpsSym = apiDataSec != null ? api.FindDefinedSymbol("hdmi_switch_ops", apiDataSec.Index) : null;
-        if (apiDataSec != null && switchOpsSym != null && switchOpsSym.Size > 0)
-        {
-            var dataRels = api.GetRelocationsForSection(apiDataSec.Index);
-            foreach (var dr in dataRels)
+            uint initOff = uint.MaxValue;
+            uint exitOff = uint.MaxValue;
+            cmac.ScanRelocations(thisModSec.Index, (rOff, symIdx, relType) =>
             {
-                if (dr.Offset >= switchOpsSym.Value && dr.Offset < switchOpsSym.Value + switchOpsSym.Size &&
-                    string.Equals(dr.SymName, "WriteEDID", StringComparison.Ordinal))
+                if (relType != KoElfConst.R_ARM_ABS32) return;
+                if (!cmac.ReadSymbolInfo(symIdx, out string sName, out _, out _)) return;
+                if (string.Equals(sName, "init_module", StringComparison.Ordinal))
+                    initOff = rOff;
+                else if (string.Equals(sName, "cleanup_module", StringComparison.Ordinal))
+                    exitOff = rOff;
+            });
+            if (initOff == uint.MaxValue || exitOff == uint.MaxValue || initOff + 4 > thisModSec.Size || exitOff + 4 > thisModSec.Size)
+                return Fail("cmac-this-module-relocs-missing");
+            plan.ThisModuleInitOffset = initOff;
+            plan.ThisModuleExitOffset = exitOff;
+        }
+
+        // 2. sdp_hdmi.ko One Connect guard + semantic discovery (opened & disposed before switch_api.ko)
+        using (var sdp = openSdp(out string sdpErr))
+        {
+            if (sdp == null) return Fail(MapOpenError("sdp-hdmi-missing:", sdpErr));
+            plan.SdpHdmiSha256 = sdp.Sha256;
+
+            var sdpTextSec = sdp.FindSection(".text");
+            if (sdpTextSec == null)
+                return Fail("sdp-no-text");
+            int sdpTextIdx = sdpTextSec.Index;
+
+            bool hasOcmPrefix = false;
+            bool hasLpExport = false;
+            bool hasHpdExport = false;
+            SymSpan? lpSym = null;
+            SymSpan? hmonSym = null;
+            SymSpan? setStateSym = null;
+            SymSpan? smSym = null;
+            SymSpan? hpdSwiSym = null;
+            SymSpan? staTaskSym = null;
+            SymSpan? sdpTaskSym = null;
+
+            sdp.ScanSymbols((idx, nameBytes, val, sz, _, shndx) =>
+            {
+                if (nameBytes.IsEmpty) return;
+                if (!hasOcmPrefix && nameBytes.StartsWith(SymOcmPrefix))
                 {
-                    primaryWriteEdid = writeEdidSyms.FirstOrDefault(s => s.Value == dr.SymValue);
-                    if (primaryWriteEdid != null) break;
+                    hasOcmPrefix = true;
+                    return;
+                }
+                if (nameBytes.SequenceEqual(SymLpExport)) { hasLpExport = true; return; }
+                if (nameBytes.SequenceEqual(SymHpdExport)) { hasHpdExport = true; return; }
+                if (shndx == 0 || shndx != sdpTextIdx) return;
+                if (lpSym == null && nameBytes.SequenceEqual(SymLpCtrl)) lpSym = new SymSpan(idx, val, sz);
+                else if (hmonSym == null && nameBytes.SequenceEqual(SymHmon)) hmonSym = new SymSpan(idx, val, sz);
+                else if (setStateSym == null && nameBytes.SequenceEqual(SymSetState)) setStateSym = new SymSpan(idx, val, sz);
+                else if (smSym == null && nameBytes.SequenceEqual(SymStateMachine)) smSym = new SymSpan(idx, val, sz);
+                else if (hpdSwiSym == null && nameBytes.SequenceEqual(SymHpdSwi)) hpdSwiSym = new SymSpan(idx, val, sz);
+                else if (staTaskSym == null && nameBytes.SequenceEqual(SymStaTask)) staTaskSym = new SymSpan(idx, val, sz);
+                else if (sdpTaskSym == null && nameBytes.SequenceEqual(SymSdpTask)) sdpTaskSym = new SymSpan(idx, val, sz);
+            });
+
+            if (hasOcmPrefix)
+                return Fail("one-connect-unsupported");
+            if (!hasLpExport || lpSym == null || lpSym.Value.Size < 0x20 || (long)lpSym.Value.Value + lpSym.Value.Size > sdpTextSec.Size)
+                return Fail("no-loopback-symbol");
+            if (hmonSym == null || (long)hmonSym.Value.Value + 4 > sdpTextSec.Size)
+                return Fail("sdp-hmon-missing");
+            if (setStateSym == null || setStateSym.Value.Size < 0x24 || (long)setStateSym.Value.Value + setStateSym.Value.Size > sdpTextSec.Size)
+                return Fail("sdp-earctx-set-state-missing");
+            if (smSym == null || smSym.Value.Size < 0x20 || (long)smSym.Value.Value + smSym.Value.Size > sdpTextSec.Size)
+                return Fail("sdp-earctx-sm-missing");
+
+            uint lpStart = lpSym.Value.Value, lpLen = lpSym.Value.Size;
+            uint ssStart = setStateSym.Value.Value, ssLen = Math.Min(setStateSym.Value.Size, 0x100u);
+            uint smStart = smSym.Value.Value, smMaxLen = Math.Min(smSym.Value.Size, 0x400u);
+            bool hasSwiWin = hpdSwiSym != null && hpdSwiSym.Value.Size >= 0x28 && (long)hpdSwiSym.Value.Value + hpdSwiSym.Value.Size <= sdpTextSec.Size;
+            uint swiStart = hasSwiWin ? hpdSwiSym!.Value.Value : 0u;
+            uint swiLen = hasSwiWin ? Math.Min(hpdSwiSym!.Value.Size, 0x180u) : 0u;
+            bool hasStaWin = staTaskSym != null && staTaskSym.Value.Size >= 0x30 && (long)staTaskSym.Value.Value + staTaskSym.Value.Size <= sdpTextSec.Size;
+            uint staStart = hasStaWin ? staTaskSym!.Value.Value : 0u;
+            uint staLen = hasStaWin ? Math.Min(staTaskSym!.Value.Size, 0x180u) : 0u;
+            bool hasSdpTaskWin = sdpTaskSym != null && sdpTaskSym.Value.Size >= 0x30 && (long)sdpTaskSym.Value.Value + sdpTaskSym.Value.Size <= sdpTextSec.Size;
+            uint sdpTStart = hasSdpTaskWin ? sdpTaskSym!.Value.Value : 0u;
+            uint sdpTLen = hasSdpTaskWin ? Math.Min(sdpTaskSym!.Value.Size, 0x180u) : 0u;
+
+            // Stream .rel.text keeping ONLY relocations inside the 4..6 tiny target function windows (< 2 KB total code!)
+            var scopedRawRels = new List<(uint Off, int SymIdx, byte RelType)>(64);
+            sdp.ScanRelocations(sdpTextIdx, (rOff, symIdx, relType) =>
+            {
+                if (InWindow(rOff, lpStart, lpLen) ||
+                    InWindow(rOff, ssStart, ssLen) ||
+                    InWindow(rOff, smStart, smMaxLen) ||
+                    InWindow(rOff, swiStart, swiLen) ||
+                    InWindow(rOff, staStart, staLen) ||
+                    InWindow(rOff, sdpTStart, sdpTLen))
+                {
+                    scopedRawRels.Add((rOff, symIdx, relType));
+                }
+            });
+
+            var sdpRelMap = new Dictionary<uint, KoRelocation>(scopedRawRels.Count);
+            for (int i = 0; i < scopedRawRels.Count; i++)
+            {
+                var rr = scopedRawRels[i];
+                sdp.ReadSymbolInfo(rr.SymIdx, out string sName, out ushort sShndx, out uint sVal);
+                sdpRelMap[rr.Off] = new KoRelocation
+                {
+                    Offset = rr.Off,
+                    SymIndex = rr.SymIdx,
+                    RelType = rr.RelType,
+                    SymName = sName,
+                    SymShndx = sShndx,
+                    SymValue = sVal
+                };
+            }
+
+            plan.SdpLoopbackSymOff = lpStart;
+            plan.HasHpdToggleSym = hasHpdExport;
+
+            byte[] lpBytes = sdp.ReadSlice(sdpTextSec, lpStart, lpLen);
+            if (!TryAnalyzeLoopbackCtrl(lpBytes, lpStart, lpLen, sdpRelMap,
+                    out uint movwOff, out uint movtOff, out uint movwMask, out uint movtMask,
+                    out uint anchorFieldOff, out uint[] lpHops, out uint lpFlagOff, textBaseOff: lpStart))
+                return Fail("sdp-loopback-pattern-mismatch");
+
+            plan.LoopbackMovwRelOff = movwOff;
+            plan.LoopbackMovtRelOff = movtOff;
+            plan.LoopbackMovwMaskPattern = movwMask;
+            plan.LoopbackMovtMaskPattern = movtMask;
+            plan.AnchorFieldOffset = anchorFieldOff;
+            plan.LoopbackHops = lpHops;
+            plan.DrvHrxOffset = lpHops.Length > 0 ? lpHops[0] : 0u;
+            plan.EarcLoopbackFlagTotalOff = lpFlagOff;
+
+            plan.SdpHmonSymOff = hmonSym.Value.Value;
+            byte[] hmonWord = sdp.ReadSlice(sdpTextSec, hmonSym.Value.Value, 4);
+            if (hmonWord.Length < 4) return Fail("sdp-hmon-missing");
+            plan.ExpectedHmonInsn = BinaryPrimitives.ReadUInt32LittleEndian(hmonWord);
+
+            plan.SdpSetStateSymOff = ssStart;
+            byte[] ssBytes = sdp.ReadSlice(sdpTextSec, ssStart, ssLen);
+            if (ssBytes.Length < 4) return Fail("sdp-earctx-set-state-missing");
+            plan.ExpectedSetStateInsn = BinaryPrimitives.ReadUInt32LittleEndian(ssBytes);
+
+            if (!TryAnalyzeSetState(ssBytes, ssStart, ssLen, sdpRelMap,
+                    out int earcStateDerefOff, out uint earcStateTotalOff, out bool hasEarcPortGuard, out uint earcPortTotalOff,
+                    textBaseOff: ssStart))
+                return Fail("sdp-earc-state-offset-mismatch");
+
+            if (earcStateDerefOff < 0)
+            {
+                if (lpHops.Length > 1) return Fail("sdp-ctx-topology-mismatch");
+                plan.CtxHopCount = lpHops.Length;
+                plan.SocTopology = lpHops.Length == 0 ? "rheal-direct" : "pontusm-hrx";
+            }
+            else
+            {
+                if (lpHops.Length != 2 || lpHops[1] != (uint)earcStateDerefOff)
+                    return Fail("sdp-ctx-topology-mismatch");
+                plan.CtxHopCount = 1;
+                plan.SocTopology = "rheam-hsi-hrx";
+            }
+            plan.HrxEarcStateTotalOff = earcStateTotalOff;
+            plan.HasEarcPortGuard = hasEarcPortGuard;
+            plan.HrxEarcPortTotalOff = earcPortTotalOff;
+
+            bool isRhealDirect = plan.SocTopology == "rheal-direct";
+            uint smScanBytes = isRhealDirect ? smMaxLen : Math.Min(smSym.Value.Size, 0x60u);
+            byte[] smBytes = sdp.ReadSlice(sdpTextSec, smStart, smScanBytes);
+            if (!TryAnalyzeStateMachineFlags(smBytes, smStart, smScanBytes, sdpRelMap, earcStateDerefOff,
+                    isRhealDirect, plan.EarcLoopbackFlagTotalOff,
+                    out uint haltSmTotalOff, out bool hasRhealAlsaSwDep, out uint rhealAlsaSwDepOff, out bool rhealUsesLpFlag,
+                    textBaseOff: smStart))
+                return Fail("sdp-halt-sm-offset-mismatch");
+            if (isRhealDirect && !hasRhealAlsaSwDep && !rhealUsesLpFlag)
+                return Fail("sdp-rheal-alsa-dep-mismatch");
+            plan.HrxHaltSmTotalOff = haltSmTotalOff;
+            plan.HasRhealAlsaSwDepFlag = hasRhealAlsaSwDep;
+            plan.RhealAlsaSwDepTotalOff = rhealAlsaSwDepOff;
+
+            bool semFound = false;
+            int semPtrHopOff = -1;
+            uint semTotalOff = 0;
+            if (hasSwiWin)
+            {
+                byte[] swiBytes = sdp.ReadSlice(sdpTextSec, swiStart, swiLen);
+                semFound = TryAnalyzeSwiSemAndOcl(swiBytes, swiStart, swiLen, sdpRelMap,
+                    detectOcl: true, out semPtrHopOff, out semTotalOff, out bool hasOcl, out uint oclOff,
+                    textBaseOff: swiStart);
+                if (hasOcl)
+                {
+                    plan.HasIsOclGuard = true;
+                    plan.HrxIsOclOffset = oclOff;
                 }
             }
-        }
-        if (primaryWriteEdid == null)
-        {
-            // Fallback: pick WriteEDID containing both ext_switch_WriteEdid and tztv_hdmi_soc_switch_set_edid, else any calling tztv_hdmi_soc_switch_set_edid
-            foreach (var cand in writeEdidSyms)
+            if (!semFound && hasStaWin)
             {
-                bool hasSoc = apiTextRels.Any(r => r.Offset >= cand.Value && r.Offset < cand.Value + cand.Size &&
-                    r.RelType == KoElfImage.R_ARM_CALL && r.SymName == "tztv_hdmi_soc_switch_set_edid");
-                bool hasExt = apiTextRels.Any(r => r.Offset >= cand.Value && r.Offset < cand.Value + cand.Size &&
-                    r.RelType == KoElfImage.R_ARM_CALL && r.SymName == "ext_switch_WriteEdid");
-                if (hasSoc && hasExt) { primaryWriteEdid = cand; break; }
+                byte[] tBytes = sdp.ReadSlice(sdpTextSec, staStart, staLen);
+                semFound = TryAnalyzeSwiSemAndOcl(tBytes, staStart, staLen, sdpRelMap,
+                    detectOcl: false, out semPtrHopOff, out semTotalOff, out _, out _,
+                    textBaseOff: staStart);
             }
-            primaryWriteEdid ??= writeEdidSyms.FirstOrDefault(cand =>
-                apiTextRels.Any(r => r.Offset >= cand.Value && r.Offset < cand.Value + cand.Size &&
-                    r.RelType == KoElfImage.R_ARM_CALL && r.SymName == "tztv_hdmi_soc_switch_set_edid"));
+            if (!semFound && hasSdpTaskWin)
+            {
+                byte[] tBytes = sdp.ReadSlice(sdpTextSec, sdpTStart, sdpTLen);
+                semFound = TryAnalyzeSwiSemAndOcl(tBytes, sdpTStart, sdpTLen, sdpRelMap,
+                    detectOcl: false, out semPtrHopOff, out semTotalOff, out _, out _,
+                    textBaseOff: sdpTStart);
+            }
+            if (!semFound)
+                return Fail("sdp-sem-offset-mismatch");
+            if ((plan.SocTopology == "pontusm-hrx" && semPtrHopOff >= 0) ||
+                (plan.SocTopology == "rheal-direct" && semPtrHopOff < 0) ||
+                (earcStateDerefOff >= 0 && semPtrHopOff != earcStateDerefOff))
+                return Fail("sdp-sem-topology-mismatch");
+            plan.HasStateMachineSem = true;
+            plan.SemPtrHopOff = semPtrHopOff;
+            plan.SemTotalOff = semTotalOff;
         }
-        if (primaryWriteEdid == null)
-            return Fail("api-soc-write-edid-not-found");
 
-        var socSetEdidRel = apiTextRels.FirstOrDefault(r =>
-            r.Offset >= primaryWriteEdid.Value &&
-            r.Offset < primaryWriteEdid.Value + primaryWriteEdid.Size &&
-            r.RelType == KoElfImage.R_ARM_CALL &&
-            r.SymName == "tztv_hdmi_soc_switch_set_edid");
-        if (socSetEdidRel == null || socSetEdidRel.Offset < primaryWriteEdid.Value + 16)
-            return Fail("api-soc-set-edid-call-not-found");
-
-        // Inspect up to 6 straight-line instructions immediately before `bl tztv_hdmi_soc_switch_set_edid`:
-        // Expect reg-to-reg argument moves (e.g. mov r2, r4; mov r3, sb; mov r1, r7; mov r0, r8).
-        // Scan backwards from the call site and stop at any branch/call or relocation so we stay strictly inside this basic block.
-        int edidPtrReg = -1;
-        int edidBlockCountReg = -1;
-        uint hookOff = uint.MaxValue;
-        uint hookInsn = 0;
-        uint scanFloor = socSetEdidRel.Offset >= primaryWriteEdid.Value + 24 ? socSetEdidRel.Offset - 24 : primaryWriteEdid.Value;
-        for (uint off = socSetEdidRel.Offset - 4; ; off -= 4)
+        // 3. tztv_hdmi_switch_api.ko semantic discovery (opened & disposed independently)
+        using (var api = openApi(out string apiErr))
         {
-            if (off + 4 > (uint)apiText.Length) break;
-            if (apiTextRels.Any(r => r.Offset == off)) break;
-            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(apiText.Slice((int)off, 4));
+            if (api == null) return Fail(MapOpenError("switch-api-missing:", apiErr));
+            plan.SwitchApiSha256 = api.Sha256;
+
+            var apiTextSec = api.FindSection(".text");
+            if (apiTextSec == null)
+                return Fail("api-no-text");
+            int apiTextIdx = apiTextSec.Index;
+            var apiDataSec = api.FindSection(".data");
+            int apiDataIdx = apiDataSec?.Index ?? -1;
+
+            bool hasApiAnchorExport = false;
+            SymSpan? apiAnchorSym = null;
+            var writeEdidSyms = new List<SymSpan>(4);
+            SymSpan? switchOpsSym = null;
+            var socSetEdidSymIds = new HashSet<int>();
+            var extWriteEdidSymIds = new HashSet<int>();
+
+            api.ScanSymbols((idx, nameBytes, val, sz, _, shndx) =>
+            {
+                if (nameBytes.IsEmpty) return;
+                if (nameBytes.SequenceEqual(SymApiAnchorExport)) { hasApiAnchorExport = true; return; }
+                if (nameBytes.SequenceEqual(SymSocSetEdid)) { socSetEdidSymIds.Add(idx); return; }
+                if (nameBytes.SequenceEqual(SymExtWriteEdid)) { extWriteEdidSymIds.Add(idx); return; }
+                if (shndx == 0) return;
+                if (shndx == apiTextIdx)
+                {
+                    if (apiAnchorSym == null && nameBytes.SequenceEqual(SymApiAnchor))
+                        apiAnchorSym = new SymSpan(idx, val, sz);
+                    else if (sz >= 0x40 && nameBytes.SequenceEqual(SymWriteEdid))
+                        writeEdidSyms.Add(new SymSpan(idx, val, sz));
+                }
+                else if (apiDataIdx >= 0 && shndx == apiDataIdx && sz > 0 && switchOpsSym == null && nameBytes.SequenceEqual(SymHdmiSwitchOps))
+                {
+                    switchOpsSym = new SymSpan(idx, val, sz);
+                }
+            });
+
+            if (!hasApiAnchorExport)
+                return Fail("api-anchor-not-exported");
+            if (apiAnchorSym == null)
+                return Fail("api-anchor-missing");
+            plan.ApiAnchorSymOff = apiAnchorSym.Value.Value;
+
+            if (writeEdidSyms.Count == 0)
+                return Fail("api-write-edid-missing");
+
+            SymSpan? primaryWriteEdid = null;
+            if (apiDataSec != null && switchOpsSym != null)
+            {
+                uint opsStart = switchOpsSym.Value.Value;
+                uint opsLen = switchOpsSym.Value.Size;
+                api.ScanRelocations(apiDataIdx, (rOff, symIdx, relType) =>
+                {
+                    if (primaryWriteEdid != null || !InWindow(rOff, opsStart, opsLen)) return;
+                    if (!api.ReadSymbolInfo(symIdx, out string sName, out _, out uint sVal)) return;
+                    if (!string.Equals(sName, "WriteEDID", StringComparison.Ordinal)) return;
+                    for (int i = 0; i < writeEdidSyms.Count; i++)
+                    {
+                        if (writeEdidSyms[i].Value == sVal)
+                        {
+                            primaryWriteEdid = writeEdidSyms[i];
+                            return;
+                        }
+                    }
+                });
+            }
+
+            // Stream .rel.text keeping ONLY relocations inside WriteEDID candidate range(s)
+            var writeEdidRelOffsets = new HashSet<uint>();
+            var candHasSoc = new bool[writeEdidSyms.Count];
+            var candHasExt = new bool[writeEdidSyms.Count];
+            var candFirstSocOff = new uint[writeEdidSyms.Count];
+            for (int i = 0; i < candFirstSocOff.Length; i++) candFirstSocOff[i] = uint.MaxValue;
+
+            api.ScanRelocations(apiTextIdx, (rOff, symIdx, relType) =>
+            {
+                for (int i = 0; i < writeEdidSyms.Count; i++)
+                {
+                    var c = writeEdidSyms[i];
+                    if (primaryWriteEdid != null && c.Value != primaryWriteEdid.Value.Value) continue;
+                    if (!InWindow(rOff, c.Value, c.Size)) continue;
+                    writeEdidRelOffsets.Add(rOff);
+                    if (relType == KoElfConst.R_ARM_CALL)
+                    {
+                        if (socSetEdidSymIds.Contains(symIdx))
+                        {
+                            candHasSoc[i] = true;
+                            if (candFirstSocOff[i] == uint.MaxValue) candFirstSocOff[i] = rOff;
+                        }
+                        if (extWriteEdidSymIds.Contains(symIdx))
+                            candHasExt[i] = true;
+                    }
+                }
+            });
+
+            int chosenIdx = -1;
+            if (primaryWriteEdid != null)
+            {
+                for (int i = 0; i < writeEdidSyms.Count; i++)
+                {
+                    if (writeEdidSyms[i].Value == primaryWriteEdid.Value.Value) { chosenIdx = i; break; }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < writeEdidSyms.Count; i++)
+                {
+                    if (candHasSoc[i] && candHasExt[i]) { chosenIdx = i; break; }
+                }
+                if (chosenIdx < 0)
+                {
+                    for (int i = 0; i < writeEdidSyms.Count; i++)
+                    {
+                        if (candHasSoc[i]) { chosenIdx = i; break; }
+                    }
+                }
+            }
+            if (chosenIdx < 0)
+                return Fail("api-soc-write-edid-not-found");
+
+            var chosen = writeEdidSyms[chosenIdx];
+            uint socCallOff = candFirstSocOff[chosenIdx];
+            if (socCallOff == uint.MaxValue || socCallOff < chosen.Value + 16)
+                return Fail("api-soc-set-edid-call-not-found");
+
+            uint scanFloor = socCallOff >= chosen.Value + 24 ? socCallOff - 24 : chosen.Value;
+            uint winLen = socCallOff - scanFloor;
+            byte[] hookWin = api.ReadSlice(apiTextSec, scanFloor, winLen);
+            if (!TryFindWriteEdidHook(hookWin, scanFloor, socCallOff, writeEdidRelOffsets,
+                    out int edidPtrReg, out int edidBlockCountReg, out uint hookOff, out uint hookInsn))
+                return Fail("api-write-edid-hook-site-mismatch");
+
+            plan.WriteEdidFuncOff = chosen.Value;
+            plan.WriteEdidHookOff = hookOff;
+            plan.WriteEdidExpectedInsn = hookInsn;
+            plan.EdidPtrReg = edidPtrReg;
+            plan.EdidBlockCountReg = edidBlockCountReg;
+        }
+
+        plan.FirmwareKey = BuildFirmwareKey(plan.Vermagic, plan.SdpHdmiSha256, plan.SwitchApiSha256);
+        plan.Ok = true;
+        return plan;
+    }
+
+    private static string? GetModInfoValue(List<KeyValuePair<string, string>> modInfo, string key)
+    {
+        for (int i = 0; i < modInfo.Count; i++)
+        {
+            if (string.Equals(modInfo[i].Key, key, StringComparison.Ordinal))
+                return modInfo[i].Value;
+        }
+        return null;
+    }
+
+    private static string BuildFirmwareKey(string vermagic, string sdpSha, string apiSha)
+    {
+        string verShort = vermagic.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "unknown";
+        if (sdpSha.Length >= 8 && apiSha.Length >= 8)
+            return $"{verShort}:{sdpSha.Substring(0, 8)}:{apiSha.Substring(0, 8)}";
+        return $"{verShort}:live";
+    }
+
+    private static bool TryFindWriteEdidHook(
+        ReadOnlySpan<byte> text,
+        uint textBaseOff,
+        uint socSetEdidCallOff,
+        HashSet<uint> relOffsets,
+        out int edidPtrReg,
+        out int edidBlockCountReg,
+        out uint hookOff,
+        out uint hookInsn)
+    {
+        edidPtrReg = -1;
+        edidBlockCountReg = -1;
+        hookOff = uint.MaxValue;
+        hookInsn = 0;
+        if (socSetEdidCallOff < 4) return false;
+        uint scanFloor = textBaseOff;
+        for (uint off = socSetEdidCallOff - 4; ; off -= 4)
+        {
+            if (off < textBaseOff || (off - textBaseOff) + 4 > (uint)text.Length) break;
+            if (relOffsets.Contains(off)) break;
+            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)(off - textBaseOff), 4));
             uint op27_25 = (insn >> 25) & 0x7u;
             if (op27_25 == 0x5u || (insn & 0x0FFFFFF0u) == 0x012FFF10u || (insn & 0x0FFFFFF0u) == 0x012FFF30u)
                 break; // branch / bl / bx / blx boundary
@@ -541,202 +579,13 @@ internal static class HdmiKernelDiscovery
                     edidBlockCountReg = rm;
                 if (rd <= 3 && rm >= 4 && rm <= 11)
                 {
-                    // Prefer the earliest unconditional arg-move in the block (e.g. 0x10144 mov r2, r4)
                     hookOff = off;
                     hookInsn = insn;
                 }
             }
             if (off <= scanFloor) break;
         }
-        if (edidPtrReg < 0 || edidBlockCountReg < 0 || hookOff == uint.MaxValue)
-            return Fail("api-write-edid-hook-site-mismatch");
-
-        plan.WriteEdidFuncOff = primaryWriteEdid.Value;
-        plan.WriteEdidHookOff = hookOff;
-        plan.WriteEdidExpectedInsn = hookInsn;
-        plan.EdidPtrReg = edidPtrReg;
-        plan.EdidBlockCountReg = edidBlockCountReg;
-
-        // 4. sdp_hdmi.ko semantic discovery
-        var sdpTextSec = sdp.FindSection(".text");
-        if (sdpTextSec == null)
-            return Fail("sdp-no-text");
-        var sdpText = sdp.GetSectionSpan(sdpTextSec);
-        var sdpTextRels = sdp.GetRelocationsForSection(sdpTextSec.Index);
-
-        var sdpRelMap = new Dictionary<uint, KoRelocation>(sdpTextRels.Count);
-        foreach (var r in sdpTextRels)
-            sdpRelMap[r.Offset] = r;
-
-        if (!sdp.HasExportedSymbol("tztv_hdmi_stc_earc_arc_loopback_ctrl"))
-            return Fail("no-loopback-symbol");
-        var lpSym = sdp.FindDefinedSymbol("tztv_hdmi_stc_earc_arc_loopback_ctrl", sdpTextSec.Index);
-        if (lpSym == null || lpSym.Size < 0x20 || lpSym.Value + lpSym.Size > (uint)sdpText.Length)
-            return Fail("no-loopback-symbol");
-        plan.SdpLoopbackSymOff = lpSym.Value;
-        plan.HasHpdToggleSym = sdp.HasExportedSymbol("tztv_hdmi_soc_switch_request_hpd_toggle_w_time");
-
-        // 4a. Symbolic ARMv7 register dataflow on tztv_hdmi_stc_earc_arc_loopback_ctrl:
-        // Supports PontusM (1 hop: drv->p_hrx_core), RheaL (0 hops: gsthrx_handle_p), and RheaM (2 hops: drv->p_hsi->p_hrx),
-        // including interleaved rpm_dev loads + bl tryuse calls and non-zero .LANCHOR0 field offsets.
-        if (!TryAnalyzeLoopbackCtrl(sdpText, lpSym.Value, lpSym.Size, sdpRelMap,
-                out uint movwOff, out uint movtOff, out uint movwMask, out uint movtMask,
-                out uint anchorFieldOff, out uint[] lpHops, out uint lpFlagOff))
-            return Fail("sdp-loopback-pattern-mismatch");
-
-        plan.LoopbackMovwRelOff = movwOff;
-        plan.LoopbackMovtRelOff = movtOff;
-        plan.LoopbackMovwMaskPattern = movwMask;
-        plan.LoopbackMovtMaskPattern = movtMask;
-        plan.AnchorFieldOffset = anchorFieldOff;
-        plan.LoopbackHops = lpHops;
-        plan.DrvHrxOffset = lpHops.Length > 0 ? lpHops[0] : 0u;
-        plan.EarcLoopbackFlagTotalOff = lpFlagOff;
-
-        // 4b. Discover hrx_set_enable_arc_or_earc_hmon
-        var hmonSym = sdp.FindDefinedSymbol("hrx_set_enable_arc_or_earc_hmon", sdpTextSec.Index);
-        if (hmonSym == null || hmonSym.Value + 4 > (uint)sdpText.Length)
-            return Fail("sdp-hmon-missing");
-        plan.SdpHmonSymOff = hmonSym.Value;
-        plan.ExpectedHmonInsn = BinaryPrimitives.ReadUInt32LittleEndian(sdpText.Slice((int)hmonSym.Value, 4));
-
-        // 4c. Discover sdp_hdmi_earctx_set_state + earc_state + earc_port_on_board (and cross-validate ctx vs earcOwner topology)
-        var setStateSym = sdp.FindDefinedSymbol("sdp_hdmi_earctx_set_state", sdpTextSec.Index);
-        if (setStateSym == null || setStateSym.Size < 0x24 || setStateSym.Value + setStateSym.Size > (uint)sdpText.Length)
-            return Fail("sdp-earctx-set-state-missing");
-        plan.SdpSetStateSymOff = setStateSym.Value;
-        plan.ExpectedSetStateInsn = BinaryPrimitives.ReadUInt32LittleEndian(sdpText.Slice((int)setStateSym.Value, 4));
-
-        if (!TryAnalyzeSetState(sdpText, setStateSym.Value, Math.Min(setStateSym.Size, 0x100u), sdpRelMap,
-                out int earcStateDerefOff, out uint earcStateTotalOff, out bool hasEarcPortGuard, out uint earcPortTotalOff))
-            return Fail("sdp-earc-state-offset-mismatch");
-
-        // Strict cross-validation between loopback hop chain and earctx_set_state arg0 (ctx) deref depth:
-        // - RheaL:   0 hops, earcStateDerefOff < 0  => ctx == earcOwner == drv
-        // - PontusM: 1 hop,  earcStateDerefOff < 0  => ctx == earcOwner == *(drv + hop0)
-        // - RheaM:   2 hops, earcStateDerefOff == hop1 => ctx == *(drv + hop0) (p_hsi), earcOwner == *(ctx + hop1) (p_hrx)
-        if (earcStateDerefOff < 0)
-        {
-            if (lpHops.Length > 1) return Fail("sdp-ctx-topology-mismatch");
-            plan.CtxHopCount = lpHops.Length;
-            plan.SocTopology = lpHops.Length == 0 ? "rheal-direct" : "pontusm-hrx";
-        }
-        else
-        {
-            if (lpHops.Length != 2 || lpHops[1] != (uint)earcStateDerefOff)
-                return Fail("sdp-ctx-topology-mismatch");
-            plan.CtxHopCount = 1;
-            plan.SocTopology = "rheam-hsi-hrx";
-        }
-        plan.HrxEarcStateTotalOff = earcStateTotalOff;
-        plan.HasEarcPortGuard = hasEarcPortGuard;
-        plan.HrxEarcPortTotalOff = earcPortTotalOff;
-
-        // 4d. Discover sdp_hdmi_earctx_state_machine + is_halt_earc_state_machine (must match earcStateDerefOff)
-        //     On RheaL, also verify g_dbg_is_earc_with_alsa_sw_dependency (halt_sm + 1) because RheaL's eARC FSM gates
-        //     HDMI-RX vs ALSA DMAC config on g_dbg_is_earc_with_alsa_sw_dependency instead of g_dbg_is_enable_earc_loopback!
-        var smSym = sdp.FindDefinedSymbol("sdp_hdmi_earctx_state_machine", sdpTextSec.Index);
-        if (smSym == null || smSym.Size < 0x20 || smSym.Value + smSym.Size > (uint)sdpText.Length)
-            return Fail("sdp-earctx-sm-missing");
-        bool isRhealDirect = plan.SocTopology == "rheal-direct";
-        uint smScanBytes = isRhealDirect ? Math.Min(smSym.Size, 0x400u) : Math.Min(smSym.Size, 0x60u);
-        if (!TryAnalyzeStateMachineFlags(sdpText, smSym.Value, smScanBytes, sdpRelMap, earcStateDerefOff,
-                isRhealDirect, plan.EarcLoopbackFlagTotalOff,
-                out uint haltSmTotalOff, out bool hasRhealAlsaSwDep, out uint rhealAlsaSwDepOff, out bool rhealUsesLpFlag))
-            return Fail("sdp-halt-sm-offset-mismatch");
-        if (isRhealDirect && !hasRhealAlsaSwDep && !rhealUsesLpFlag)
-            return Fail("sdp-rheal-alsa-dep-mismatch");
-        plan.HrxHaltSmTotalOff = haltSmTotalOff;
-        plan.HasRhealAlsaSwDepFlag = hasRhealAlsaSwDep;
-        plan.RhealAlsaSwDepTotalOff = rhealAlsaSwDepOff;
-
-        // 4e. Discover state_machine_thread_sem + str_platform_type.is_ocl from sdp_swi_toggle_port_hpd_w_time
-        // (with fallback to sta_hrx_processing_task / sdp_hdmi_rx_processing_task for state_machine_thread_sem).
-        var hpdSwiSym = sdp.FindDefinedSymbol("sdp_swi_toggle_port_hpd_w_time", sdpTextSec.Index);
-        bool semFound = false;
-        int semPtrHopOff = -1;
-        uint semTotalOff = 0;
-        if (hpdSwiSym != null && hpdSwiSym.Size >= 0x28 && hpdSwiSym.Value + hpdSwiSym.Size <= (uint)sdpText.Length)
-        {
-            semFound = TryAnalyzeSwiSemAndOcl(sdpText, hpdSwiSym.Value, Math.Min(hpdSwiSym.Size, 0x180u), sdpRelMap,
-                detectOcl: true, out semPtrHopOff, out semTotalOff, out bool hasOcl, out uint oclOff);
-            if (hasOcl)
-            {
-                plan.HasIsOclGuard = true;
-                plan.HrxIsOclOffset = oclOff;
-            }
-        }
-        if (!semFound)
-        {
-            foreach (string taskSymName in new[] { "sta_hrx_processing_task", "sdp_hdmi_rx_processing_task" })
-            {
-                var taskSym = sdp.FindDefinedSymbol(taskSymName, sdpTextSec.Index);
-                if (taskSym != null && taskSym.Size >= 0x30 && taskSym.Value + taskSym.Size <= (uint)sdpText.Length)
-                {
-                    if (TryAnalyzeSwiSemAndOcl(sdpText, taskSym.Value, Math.Min(taskSym.Size, 0x180u), sdpRelMap,
-                            detectOcl: false, out semPtrHopOff, out semTotalOff, out _, out _))
-                    {
-                        semFound = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (!semFound)
-            return Fail("sdp-sem-offset-mismatch");
-        // Strict per-topology semaphore hop cross-check:
-        // - PontusM: direct on sdp_hrx (semPtrHopOff < 0)
-        // - RheaL:   indirect via hdmi_param->p_hrx (semPtrHopOff >= 0)
-        // - RheaM:   indirect via p_hsi->p_hrx matching earcStateDerefOff (semPtrHopOff == earcStateDerefOff)
-        if ((plan.SocTopology == "pontusm-hrx" && semPtrHopOff >= 0) ||
-            (plan.SocTopology == "rheal-direct" && semPtrHopOff < 0) ||
-            (earcStateDerefOff >= 0 && semPtrHopOff != earcStateDerefOff))
-            return Fail("sdp-sem-topology-mismatch");
-        plan.HasStateMachineSem = true;
-        plan.SemPtrHopOff = semPtrHopOff;
-        plan.SemTotalOff = semTotalOff;
-
-        // Optional EDID firmware directory simulation check
-        if (!string.IsNullOrEmpty(edidDir) && Directory.Exists(edidDir))
-        {
-            foreach (string sub in new[] { "2.0", "2.1FS" })
-            {
-                string subDir = Path.Combine(edidDir, sub);
-                if (!Directory.Exists(subDir)) continue;
-                for (int p = 1; p <= 4; p++)
-                {
-                    string f = Path.Combine(subDir, $"hdmi{p}");
-                    if (!File.Exists(f)) continue;
-                    byte[]? edid = CtaEdidRewriter.LoadEdidFile(f);
-                    if (edid == null)
-                    {
-                        plan.EdidChecks.Add(new EdidTemplateCheck { RelativePath = $"{sub}/hdmi{p}", Ok = false, PathUsed = "load-failed" });
-                        continue;
-                    }
-                    var r1 = CtaEdidRewriter.RewriteBlock1InPlace(edid);
-                    byte[] copy = (byte[])edid.Clone();
-                    var r2 = CtaEdidRewriter.RewriteBlock1InPlace(copy);
-                    bool idem = !r2.Modified && r2.PathUsed == "already-patched" && copy.AsSpan().SequenceEqual(edid);
-                    plan.EdidChecks.Add(new EdidTemplateCheck
-                    {
-                        RelativePath = $"{sub}/hdmi{p}",
-                        Ok = r1.Valid && (r1.Modified || r1.PathUsed == "already-patched") && idem,
-                        PathUsed = r1.PathUsed,
-                        ProductIdHex = $"0x{r1.ProductId:x4}",
-                        OrigFreePad = r1.OrigFreePad,
-                        NewFreePad = r1.NewFreePad,
-                        VsdbTrimBytes = r1.VsdbTrimBytes,
-                        OverwroteLpcm2Ch = r1.OverwroteLpcm2Ch,
-                        IdempotentOk = idem
-                    });
-                }
-            }
-        }
-
-        string verShort = vermagic.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "unknown";
-        plan.FirmwareKey = $"{verShort}:{plan.SdpHdmiSha256.Substring(0, 8)}:{plan.SwitchApiSha256.Substring(0, 8)}";
-        plan.Ok = true;
-        return plan;
+        return edidPtrReg >= 0 && edidBlockCountReg >= 0 && hookOff != uint.MaxValue;
     }
 
     private static HdmiDiscoveryPlan Fail(string reason) =>
@@ -786,7 +635,8 @@ internal static class HdmiKernelDiscovery
         out uint movtMask,
         out uint anchorFieldOff,
         out uint[] hops,
-        out uint flagTotalOff)
+        out uint flagTotalOff,
+        uint textBaseOff = 0)
     {
         movwOff = movtOff = movwMask = movtMask = anchorFieldOff = flagTotalOff = 0;
         hops = Array.Empty<uint>();
@@ -807,21 +657,21 @@ internal static class HdmiKernelDiscovery
         uint bestFlagOff = uint.MaxValue;
         bool bestWasNe = false;
 
-        uint end = Math.Min(funcOff + funcSize, (uint)text.Length);
+        uint end = Math.Min(funcOff + funcSize, textBaseOff + (uint)text.Length);
         for (uint off = funcOff; off + 4 <= end; off += 4)
         {
-            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)off, 4));
+            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)(off - textBaseOff), 4));
             uint cond = (insn >> 28) & 0xFu;
             relMap.TryGetValue(off, out var rel);
 
-            if (rel != null && rel.RelType == KoElfImage.R_ARM_CALL)
+            if (rel != null && rel.RelType == KoElfConst.R_ARM_CALL)
             {
                 for (int i = 0; i <= 3; i++) { regs[i] = null; isEarcVal[i] = false; isEnableVal[i] = false; }
                 regs[12] = null; isEarcVal[12] = false; isEnableVal[12] = false;
                 flagsHoldIsEarc = false;
                 continue;
             }
-            if (rel != null && rel.RelType == KoElfImage.R_ARM_MOVW_ABS_NC && cond == 0xEu && (insn & 0x0FF00000u) == 0x03000000u)
+            if (rel != null && rel.RelType == KoElfConst.R_ARM_MOVW_ABS_NC && cond == 0xEu && (insn & 0x0FF00000u) == 0x03000000u)
             {
                 int rd = (int)((insn >> 12) & 0xF);
                 if (rd < 13)
@@ -838,7 +688,7 @@ internal static class HdmiKernelDiscovery
                 }
                 continue;
             }
-            if (rel != null && rel.RelType == KoElfImage.R_ARM_MOVT_ABS && cond == 0xEu && (insn & 0x0FF00000u) == 0x03400000u)
+            if (rel != null && rel.RelType == KoElfConst.R_ARM_MOVT_ABS && cond == 0xEu && (insn & 0x0FF00000u) == 0x03400000u)
             {
                 int rd = (int)((insn >> 12) & 0xF);
                 if (rd < 13 && regs[rd] != null && regs[rd]!.Stage == 1 &&
@@ -1077,7 +927,8 @@ internal static class HdmiKernelDiscovery
         out int earcStateDerefOff,
         out uint earcStateTotalOff,
         out bool hasEarcPortGuard,
-        out uint earcPortTotalOff)
+        out uint earcPortTotalOff,
+        uint textBaseOff = 0)
     {
         earcStateDerefOff = -1;
         earcStateTotalOff = 0;
@@ -1090,25 +941,25 @@ internal static class HdmiKernelDiscovery
         isStateArg[1] = true;
 
         bool foundState = false;
-        uint end = Math.Min(funcOff + scanBytes, (uint)text.Length);
+        uint end = Math.Min(funcOff + scanBytes, textBaseOff + (uint)text.Length);
         for (uint off = funcOff; off + 4 <= end; off += 4)
         {
             if (relMap.TryGetValue(off, out var rel))
             {
-                if (rel.RelType == KoElfImage.R_ARM_CALL)
+                if (rel.RelType == KoElfConst.R_ARM_CALL)
                 {
                     for (int i = 0; i <= 3; i++) { regs[i] = default; isStateArg[i] = false; }
                     regs[12] = default; isStateArg[12] = false;
                 }
-                else if (rel.RelType == KoElfImage.R_ARM_MOVW_ABS_NC || rel.RelType == KoElfImage.R_ARM_MOVT_ABS)
+                else if (rel.RelType == KoElfConst.R_ARM_MOVW_ABS_NC || rel.RelType == KoElfConst.R_ARM_MOVT_ABS)
                 {
-                    uint rwInsn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)off, 4));
+                    uint rwInsn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)(off - textBaseOff), 4));
                     int rd = (int)((rwInsn >> 12) & 0xF);
                     if (rd < 13) { regs[rd] = default; isStateArg[rd] = false; }
                 }
                 continue; // skips jump-table R_ARM_ABS32 words and movw/movt
             }
-            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)off, 4));
+            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)(off - textBaseOff), 4));
             uint cond = (insn >> 28) & 0xFu;
             if (cond == 0xFu) continue;
 
@@ -1177,7 +1028,8 @@ internal static class HdmiKernelDiscovery
         out uint haltTotalOff,
         out bool hasRhealAlsaSwDep,
         out uint rhealAlsaSwDepOff,
-        out bool rhealUsesLpFlag)
+        out bool rhealUsesLpFlag,
+        uint textBaseOff = 0)
     {
         haltTotalOff = 0;
         hasRhealAlsaSwDep = false;
@@ -1188,25 +1040,25 @@ internal static class HdmiKernelDiscovery
         var regs = new CtxReg[13];
         regs[0] = new CtxReg { Valid = true, IsLoadedVal = false, DerefOff = -1, AddOff = 0 };
 
-        uint end = Math.Min(funcOff + scanBytes, (uint)text.Length);
+        uint end = Math.Min(funcOff + scanBytes, textBaseOff + (uint)text.Length);
         for (uint off = funcOff; off + 4 <= end; off += 4)
         {
             if (relMap.TryGetValue(off, out var rel))
             {
-                if (rel.RelType == KoElfImage.R_ARM_CALL)
+                if (rel.RelType == KoElfConst.R_ARM_CALL)
                 {
                     for (int i = 0; i <= 3; i++) regs[i] = default;
                     regs[12] = default;
                 }
-                else if (rel.RelType == KoElfImage.R_ARM_MOVW_ABS_NC || rel.RelType == KoElfImage.R_ARM_MOVT_ABS)
+                else if (rel.RelType == KoElfConst.R_ARM_MOVW_ABS_NC || rel.RelType == KoElfConst.R_ARM_MOVT_ABS)
                 {
-                    uint rwInsn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)off, 4));
+                    uint rwInsn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)(off - textBaseOff), 4));
                     int rd = (int)((rwInsn >> 12) & 0xF);
                     if (rd < 13) regs[rd] = default;
                 }
                 continue;
             }
-            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)off, 4));
+            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)(off - textBaseOff), 4));
             uint cond = (insn >> 28) & 0xFu;
             if (cond == 0xFu) continue;
 
@@ -1256,7 +1108,8 @@ internal static class HdmiKernelDiscovery
         out int semPtrHopOff,
         out uint semTotalOff,
         out bool hasOcl,
-        out uint oclOff)
+        out uint oclOff,
+        uint textBaseOff = 0)
     {
         semPtrHopOff = -1;
         semTotalOff = 0;
@@ -1266,12 +1119,12 @@ internal static class HdmiKernelDiscovery
         var regs = new CtxReg[13];
         regs[0] = new CtxReg { Valid = true, IsLoadedVal = false, DerefOff = -1, AddOff = 0 };
 
-        uint end = Math.Min(funcOff + scanBytes, (uint)text.Length);
+        uint end = Math.Min(funcOff + scanBytes, textBaseOff + (uint)text.Length);
         for (uint off = funcOff; off + 4 <= end; off += 4)
         {
             if (relMap.TryGetValue(off, out var rel))
             {
-                if (rel.RelType == KoElfImage.R_ARM_CALL)
+                if (rel.RelType == KoElfConst.R_ARM_CALL)
                 {
                     if (string.Equals(rel.SymName, "down_interruptible", StringComparison.Ordinal) ||
                         string.Equals(rel.SymName, "down", StringComparison.Ordinal))
@@ -1294,15 +1147,15 @@ internal static class HdmiKernelDiscovery
                     for (int i = 0; i <= 3; i++) regs[i] = default;
                     regs[12] = default;
                 }
-                else if (rel.RelType == KoElfImage.R_ARM_MOVW_ABS_NC || rel.RelType == KoElfImage.R_ARM_MOVT_ABS)
+                else if (rel.RelType == KoElfConst.R_ARM_MOVW_ABS_NC || rel.RelType == KoElfConst.R_ARM_MOVT_ABS)
                 {
-                    uint rwInsn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)off, 4));
+                    uint rwInsn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)(off - textBaseOff), 4));
                     int rd = (int)((rwInsn >> 12) & 0xF);
                     if (rd < 13) regs[rd] = default;
                 }
                 continue;
             }
-            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)off, 4));
+            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)(off - textBaseOff), 4));
             if ((insn >> 28) != 0xEu) continue;
 
             if (detectOcl && !hasOcl && TryDecodeArmLdrbImmPos(insn, out _, out int rn, out uint imm12) &&

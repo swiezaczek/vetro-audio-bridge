@@ -1,3 +1,4 @@
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -44,12 +45,27 @@ internal interface IHdmiSysOps
     void SleepMs(int ms);
     void PersistStateFile(bool edidHooked, bool loopbackActive, int? activePort);
     bool TryReadPersistedState(out bool edidHooked, out bool loopbackActive, out int? activePort);
+    void PersistPlan(HdmiDiscoveryPlan plan);
+    HdmiDiscoveryPlan? TryLoadPersistedPlan();
     void DeleteStateFileAndKmodDir();
+}
+
+internal sealed class PersistedHdmiPlanDto
+{
+    public string OsRelease { get; set; } = "";
+    public long CmacLen { get; set; }
+    public long CmacMtimeTicks { get; set; }
+    public long SdpLen { get; set; }
+    public long SdpMtimeTicks { get; set; }
+    public long ApiLen { get; set; }
+    public long ApiMtimeTicks { get; set; }
+    public HdmiDiscoveryPlan? Plan { get; set; }
 }
 
 internal sealed unsafe class LinuxHdmiSysOps : IHdmiSysOps
 {
     public const string StateFilePath = "/tmp/vetro-audio-bridge/hdmi-state.json";
+    public const string PlanFilePath  = "/tmp/vetro-audio-bridge/hdmi-plan.json";
     public const string KmodStageDir  = "/tmp/vetro-audio-bridge/kmod";
 
     // Linux ARMv7 EABI syscall numbers
@@ -119,7 +135,16 @@ internal sealed unsafe class LinuxHdmiSysOps : IHdmiSysOps
         if (!Compat.IsLinux())
             return new HdmiDiscoveryPlan { Ok = false, FailClosedReason = "non-linux" };
         var paths = ResolveKernelPaths();
-        return HdmiKernelDiscovery.DiscoverFromFiles(paths.CmacPath, paths.SdpHdmiPath, paths.SwitchApiPath, paths.EdidDir);
+        // [H1]/[H4]: Streaming sequential discovery with computeSha256=false (runtime never uses SHA-256 or CtaEdidRewriter)
+        var plan = HdmiKernelDiscovery.DiscoverFromFiles(paths.CmacPath, paths.SdpHdmiPath, paths.SwitchApiPath, computeSha256: false);
+        // [H1]: Compact LOH immediately after opt-in live discovery so transient segments never stick in RSS.
+        try
+        {
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        }
+        catch { }
+        return plan;
     }
 
     public string? FindHdmiSwitchVideoDevice()
@@ -167,6 +192,9 @@ internal sealed unsafe class LinuxHdmiSysOps : IHdmiSysOps
         if (!Compat.IsLinux() || string.IsNullOrEmpty(modName)) return false;
         try
         {
+            // [H6]: O(1) stat(2) check via /sys/module/<name> (0 allocations, avoids scanning all /proc/modules lines)
+            if (Directory.Exists("/sys/module"))
+                return Directory.Exists("/sys/module/" + modName);
             if (!File.Exists("/proc/modules")) return false;
             string prefix = modName + " ";
             foreach (string line in File.ReadLines("/proc/modules"))
@@ -335,9 +363,91 @@ internal sealed unsafe class LinuxHdmiSysOps : IHdmiSysOps
         }
     }
 
+    private static bool TryGetFileStamp(string path, out long len, out long mtimeTicks)
+    {
+        len = 0;
+        mtimeTicks = 0;
+        if (string.IsNullOrEmpty(path)) return false;
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists) return false;
+            len = fi.Length;
+            mtimeTicks = fi.LastWriteTimeUtc.Ticks;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // [H2]: Persist compact RAM-only discovery offsets (< 1 KB) validated by osrelease + .ko file stamps
+    // so --restore-only never re-parses 3 kernel modules during emergency teardown.
+    public void PersistPlan(HdmiDiscoveryPlan plan)
+    {
+        if (plan == null || !plan.Ok || !Compat.IsLinux()) return;
+        try
+        {
+            string rel = ReadKernelRelease();
+            var paths = ResolveKernelPaths();
+            if (string.IsNullOrEmpty(rel) ||
+                !TryGetFileStamp(paths.CmacPath, out long cmacLen, out long cmacMt) ||
+                !TryGetFileStamp(paths.SdpHdmiPath, out long sdpLen, out long sdpMt) ||
+                !TryGetFileStamp(paths.SwitchApiPath, out long apiLen, out long apiMt))
+                return;
+
+            var dto = new PersistedHdmiPlanDto
+            {
+                OsRelease = rel,
+                CmacLen = cmacLen,
+                CmacMtimeTicks = cmacMt,
+                SdpLen = sdpLen,
+                SdpMtimeTicks = sdpMt,
+                ApiLen = apiLen,
+                ApiMtimeTicks = apiMt,
+                Plan = plan
+            };
+            Directory.CreateDirectory(Path.GetDirectoryName(PlanFilePath) ?? "/tmp/vetro-audio-bridge");
+            string tmp = PlanFilePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(dto));
+            File.Move(tmp, PlanFilePath, true);
+        }
+        catch { }
+    }
+
+    public HdmiDiscoveryPlan? TryLoadPersistedPlan()
+    {
+        if (!Compat.IsLinux() || !File.Exists(PlanFilePath)) return null;
+        try
+        {
+            var dto = JsonSerializer.Deserialize<PersistedHdmiPlanDto>(File.ReadAllText(PlanFilePath));
+            if (dto?.Plan == null || !dto.Plan.Ok || string.IsNullOrEmpty(dto.OsRelease))
+                return null;
+            string rel = ReadKernelRelease();
+            if (!string.Equals(dto.OsRelease, rel, StringComparison.Ordinal))
+                return null;
+            var paths = ResolveKernelPaths();
+            if (!TryGetFileStamp(paths.CmacPath, out long cmacLen, out long cmacMt) ||
+                !TryGetFileStamp(paths.SdpHdmiPath, out long sdpLen, out long sdpMt) ||
+                !TryGetFileStamp(paths.SwitchApiPath, out long apiLen, out long apiMt))
+                return null;
+            if (dto.CmacLen != cmacLen || dto.CmacMtimeTicks != cmacMt ||
+                dto.SdpLen != sdpLen || dto.SdpMtimeTicks != sdpMt ||
+                dto.ApiLen != apiLen || dto.ApiMtimeTicks != apiMt)
+                return null;
+            return dto.Plan;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public void DeleteStateFileAndKmodDir()
     {
         try { if (File.Exists(StateFilePath)) File.Delete(StateFilePath); } catch { }
+        try { if (File.Exists(PlanFilePath)) File.Delete(PlanFilePath); } catch { }
         try { if (Directory.Exists(KmodStageDir)) Directory.Delete(KmodStageDir, true); } catch { }
     }
 }
@@ -379,20 +489,76 @@ internal sealed class HdmiPassthroughController
     private DateTime _nextLpRetryUtc = DateTime.MinValue;
     private HdmiPassthroughSnapshot _snapshot = HdmiPassthroughSnapshot.Disabled;
 
+    private static readonly string[] HdmiPortLabels = { "", "hdmi1", "hdmi2", "hdmi3", "hdmi4" };
+
     public HdmiPassthroughController(IHdmiSysOps? sys = null)
     {
         _sys = sys ?? new LinuxHdmiSysOps();
     }
 
     public HdmiPassthroughSnapshot Snapshot => _snapshot;
+    public bool NeedsRestore => _everActive || _edidHooked || _loopbackActive;
     public bool HasPendingFastWork => _everActive && _snapshot.State == "standby-wait" && _snapshot.Reason == "wake-settle";
+
+    private HdmiPassthroughSnapshot UpdateSnapshot(
+        bool enabled,
+        string state,
+        string reason,
+        bool loopbackActive,
+        bool edidHooked,
+        int? activePort,
+        int? pmState,
+        string vermagic,
+        string failClosedReason)
+    {
+        var cur = _snapshot;
+        if (cur.Enabled == enabled &&
+            cur.LoopbackActive == loopbackActive &&
+            cur.EdidHooked == edidHooked &&
+            cur.ActivePort == activePort &&
+            cur.PmState == pmState &&
+            string.Equals(cur.State, state, StringComparison.Ordinal) &&
+            string.Equals(cur.Reason, reason, StringComparison.Ordinal) &&
+            string.Equals(cur.Vermagic, vermagic, StringComparison.Ordinal) &&
+            string.Equals(cur.FailClosedReason, failClosedReason, StringComparison.Ordinal))
+        {
+            return cur;
+        }
+        _snapshot = new HdmiPassthroughSnapshot(
+            Enabled: enabled,
+            State: state,
+            Reason: reason,
+            LoopbackActive: loopbackActive,
+            EdidHooked: edidHooked,
+            ActivePort: activePort,
+            PmState: pmState,
+            Vermagic: vermagic,
+            FailClosedReason: failClosedReason);
+        return _snapshot;
+    }
+
+    private static string FormatStandbyReason(int? pmState) => pmState switch
+    {
+        null => "pm-unknown",
+        0 => "standby(pm=0)",
+        2 => "standby(pm=2)",
+        3 => "standby(pm=3)",
+        _ => $"standby(pm={pmState.Value})"
+    };
+
+    private static string FormatPortReason(int? activePort) =>
+        (activePort.HasValue && activePort.Value >= 1 && activePort.Value <= 4)
+            ? HdmiPortLabels[activePort.Value]
+            : $"hdmi{activePort}";
 
     public HdmiPassthroughSnapshot Update(
         DspConfig cfg,
         AudioOutputState output,
         MuseSinkSnapshot sinks,
         string activePath,
-        DateTime nowUtc)
+        DateTime nowUtc,
+        Action<HdmiPassthroughSnapshot>? onBeforeBlockingWork = null,
+        Func<bool>? isStopping = null)
     {
         // Strict zero-overhead / zero-ring-0 fast path when opt-in feature is disabled and never active
         if (!cfg.Enabled || !cfg.HdmiPassthrough)
@@ -403,6 +569,10 @@ internal sealed class HdmiPassthroughController
                 return _snapshot;
             }
             RestoreAll();
+            _plan = null;
+            _videoDev = null;
+            _sdpGetPath = "";
+            _sdpPutPath = "";
             _preflightAttempted = false;
             _failClosedReason = "";
             _awakeSinceUtc = null;
@@ -418,6 +588,18 @@ internal sealed class HdmiPassthroughController
         // 1. One-time fail-closed preflight
         if (!_preflightAttempted)
         {
+            if (isStopping != null && isStopping())
+                return _snapshot;
+            // [H2]: Flush status.json with new configFingerprint BEFORE potentially blocking discovery
+            // so index.js waitHelperSync (1.2 s) resolves immediately instead of timing out!
+            if (onBeforeBlockingWork != null)
+            {
+                var preSnap = UpdateSnapshot(
+                    enabled: true, state: "starting", reason: "discovering",
+                    loopbackActive: _loopbackActive, edidHooked: _edidHooked,
+                    activePort: null, pmState: null, vermagic: "", failClosedReason: "");
+                onBeforeBlockingWork(preSnap);
+            }
             _preflightAttempted = true;
             _plan = _sys.RunDiscovery();
             if (!_plan.Ok)
@@ -431,22 +613,23 @@ internal sealed class HdmiPassthroughController
                     _failClosedReason = "hdmi-switch-video-dev-missing";
                 else if (!_sys.TryGetSdpHdmiPmPaths(out _sdpGetPath, out _sdpPutPath))
                     _failClosedReason = "sdp-hdmi-pm-sysfs-missing";
+                else
+                    _sys.PersistPlan(_plan);
             }
         }
 
         if (!string.IsNullOrEmpty(_failClosedReason) || _plan == null || !_plan.Ok)
         {
-            _snapshot = new HdmiPassthroughSnapshot(
-                Enabled: true,
-                State: "preflight-blocked",
-                Reason: _failClosedReason,
-                LoopbackActive: false,
-                EdidHooked: _edidHooked,
-                ActivePort: null,
-                PmState: null,
-                Vermagic: _plan?.Vermagic ?? "",
-                FailClosedReason: _failClosedReason);
-            return _snapshot;
+            return UpdateSnapshot(
+                enabled: true,
+                state: "preflight-blocked",
+                reason: _failClosedReason,
+                loopbackActive: false,
+                edidHooked: _edidHooked,
+                activePort: null,
+                pmState: null,
+                vermagic: _plan?.Vermagic ?? "",
+                failClosedReason: _failClosedReason);
         }
 
         // 2. Read power state & HDMI input source (zero-fork libvconf)
@@ -464,17 +647,16 @@ internal sealed class HdmiPassthroughController
             _awakeSinceUtc = null;
             _lastTransientLpErr = "";
             _nextLpRetryUtc = DateTime.MinValue;
-            _snapshot = new HdmiPassthroughSnapshot(
-                Enabled: true,
-                State: "standby-wait",
-                Reason: pmState.HasValue ? $"standby(pm={pmState.Value})" : "pm-unknown",
-                LoopbackActive: _loopbackActive,
-                EdidHooked: _edidHooked,
-                ActivePort: activePort,
-                PmState: pmState,
-                Vermagic: _plan.Vermagic,
-                FailClosedReason: "");
-            return _snapshot;
+            return UpdateSnapshot(
+                enabled: true,
+                state: "standby-wait",
+                reason: FormatStandbyReason(pmState),
+                loopbackActive: _loopbackActive,
+                edidHooked: _edidHooked,
+                activePort: activePort,
+                pmState: pmState,
+                vermagic: _plan.Vermagic,
+                failClosedReason: "");
         }
 
         // 4. 10-second wake stabilization window
@@ -484,17 +666,16 @@ internal sealed class HdmiPassthroughController
         {
             if (_loopbackActive)
                 SetLoopback(false, activePort);
-            _snapshot = new HdmiPassthroughSnapshot(
-                Enabled: true,
-                State: "standby-wait",
-                Reason: "wake-settle",
-                LoopbackActive: _loopbackActive,
-                EdidHooked: _edidHooked,
-                ActivePort: activePort,
-                PmState: pmState,
-                Vermagic: _plan.Vermagic,
-                FailClosedReason: "");
-            return _snapshot;
+            return UpdateSnapshot(
+                enabled: true,
+                state: "standby-wait",
+                reason: "wake-settle",
+                loopbackActive: _loopbackActive,
+                edidHooked: _edidHooked,
+                activePort: activePort,
+                pmState: pmState,
+                vermagic: _plan.Vermagic,
+                failClosedReason: "");
         }
 
         // 5. Output gate: strictly require eARC output (never arm on TV speakers / BT / Optical)
@@ -505,43 +686,66 @@ internal sealed class HdmiPassthroughController
                 SetLoopback(false, activePort);
             if (_edidHooked && !cfg.HdmiPassthroughEdid)
                 UninstallEdidHook(pmState: 1, activePort: null);
-            _snapshot = new HdmiPassthroughSnapshot(
-                Enabled: true,
-                State: "standby-wait",
-                Reason: "waiting-earc",
-                LoopbackActive: _loopbackActive,
-                EdidHooked: _edidHooked,
-                ActivePort: activePort,
-                PmState: pmState,
-                Vermagic: _plan.Vermagic,
-                FailClosedReason: "");
-            return _snapshot;
+            return UpdateSnapshot(
+                enabled: true,
+                state: "standby-wait",
+                reason: "waiting-earc",
+                loopbackActive: _loopbackActive,
+                edidHooked: _edidHooked,
+                activePort: activePort,
+                pmState: pmState,
+                vermagic: _plan.Vermagic,
+                failClosedReason: "");
         }
+
+        // [H2]: Do not begin new blocking EDID/HPD/loopback activation once shutdown (SIGTERM) has been signaled.
+        if (isStopping != null && isStopping())
+            return _snapshot;
 
         // 6. Manage resident vab_edid hook (when eARC active & settled)
         if (cfg.HdmiPassthroughEdid && !_edidHooked)
         {
+            if (onBeforeBlockingWork != null)
+            {
+                var armSnap = UpdateSnapshot(
+                    enabled: true, state: "starting", reason: "arming-edid",
+                    loopbackActive: _loopbackActive, edidHooked: false,
+                    activePort: activePort, pmState: pmState,
+                    vermagic: _plan.Vermagic, failClosedReason: "");
+                onBeforeBlockingWork(armSnap);
+            }
             string? hookErr = InstallEdidHook(activePort);
             if (!string.IsNullOrEmpty(hookErr))
             {
                 _failClosedReason = hookErr;
-                _snapshot = new HdmiPassthroughSnapshot(
-                    Enabled: true,
-                    State: "preflight-blocked",
-                    Reason: hookErr,
-                    LoopbackActive: _loopbackActive,
-                    EdidHooked: false,
-                    ActivePort: activePort,
-                    PmState: pmState,
-                    Vermagic: _plan.Vermagic,
-                    FailClosedReason: hookErr);
-                return _snapshot;
+                return UpdateSnapshot(
+                    enabled: true,
+                    state: "preflight-blocked",
+                    reason: hookErr,
+                    loopbackActive: _loopbackActive,
+                    edidHooked: false,
+                    activePort: activePort,
+                    pmState: pmState,
+                    vermagic: _plan.Vermagic,
+                    failClosedReason: hookErr);
             }
         }
         else if (!cfg.HdmiPassthroughEdid && _edidHooked)
         {
+            if (onBeforeBlockingWork != null)
+            {
+                var disarmSnap = UpdateSnapshot(
+                    enabled: true, state: "starting", reason: "restoring-edid",
+                    loopbackActive: _loopbackActive, edidHooked: _edidHooked,
+                    activePort: activePort, pmState: pmState,
+                    vermagic: _plan.Vermagic, failClosedReason: "");
+                onBeforeBlockingWork(disarmSnap);
+            }
             UninstallEdidHook(pmState: 1, activePort: activePort);
         }
+
+        if (isStopping != null && isStopping())
+            return _snapshot;
 
         // 6b. Per-port one-time auto-HPD on first entry to each HDMI port after EDID hook install/reload
         //     (e.g. enabled while on a TV app, then user later switches to Shield/console on HDMI 1/2/4).
@@ -565,17 +769,16 @@ internal sealed class HdmiPassthroughController
                         if (!string.IsNullOrEmpty(fatalHpd))
                         {
                             _failClosedReason = fatalHpd;
-                            _snapshot = new HdmiPassthroughSnapshot(
-                                Enabled: true,
-                                State: "preflight-blocked",
-                                Reason: _failClosedReason,
-                                LoopbackActive: _loopbackActive,
-                                EdidHooked: _edidHooked,
-                                ActivePort: activePort,
-                                PmState: pmState,
-                                Vermagic: _plan.Vermagic,
-                                FailClosedReason: _failClosedReason);
-                            return _snapshot;
+                            return UpdateSnapshot(
+                                enabled: true,
+                                state: "preflight-blocked",
+                                reason: _failClosedReason,
+                                loopbackActive: _loopbackActive,
+                                edidHooked: _edidHooked,
+                                activePort: activePort,
+                                pmState: pmState,
+                                vermagic: _plan.Vermagic,
+                                failClosedReason: _failClosedReason);
                         }
                         int tries = _hpdRetryCounts.TryGetValue(activePort.Value, out int prev) ? prev + 1 : 1;
                         if (tries >= MaxTransientHpdRetriesPerPort)
@@ -605,6 +808,8 @@ internal sealed class HdmiPassthroughController
 
         if (wantLoopback && !_loopbackActive)
         {
+            if (isStopping != null && isStopping())
+                return _snapshot;
             if (nowUtc >= _nextLpRetryUtc)
             {
                 string? lpErr = SetLoopback(true, activePort);
@@ -613,17 +818,16 @@ internal sealed class HdmiPassthroughController
                     if (IsFatalLoopbackError(lpErr))
                     {
                         _failClosedReason = lpErr;
-                        _snapshot = new HdmiPassthroughSnapshot(
-                            Enabled: true,
-                            State: "preflight-blocked",
-                            Reason: lpErr,
-                            LoopbackActive: false,
-                            EdidHooked: _edidHooked,
-                            ActivePort: activePort,
-                            PmState: pmState,
-                            Vermagic: _plan.Vermagic,
-                            FailClosedReason: lpErr);
-                        return _snapshot;
+                        return UpdateSnapshot(
+                            enabled: true,
+                            state: "preflight-blocked",
+                            reason: lpErr,
+                            loopbackActive: false,
+                            edidHooked: _edidHooked,
+                            activePort: activePort,
+                            pmState: pmState,
+                            vermagic: _plan.Vermagic,
+                            failClosedReason: lpErr);
                     }
                     _lastTransientLpErr = lpErr;
                     _nextLpRetryUtc = nowUtc.AddSeconds(TransientRetryCooldownSeconds);
@@ -645,24 +849,23 @@ internal sealed class HdmiPassthroughController
 
         string curState = _loopbackActive ? "loopback-active" : "armed-idle";
         string curReason = _loopbackActive
-            ? $"hdmi{activePort}"
+            ? FormatPortReason(activePort)
             : (!activePort.HasValue
                 ? "tv-app-source"
                 : (!tvAudioIdle
                     ? $"tv-audio-{activePath}"
                     : (!string.IsNullOrEmpty(_lastTransientLpErr) ? _lastTransientLpErr : "idle")));
 
-        _snapshot = new HdmiPassthroughSnapshot(
-            Enabled: true,
-            State: curState,
-            Reason: curReason,
-            LoopbackActive: _loopbackActive,
-            EdidHooked: _edidHooked,
-            ActivePort: activePort,
-            PmState: pmState,
-            Vermagic: _plan.Vermagic,
-            FailClosedReason: "");
-        return _snapshot;
+        return UpdateSnapshot(
+            enabled: true,
+            state: curState,
+            reason: curReason,
+            loopbackActive: _loopbackActive,
+            edidHooked: _edidHooked,
+            activePort: activePort,
+            pmState: pmState,
+            vermagic: _plan.Vermagic,
+            failClosedReason: "");
     }
 
     private string? InstallEdidHook(int? activePort)
@@ -862,11 +1065,18 @@ internal sealed class HdmiPassthroughController
         }
     }
 
-    public bool RestoreAll()
+    public bool RestoreAll(int? prePmState = null, int? preSrcType = null)
     {
+        // [H6]: True zero-cost Idle-OFF teardown (0 /proc/modules reads, 0 filesystem ops when never active).
+        if (!_everActive && !_edidHooked && !_loopbackActive)
+        {
+            _snapshot = HdmiPassthroughSnapshot.Disabled;
+            return true;
+        }
+
         bool ok = true;
-        int? pmState = (_everActive || _edidHooked || _loopbackActive) ? _sys.GetPmState() : null;
-        int? liveSrc = (_everActive || _edidHooked) ? _sys.GetSourceType() : null;
+        int? pmState = prePmState ?? _sys.GetPmState();
+        int? liveSrc = preSrcType ?? _sys.GetSourceType();
         int? activePort = liveSrc.HasValue ? SourceTypeToPort(liveSrc) : _snapshot.ActivePort;
 
         if (_loopbackActive)
@@ -913,7 +1123,8 @@ internal sealed class HdmiPassthroughController
 
         if (wasLoopback && pmState == 1)
         {
-            plan = sys.RunDiscovery();
+            // [H2]: Use validated RAM-only cached plan first so --restore-only avoids re-parsing 3 .ko files!
+            plan = sys.TryLoadPersistedPlan() ?? sys.RunDiscovery();
             if (!plan.Ok)
             {
                 ok = false;
@@ -951,9 +1162,15 @@ internal sealed class HdmiPassthroughController
                     try
                     {
                         bool ioctlOk = sys.IoctlEdidDataReload(vid, out _);
+                        // [H2]: Always hold sdp-hdmi/get across EdidReloadSettleMs (600 ms) so EdidTask finishes
+                        // stock WriteEDID before HPD pulse or sdp-hdmi/put!
+                        if (ioctlOk)
+                        {
+                            sys.SleepMs(EdidReloadSettleMs);
+                        }
                         if (ioctlOk && activePort.HasValue)
                         {
-                            plan ??= sys.RunDiscovery();
+                            plan ??= sys.TryLoadPersistedPlan() ?? sys.RunDiscovery();
                             int portIdx = activePort.Value - 1;
                             if (plan.Ok && plan.HasHpdToggleSym && plan.HasEarcPortGuard && portIdx >= 0 && portIdx <= 3)
                             {
