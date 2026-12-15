@@ -279,6 +279,7 @@ public static class NativeAlsa
     private static IntPtr _sharedInfo = IntPtr.Zero;
     private static IntPtr _sharedVal = IntPtr.Zero;
     private static readonly Dictionary<string, CachedElem> _elemCache = new(StringComparer.Ordinal);
+    private static readonly HashSet<string> _missingOptionalElems = new(StringComparer.Ordinal);
     private static bool _probeFailed;
 
     public static bool IsAvailable
@@ -374,6 +375,7 @@ public static class NativeAlsa
     private static void ResetHandleLocked()
     {
         _elemCache.Clear();
+        _missingOptionalElems.Clear();
         FreeScratchLocked();
         if (_ctl != IntPtr.Zero)
         {
@@ -393,10 +395,13 @@ public static class NativeAlsa
     private static bool IsNonFatalElemError(int rc) =>
         rc is -2 or -1 or -13 or -22; // -ENOENT, -EPERM, -EACCES, -EINVAL
 
-    private static bool ResolveAndReadLocked(string name, out CachedElem meta, out IntPtr val)
+    private static bool ResolveAndReadLocked(string name, out CachedElem meta, out IntPtr val, bool cacheMissingEnoent = false)
     {
         meta = default!;
         val = IntPtr.Zero;
+
+        if (cacheMissingEnoent && _missingOptionalElems.Contains(name))
+            return false;
 
         // Fast path: O(1) kernel lookup by cached numid with zero malloc/free and zero snd_ctl_elem_info ioctls
         if (_elemCache.TryGetValue(name, out CachedElem? cached) && cached.NumId > 0)
@@ -442,6 +447,7 @@ public static class NativeAlsa
                 if (rcInfo < 0)
                 {
                     // Missing/restricted control on this card; no need to drop handle or flush cached numids
+                    if (cacheMissingEnoent && rcInfo == -2) _missingOptionalElems.Add(name);
                     if (IsNonFatalElemError(rcInfo)) return false;
                     ResetHandleLocked();
                     continue;
@@ -548,14 +554,20 @@ public static class NativeAlsa
         }
     }
 
-    public static bool TryReadEnumName(string name, out string itemName, out int index)
+    public static bool TryReadEnumName(string name, out string itemName, out int index) =>
+        TryReadEnumNameInternal(name, cacheMissingEnoent: false, out itemName, out index);
+
+    public static bool TryReadOptionalEnumName(string name, out string itemName, out int index) =>
+        TryReadEnumNameInternal(name, cacheMissingEnoent: true, out itemName, out index);
+
+    private static bool TryReadEnumNameInternal(string name, bool cacheMissingEnoent, out string itemName, out int index)
     {
         itemName = "unknown";
         index = -1;
         if (!Compat.IsLinux()) return false;
         lock (_ctlLock)
         {
-            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0)
+            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val, cacheMissingEnoent) || meta.Count == 0)
                 return false;
             if (meta.Type == SND_CTL_ELEM_TYPE_ENUMERATED)
             {
@@ -728,8 +740,9 @@ public static class NativeAlsa
             ["dnse 3d sound enable"] = AlsaWakeKind.Dsp,
             ["dnse ai sound"] = AlsaWakeKind.Dsp,
 
-            // High-frequency / telemetry DNSE control: gated/coalesced, never triggers full sink scan
-            ["dnse scene info"] = AlsaWakeKind.Telemetry
+            // High-frequency / telemetry controls: gated/coalesced, never triggers full sink scan
+            ["dnse scene info"] = AlsaWakeKind.Telemetry,
+            ["mch pcm output channel"] = AlsaWakeKind.Telemetry
         };
 
         public static AlsaWakeKind ClassifyControl(string? name) =>

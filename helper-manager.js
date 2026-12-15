@@ -214,7 +214,7 @@ function createHelperManager(opts) {
             var pstart = readParentStartTicks(ppid);
             // UEP-safe signed /bin/sh -c ExecStopPost safety net (zero unsigned .sh files!)
             // Unmounts pp-whitelist RAM bind-mount and runs --restore-only (with shell AVOC DB fallback) ONLY if the watcher did not exit cleanly via clean-stopped sentinel.
-            var stopPostCmd = '/bin/sh -c "' + ppWhitelist.buildExecStopPostSnippet() +
+            var stopPostCmd = '/bin/sh -c "' + ppWhitelist.buildExecStopPostSnippet(startOpts.ppWhitelistPath) +
                 ';[ -f /tmp/vab.ok ]||{ d=' + DLL_PATH + ';([ -f $d ]&&' + DOTNET_BIN +
                 ' $d --restore-only)||{ ' + buildRestoreTvDspSnippet() + ';};};true"';
             var args = [

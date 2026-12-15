@@ -257,10 +257,16 @@ public static class Trampoline
         "A868D0F8BC0080B1D7F8CC309847804658B1A8680368D3F80C3113B159464246" +
         "98474046D7F8D83098475846D7F8D830984701200DB0BDE8F08F");
 
+    // Tightened 76 B MmpcmCave (ChunkStub 10 B + DurStub 22 B + BpmStub 44 B):
+    // Fits BOTH S90C (0xba0c..0xbdc3) AND S95H's exact 76 B zero cave (0xbd78..0xbdc3)!
+    public const uint MMPCM_CHUNK_STUB_REL = 0x00u;
+    public const uint MMPCM_DUR_STUB_REL   = 0x0Au;
+    public const uint MMPCM_BPM_STUB_REL   = 0x20u;
+
     public static readonly byte[] MmpcmCave = Compat.FromHexString(
-        "06EB46094FEA092970470000" +
-        "D5F81032DB08022B38BF022307FB03F707EE907A70470000" +
-        "D4F81032DB08022B38BF0223D4F82412002908BF4BF6803103FB01F303FB02F340F2E831B3FBF1F3012B38BF01237047");
+        "06EB46094FEA09297047" +
+        "D5F81032DB08022B38BF022307FB03F707EE907A7047" +
+        "D4F81032DB08022B38BF0223D4F8241209B94BF6803103FB01F303FB02F340F2E831B3FBF1F303B901237047");
 
     public static List<PatchDef> BuildCodePatches()
     {
@@ -304,38 +310,51 @@ public static class Trampoline
             new("mmf_hook_track_info_cap",    LIB_MMF, 0x041e0c, H("D8F8D03D"), H("F7F0C0FB")),
             new("mmf_hook_track_cap",         LIB_MMF, 0x0e691e, H("0346206D"), H("52F02DFE")),
 
-            // libgstmmpcmsink.so S24LE frame-alignment & dynamic bit-depth patches (6 patches; installed AFTER MmpcmCave!)
+            // libgstmmpcmsink.so S24LE frame-alignment & dynamic bit-depth patches (6 patches; installed AFTER 76 B MmpcmCave!)
             new("mmpcm_alloc_ringbuf",        LIB_MMPCM, 0x005258, H("38BF400303D34FF4A043"), H("34BF4FF440534FF4C043")),
             new("mmpcm_write_chunk",          LIB_MMPCM, 0x005df4, H("4FEA8629"),             H("05F00AFE")),
-            new("mmpcm_adj_dur_1",            LIB_MMPCM, 0x002c48, H("7F0007EE907A"),         H("08F0E6FE00BF")),
-            new("mmpcm_adj_dur_2",            LIB_MMPCM, 0x002dc6, H("7F0007EE907A"),         H("08F027FE00BF")),
-            new("mmpcm_bpm_1",                LIB_MMPCM, 0x005c08, H("602303FB02F3"),         H("05F012FF00BF")),
-            new("mmpcm_bpm_2",                LIB_MMPCM, 0x00605e, H("03FB02F3"),             H("05F0E7FC")),
-            // NOP all 3 gst_base_sink_set_max_lateness (blx #0x25c0) calls so fastRenderingMs=60 pre-buffers DEC0
+            new("mmpcm_adj_dur_1",            LIB_MMPCM, 0x002c48, H("7F0007EE907A"),         H("08F0E5FE00BF")),
+            new("mmpcm_adj_dur_2",            LIB_MMPCM, 0x002dc6, H("7F0007EE907A"),         H("08F026FE00BF")),
+            new("mmpcm_bpm_1",                LIB_MMPCM, 0x005c08, H("602303FB02F3"),         H("05F010FF00BF")),
+            new("mmpcm_bpm_2",                LIB_MMPCM, 0x00605e, H("03FB02F3"),             H("05F0E5FC")),
+            // NOP all 4 gst_base_sink_set_max_lateness (blx #0x25c0) calls (incl. init 40 ms) so fastRenderingMs=60 pre-buffers DEC0
             // via ts-offset = -60 ms while preserving stock unlimited max-lateness = -1 (no late-frame drops on recovery)
             new("mmpcm_no_maxlat_1",          LIB_MMPCM, 0x004b30, H("FDF746ED"),             H("00BF00BF")),
+            new("mmpcm_no_maxlat_init",       LIB_MMPCM, 0x00571e, H("FCF750EF"),             H("00BF00BF")),
             new("mmpcm_no_maxlat_2",          LIB_MMPCM, 0x0064be, H("FCF780E8"),             H("00BF00BF")),
             new("mmpcm_no_maxlat_3",          LIB_MMPCM, 0x007b14, H("FAF754ED"),             H("00BF00BF")),
         };
     }
 
-    public static byte[] BuildInitRegion(byte[] initialHdr)
+    public static byte[] BuildInitRegion(byte[] initialHdr, ResolvedFirmwarePlan? fwPlan = null)
     {
         if (initialHdr.Length != HDR_LEN)
             throw new ArgumentException($"HDR must be {HDR_LEN} bytes, got {initialHdr.Length}");
+        byte[] c3b       = fwPlan?.Code3B?.Length > 0 ? fwPlan.Code3B : Code3B;
+        byte[] cApAc3    = fwPlan?.CodeAutoplugAc3?.Length > 0 ? fwPlan.CodeAutoplugAc3 : CodeAutoplugAc3;
+        byte[] c3a       = fwPlan?.Code3A?.Length > 0 ? fwPlan.Code3A : Code3A;
+        byte[] cWait     = fwPlan?.CodeWaitMmpcm?.Length > 0 ? fwPlan.CodeWaitMmpcm : CodeWaitMmpcm;
+        byte[] cIni      = fwPlan?.CodeIni?.Length > 0 ? fwPlan.CodeIni : CodeIni;
+        byte[] cTrkCap   = fwPlan?.CodeTrackCap?.Length > 0 ? fwPlan.CodeTrackCap : CodeTrackCap;
+        byte[] cTrkInfo  = fwPlan?.CodeTrackInfoCap?.Length > 0 ? fwPlan.CodeTrackInfoCap : CodeTrackInfoCap;
+        byte[] cSetArg   = fwPlan?.CodeSetArgDup?.Length > 0 ? fwPlan.CodeSetArgDup : CodeSetArgDup;
+        byte[] c3bHelp   = fwPlan?.Code3BHelper?.Length > 0 ? fwPlan.Code3BHelper : Code3BHelper;
+        byte[] cAttach   = fwPlan?.AttachProbe?.Length > 0 ? fwPlan.AttachProbe : AttachProbe;
+        byte[] cProbe    = fwPlan?.CodeProbe?.Length > 0 ? fwPlan.CodeProbe : CodeProbe;
+
         byte[] region = new byte[REGION_LEN];
-        Array.Copy(Code3B,           0, region, 0,                                           Code3B.Length);
-        Array.Copy(CodeAutoplugAc3,  0, region, (int)(OFF_AUTOPLUG_AC3_CODE - OFF_3B_CODE),  CodeAutoplugAc3.Length);
-        Array.Copy(Code3A,           0, region, (int)(OFF_3A_CODE - OFF_3B_CODE),            Code3A.Length);
-        Array.Copy(CodeWaitMmpcm,    0, region, (int)(OFF_WAIT_MMPCM_CODE - OFF_3B_CODE),    CodeWaitMmpcm.Length);
-        Array.Copy(CodeIni,          0, region, (int)(OFF_INI_CODE - OFF_3B_CODE),           CodeIni.Length);
-        Array.Copy(CodeTrackCap,     0, region, (int)(OFF_TRACKCAP_CODE - OFF_3B_CODE),      CodeTrackCap.Length);
-        Array.Copy(CodeTrackInfoCap, 0, region, (int)(OFF_TRACKINFOCAP_CODE - OFF_3B_CODE),  CodeTrackInfoCap.Length);
-        Array.Copy(initialHdr,       0, region, (int)(OFF_HDR - OFF_3B_CODE),                HDR_LEN);
-        Array.Copy(CodeSetArgDup,    0, region, (int)(OFF_SETARGDUP_CODE - OFF_3B_CODE),     CodeSetArgDup.Length);
-        Array.Copy(Code3BHelper,     0, region, (int)(OFF_3B_HELPER_CODE - OFF_3B_CODE),     Code3BHelper.Length);
-        Array.Copy(AttachProbe,      0, region, (int)(OFF_ATTACH_PROBE_CODE - OFF_3B_CODE),  AttachProbe.Length);
-        Array.Copy(CodeProbe,        0, region, (int)(OFF_PROBE_CODE - OFF_3B_CODE),         CodeProbe.Length);
+        Array.Copy(c3b,        0, region, 0,                                           c3b.Length);
+        Array.Copy(cApAc3,     0, region, (int)(OFF_AUTOPLUG_AC3_CODE - OFF_3B_CODE),  cApAc3.Length);
+        Array.Copy(c3a,        0, region, (int)(OFF_3A_CODE - OFF_3B_CODE),            c3a.Length);
+        Array.Copy(cWait,      0, region, (int)(OFF_WAIT_MMPCM_CODE - OFF_3B_CODE),    cWait.Length);
+        Array.Copy(cIni,       0, region, (int)(OFF_INI_CODE - OFF_3B_CODE),           cIni.Length);
+        Array.Copy(cTrkCap,    0, region, (int)(OFF_TRACKCAP_CODE - OFF_3B_CODE),      cTrkCap.Length);
+        Array.Copy(cTrkInfo,   0, region, (int)(OFF_TRACKINFOCAP_CODE - OFF_3B_CODE),  cTrkInfo.Length);
+        Array.Copy(initialHdr, 0, region, (int)(OFF_HDR - OFF_3B_CODE),                HDR_LEN);
+        Array.Copy(cSetArg,    0, region, (int)(OFF_SETARGDUP_CODE - OFF_3B_CODE),     cSetArg.Length);
+        Array.Copy(c3bHelp,    0, region, (int)(OFF_3B_HELPER_CODE - OFF_3B_CODE),     c3bHelp.Length);
+        Array.Copy(cAttach,    0, region, (int)(OFF_ATTACH_PROBE_CODE - OFF_3B_CODE),  cAttach.Length);
+        Array.Copy(cProbe,     0, region, (int)(OFF_PROBE_CODE - OFF_3B_CODE),         cProbe.Length);
         return region;
     }
 
@@ -582,7 +601,9 @@ public static class Trampoline
         uint hdrSeq = 2u,
         bool swChCellAvailable = true,
         bool audioBufferSplitAvailable = true,
-        DeviceCapabilities? deviceCaps = null)
+        DeviceCapabilities? deviceCaps = null,
+        ResolvedFirmwarePlan? fwPlan = null,
+        uint? swChRuntimeAddr = null)
     {
         cfg.Clamp();
         byte[] buf = new byte[HDR_LEN];
@@ -838,11 +859,15 @@ public static class Trampoline
         bw.Write(enabledPropPtr);                   // +0xf0
         bw.Write(limValPtr);                        // +0xf4
         bw.Write(isStereoDownmix ? 1u : 0u);        // +0xf8 outputModeId (0 = auto-mch, 1 = stereo-downmix)
-        bw.Write((mmfBase + OFF_PROBE_CODE) | 1u);  // +0xfc probeFnAddr (Thumb bit 0 set!)
+        uint probeMuseAddr = fwPlan != null
+            ? (hdrMuseAddr - SemanticPatcher.REL_HDR + SemanticPatcher.REL_PROBE_CODE)
+            : (mmfBase + OFF_PROBE_CODE);
+        uint swChAddr = swChRuntimeAddr ?? (mmfBase + (fwPlan != null ? fwPlan.SwChannelsVaddr : OFF_SW_CHANNELS_RW));
+        bw.Write(probeMuseAddr | 1u);               // +0xfc probeFnAddr (Thumb bit 0 set!)
         bw.Write(emptyMxPtr);                       // +0x100 emptyMxPtr ("<>")
         uint forceSwMask = (plan.ForceSwAc3 ? 1u : 0u) | (plan.ForceSwEac3 ? 2u : 0u);
-        bw.Write(forceSwMask);                      // +0x104 forceSwMask (bit0=AC3, bit1=EAC3; @ 0x1396a4!)
-        bw.Write(swChCellAvailable ? (mmfBase + OFF_SW_CHANNELS_RW) : 0u); // +0x108 swChPtr (writable rw-p 4-byte cell @ 0x14c430!)
+        bw.Write(forceSwMask);                      // +0x104 forceSwMask (bit0=AC3, bit1=EAC3)
+        bw.Write(swChCellAvailable ? swChAddr : 0u); // +0x108 swChPtr (writable rw-p 4-byte cell!)
         bw.Write(mx5Ptr);                           // +0x10c mx5Ptr (6x5 5.0->5.1 or 2x5 downmix)
         bw.Write(volMchParityPtr);                  // +0x110 volMchParityPtr (base parity for 4.0 quad without FC attenuation)
         bw.Write(slot9Pad6CapsPtr);                 // +0x114 slot9Pad6CapsPtr (channels=6 for 3/4/5ch auto-mch, channels=2 for downmix)

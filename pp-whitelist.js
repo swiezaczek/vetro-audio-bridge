@@ -5,11 +5,35 @@ var crypto = require('crypto');
 var STOCK_WHITELIST_PATH = '/opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini';
 var WHITELIST_CANDIDATE_PATHS = [
     '/opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini',
+    '/etc/multimedia/models/plusplayer_whitelist_conf.ini',
+    '/etc/multimedia/plusplayer_whitelist_conf.ini',
+    '/hal/etc/multimedia/plusplayer_whitelist_conf.ini',
     '/etc/plusplayer_whitelist_conf.ini',
     '/usr/etc/plusplayer_whitelist_conf.ini'
 ];
-var STOCK_WHITELIST_GREP_RE = '[[:space:]]/opt/usr/apps/multimedia/models/plusplayer_whitelist_conf[.]ini[[:space:]]';
+var WHITELIST_CANDIDATE_DIRS = [
+    '/opt/usr/apps/multimedia/models',
+    '/etc/multimedia/models',
+    '/etc/multimedia',
+    '/hal/etc/multimedia',
+    '/etc',
+    '/usr/etc'
+];
 var STAGE_WHITELIST_PATH = '/tmp/vetro-audio-bridge-pp-whitelist.ini';
+
+function sanitizeCandidatePath(p) {
+    var s = String(p || '').replace(/^\s+|\s+$/g, '');
+    for (var i = 0; i < WHITELIST_CANDIDATE_PATHS.length; i++) {
+        if (WHITELIST_CANDIDATE_PATHS[i] === s) return s;
+    }
+    return '';
+}
+
+function buildFindTargetExpr(targetPath) {
+    var safe = sanitizeCandidatePath(targetPath);
+    var list = safe ? [safe] : WHITELIST_CANDIDATE_PATHS;
+    return 'P=$(nsenter -t 1 -m -- sh -c \'for c in ' + list.join(' ') + '; do [ -f "$c" ] && { echo "$c"; break; }; done\' 2>/dev/null || true)';
+}
 
 function sha256Text(text) {
     return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
@@ -81,76 +105,129 @@ function tryTransformWhitelistJson(stockText) {
     }
 }
 
-function buildStatusCommand() {
-    return 'MOUNTED=$(grep -c " ' + STOCK_WHITELIST_PATH + ' " /proc/1/mountinfo 2>/dev/null || true); ' +
+function extractMarkedPath(stdout) {
+    var m = /PP_PATH=([^\r\n]*)/.exec(String(stdout || ''));
+    return m ? sanitizeCandidatePath(m[1]) : '';
+}
+
+function buildStatusCommand(targetPath) {
+    return buildFindTargetExpr(targetPath) + '; ' +
+        'if [ -n "$P" ]; then ' +
+        'MOUNTED=$(grep -c " $P " /proc/1/mountinfo 2>/dev/null || true); ' +
+        'echo "PP_PATH=$P"; ' +
         'echo "PP_MOUNTED=${MOUNTED:-0}"; ' +
         'echo "PP_JSON_BEGIN"; ' +
-        'nsenter -t 1 -m -- cat ' + STOCK_WHITELIST_PATH + ' 2>/dev/null || true; ' +
-        'echo ""; echo "PP_JSON_END"';
+        'nsenter -t 1 -m -- cat "$P" 2>/dev/null || true; ' +
+        'echo ""; echo "PP_JSON_END"; ' +
+        'else echo "PP_PATH="; echo "PP_MOUNTED=0"; echo "PP_JSON_BEGIN"; echo "PP_JSON_END"; fi';
 }
 
 function parseStatusOutput(stdout) {
     var text = String(stdout || '');
+    var mPath = /PP_PATH=([^\r\n]*)/.exec(text);
+    var hasPathLine = Boolean(mPath);
+    var pathVal = mPath ? sanitizeCandidatePath(mPath[1]) : '';
     var mMounted = /PP_MOUNTED=(\d+)/.exec(text);
     var mounted = mMounted ? parseInt(mMounted[1], 10) > 0 : false;
     var jsonStr = extractMarkedJson(text);
     var allowHttp = null;
+    var schemaUnsupported = false;
     if (jsonStr) {
         try {
             var parsed = JSON.parse(jsonStr);
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.pp_allow_all_HTTP_apps === 'boolean') {
                 allowHttp = parsed.pp_allow_all_HTTP_apps;
+            } else {
+                schemaUnsupported = true;
             }
         } catch (e) {
-            allowHttp = null;
+            schemaUnsupported = true;
         }
     }
+    var available;
+    var reason = '';
+    if (hasPathLine && !pathVal) {
+        available = false;
+        reason = 'not-found';
+    } else if (schemaUnsupported) {
+        available = false;
+        reason = 'unsupported-schema';
+    } else if (allowHttp !== null) {
+        available = true;
+    } else {
+        available = false;
+        reason = 'not-found';
+    }
     return {
+        available: available,
+        path: pathVal || (available ? STOCK_WHITELIST_PATH : ''),
         mounted: mounted,
-        isStock: !mounted && allowHttp !== null,
-        ppAllowAllHttpApps: allowHttp
+        isStock: available && !mounted && allowHttp !== null,
+        ppAllowAllHttpApps: allowHttp,
+        reason: reason
     };
 }
 
-function buildReadStockCommand() {
-    return 'i=0; while [ $i -lt 5 ] && grep -q " ' + STOCK_WHITELIST_PATH + ' " /proc/1/mountinfo 2>/dev/null; do ' +
-        'nsenter -t 1 -m -- umount ' + STOCK_WHITELIST_PATH + ' >/dev/null 2>&1 || break; i=$((i+1)); done; ' +
+function buildReadStockCommand(targetPath) {
+    return buildFindTargetExpr(targetPath) + '; ' +
+        'if [ -n "$P" ]; then ' +
+        'i=0; while [ $i -lt 5 ] && grep -q " $P " /proc/1/mountinfo 2>/dev/null; do ' +
+        'nsenter -t 1 -m -- umount "$P" >/dev/null 2>&1 || break; i=$((i+1)); done; ' +
         'rm -f ' + STAGE_WHITELIST_PATH + ' ' + STAGE_WHITELIST_PATH + '.tmp; ' +
+        'echo "PP_PATH=$P"; ' +
         'echo "PP_JSON_BEGIN"; ' +
-        'nsenter -t 1 -m -- cat ' + STOCK_WHITELIST_PATH + '; ' +
-        'echo ""; echo "PP_JSON_END"';
+        'nsenter -t 1 -m -- cat "$P" 2>/dev/null || true; ' +
+        'echo ""; echo "PP_JSON_END"; ' +
+        'else rm -f ' + STAGE_WHITELIST_PATH + ' ' + STAGE_WHITELIST_PATH + '.tmp; echo "PP_PATH="; echo "PP_JSON_BEGIN"; echo "PP_JSON_END"; fi';
 }
 
-function buildInstallFromFileCommand(stagedInputPath) {
+function buildInstallFromFileCommand(stagedInputPath, targetPath) {
     var qIn = shellQuote(stagedInputPath);
-    return 'set -e; ' +
-        'i=0; while [ $i -lt 5 ] && grep -q " ' + STOCK_WHITELIST_PATH + ' " /proc/1/mountinfo 2>/dev/null; do ' +
-        'nsenter -t 1 -m -- umount ' + STOCK_WHITELIST_PATH + ' >/dev/null 2>&1 || break; i=$((i+1)); done; ' +
+    var safe = sanitizeCandidatePath(targetPath);
+    var resolvePart = safe
+        ? ('P=' + safe + '; ')
+        : (buildFindTargetExpr('') + '; [ -n "$P" ] || { rm -f ' + qIn + '; echo "ERR=not-found"; exit 1; }; ');
+    return 'set -e; ' + resolvePart +
+        'i=0; while [ $i -lt 5 ] && grep -q " $P " /proc/1/mountinfo 2>/dev/null; do ' +
+        'nsenter -t 1 -m -- umount "$P" >/dev/null 2>&1 || break; i=$((i+1)); done; ' +
         'nsenter -t 1 -m -- sh -c "cat > ' + STAGE_WHITELIST_PATH + '.tmp && chmod 0644 ' + STAGE_WHITELIST_PATH + '.tmp && (chsmack -a _ ' + STAGE_WHITELIST_PATH + '.tmp >/dev/null 2>&1 || true) && mv -f ' + STAGE_WHITELIST_PATH + '.tmp ' + STAGE_WHITELIST_PATH + '" < ' + qIn + '; ' +
         'rm -f ' + qIn + '; ' +
-        'nsenter -t 1 -m -- mount --bind ' + STAGE_WHITELIST_PATH + ' ' + STOCK_WHITELIST_PATH + '; ' +
-        'echo "PP_MOUNTED_OK=1"';
+        'nsenter -t 1 -m -- mount --bind ' + STAGE_WHITELIST_PATH + ' "$P"; ' +
+        'echo "PP_PATH=$P"; echo "PP_MOUNTED_OK=1"';
 }
 
-function buildUninstallCommand() {
-    return 'i=0; while [ $i -lt 5 ] && grep -q " ' + STOCK_WHITELIST_PATH + ' " /proc/1/mountinfo 2>/dev/null; do ' +
-        'nsenter -t 1 -m -- umount ' + STOCK_WHITELIST_PATH + ' >/dev/null 2>&1 || break; i=$((i+1)); done; ' +
+function buildUninstallCommand(targetPath) {
+    var safe = sanitizeCandidatePath(targetPath);
+    var list = safe ? [safe] : WHITELIST_CANDIDATE_PATHS;
+    return 'for P in ' + list.join(' ') + '; do ' +
+        'i=0; while [ $i -lt 5 ] && grep -q " $P " /proc/1/mountinfo 2>/dev/null; do ' +
+        'nsenter -t 1 -m -- umount "$P" >/dev/null 2>&1 || break; i=$((i+1)); done; done; ' +
         'rm -f ' + STAGE_WHITELIST_PATH + ' ' + STAGE_WHITELIST_PATH + '.tmp; ' +
-        buildStatusCommand();
+        buildStatusCommand(safe);
 }
 
 // Quote-free & backslash-free POSIX snippet safe inside systemd ExecStopPost=/bin/sh -c "..."
 // AND safe under SamsungTvRootAgent (which doubles backslashes in /bin/sh -c argv).
-function buildExecStopPostSnippet() {
-    return 'i=0; while [ $i -lt 5 ] && grep -q ' + STOCK_WHITELIST_GREP_RE + ' /proc/1/mountinfo 2>/dev/null; do ' +
-        'nsenter -t 1 -m -- umount ' + STOCK_WHITELIST_PATH + ' >/dev/null 2>&1 || break; i=$((i+1)); done; ' +
-        'rm -f ' + STAGE_WHITELIST_PATH + ' ' + STAGE_WHITELIST_PATH + '.tmp';
+function buildExecStopPostSnippet(targetPath) {
+    var safe = sanitizeCandidatePath(targetPath);
+    if (safe) {
+        var re = '[[:space:]]' + safe.replace(/\.ini$/, '[.]ini') + '[[:space:]]';
+        return 'for i in 1 2 3 4 5;do grep -q ' + re + ' /proc/1/mountinfo&&' +
+            'nsenter -t 1 -m -- umount ' + safe + '||break;done;' +
+            'rm -f ' + STAGE_WHITELIST_PATH + '*';
+    }
+    return 'f=plusplayer_whitelist_conf;for d in ' + WHITELIST_CANDIDATE_DIRS.join(' ') + ';do ' +
+        'for i in 1 2 3 4 5;do grep -q [[:space:]]$d/$f[.]ini[[:space:]] /proc/1/mountinfo&&' +
+        'nsenter -t 1 -m -- umount $d/$f.ini||break;done;done;' +
+        'rm -f ' + STAGE_WHITELIST_PATH + '*';
 }
 
 module.exports = {
     STOCK_WHITELIST_PATH: STOCK_WHITELIST_PATH,
     WHITELIST_CANDIDATE_PATHS: WHITELIST_CANDIDATE_PATHS,
     STAGE_WHITELIST_PATH: STAGE_WHITELIST_PATH,
+    sanitizeCandidatePath: sanitizeCandidatePath,
+    extractMarkedPath: extractMarkedPath,
     extractMarkedJson: extractMarkedJson,
     transformWhitelistJson: transformWhitelistJson,
     tryTransformWhitelistJson: tryTransformWhitelistJson,

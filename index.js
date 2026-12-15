@@ -10,7 +10,7 @@ var wrtProfile = require('./wrt-profile.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '1.5.0-beta.3';
+var VERSION = '1.5.1-beta';
 var MAX_BODY = 16384;
 var STOP_BUDGET_MS = 9000;
 var PARENT_GRACE_SEC = 45;
@@ -96,7 +96,7 @@ module.exports = function (ctx) {
     var running = false;
     var lastError = null;
     var lastHelperStatus = { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: null };
-    var lastHttpStatus = { mounted: false, isStock: true, ppAllowAllHttpApps: null };
+    var lastHttpStatus = { available: null, path: '', mounted: false, isStock: true, ppAllowAllHttpApps: null, reason: '' };
     var lastWrtStatus = { mounted: false, currentSha256: '', isStock: true };
     var lastSysStatusAt = 0;
     var SYS_STATUS_CACHE_TTL_MS = 30000;
@@ -194,31 +194,44 @@ module.exports = function (ctx) {
             return Promise.resolve(lastHttpStatus);
         }
         if (!enableRoute) {
-            return execChecked(ppWhitelist.buildUninstallCommand(), 8000, 'ppWhitelistUninstall').then(function (r) {
+            return execChecked(ppWhitelist.buildUninstallCommand(lastHttpStatus.path), 8000, 'ppWhitelistUninstall').then(function (r) {
                 lastHttpStatus = ppWhitelist.parseStatusOutput(r && r.stdout);
                 log('http routing off: mounted=' + lastHttpStatus.mounted + ' allowHttp=' + lastHttpStatus.ppAllowAllHttpApps);
                 return lastHttpStatus;
             });
         }
+        var resolvedPath = '';
         var readStockPromise;
         if (ctx.ppStockWhitelistPath) {
             readStockPromise = execChecked(ppWhitelist.buildStatusCommand(), 4000, 'ppWhitelistStatus').then(function (r) {
                 var st = ppWhitelist.parseStatusOutput(r && r.stdout);
+                resolvedPath = st.path || ppWhitelist.STOCK_WHITELIST_PATH;
                 if (st.mounted) {
-                    return execChecked(ppWhitelist.buildUninstallCommand(), 8000, 'ppWhitelistPreUnmount');
+                    return execChecked(ppWhitelist.buildUninstallCommand(resolvedPath), 8000, 'ppWhitelistPreUnmount');
                 }
                 return r;
             }).then(function () {
-                return fs.readFileSync(ctx.ppStockWhitelistPath, 'utf8');
+                if (!fs.existsSync(ctx.ppStockWhitelistPath)) {
+                    return { path: '', text: '' };
+                }
+                return { path: resolvedPath, text: fs.readFileSync(ctx.ppStockWhitelistPath, 'utf8') };
             });
         } else {
             readStockPromise = execChecked(ppWhitelist.buildReadStockCommand(), 8000, 'ppWhitelistReadStock').then(function (r) {
-                return ppWhitelist.extractMarkedJson(r && r.stdout);
+                var out = r && r.stdout;
+                var p = ppWhitelist.extractMarkedPath(out);
+                var txt = ppWhitelist.extractMarkedJson(out);
+                // Legacy mock compatibility: if stdout has JSON but no PP_PATH line, fall back to STOCK_WHITELIST_PATH
+                if (!p && txt && !/PP_PATH=/.test(String(out || ''))) {
+                    p = ppWhitelist.STOCK_WHITELIST_PATH;
+                }
+                resolvedPath = p;
+                return { path: p, text: txt };
             });
         }
 
         function rollbackHttp(err) {
-            return ctx.execute(ppWhitelist.buildUninstallCommand(), 6000).then(function (ur) {
+            return ctx.execute(ppWhitelist.buildUninstallCommand(resolvedPath), 6000).then(function (ur) {
                 if (ur && ur.stdout) lastHttpStatus = ppWhitelist.parseStatusOutput(ur.stdout);
                 throw err;
             }, function () {
@@ -226,31 +239,57 @@ module.exports = function (ctx) {
             });
         }
 
-        return readStockPromise.then(function (stockText) {
-            var transformed = ppWhitelist.transformWhitelistJson(stockText);
+        return readStockPromise.then(function (stockInfo) {
+            var targetPath = stockInfo && stockInfo.path ? stockInfo.path : '';
+            var stockText = stockInfo && stockInfo.text ? stockInfo.text : '';
+            if (!targetPath || !stockText) {
+                lastHttpStatus = {
+                    available: false,
+                    path: targetPath,
+                    mounted: false,
+                    isStock: false,
+                    ppAllowAllHttpApps: null,
+                    reason: 'not-found'
+                };
+                log('http routing unavailable (not-found) — continuing without bind-mount');
+                return lastHttpStatus;
+            }
+            var transformed = ppWhitelist.tryTransformWhitelistJson(stockText);
+            if (!transformed.supported) {
+                lastHttpStatus = {
+                    available: false,
+                    path: targetPath,
+                    mounted: false,
+                    isStock: false,
+                    ppAllowAllHttpApps: null,
+                    reason: 'unsupported-schema'
+                };
+                log('http routing unavailable (unsupported-schema: ' + transformed.reason + ') — continuing without bind-mount');
+                return lastHttpStatus;
+            }
             if (!transformed.originalAllowHttp) {
-                return execChecked(ppWhitelist.buildStatusCommand(), 4000, 'ppWhitelistStockStatus').then(function (r) {
+                return execChecked(ppWhitelist.buildStatusCommand(targetPath), 4000, 'ppWhitelistStockStatus').then(function (r) {
                     lastHttpStatus = ppWhitelist.parseStatusOutput(r && r.stdout);
-                    log('http routing already false in stock: mounted=' + lastHttpStatus.mounted);
+                    log('http routing already false in stock (' + targetPath + '): mounted=' + lastHttpStatus.mounted);
                     return lastHttpStatus;
                 });
             }
             var stageInput = writeStageTemp('.vab-pp-in-', '.ini', transformed.source);
-            return execChecked(ppWhitelist.buildInstallFromFileCommand(stageInput), 10000, 'ppWhitelistInstall').then(function (res) {
+            return execChecked(ppWhitelist.buildInstallFromFileCommand(stageInput, targetPath), 10000, 'ppWhitelistInstall').then(function (res) {
                 try { if (fs.existsSync(stageInput)) fs.unlinkSync(stageInput); } catch (e) {}
                 return res;
             }, function (err) {
                 try { if (fs.existsSync(stageInput)) fs.unlinkSync(stageInput); } catch (e) {}
                 throw err;
             }).then(function () {
-                return execChecked(ppWhitelist.buildStatusCommand(), 4000, 'ppWhitelistPostStatus');
+                return execChecked(ppWhitelist.buildStatusCommand(targetPath), 4000, 'ppWhitelistPostStatus');
             }).then(function (r) {
                 var st = ppWhitelist.parseStatusOutput(r && r.stdout);
                 if (!st.mounted || st.ppAllowAllHttpApps !== false) {
                     throw new Error('ppWhitelist mount verification failed (mounted=' + st.mounted + ' allowHttp=' + st.ppAllowAllHttpApps + ')');
                 }
                 lastHttpStatus = st;
-                log('http routing on: mounted=' + lastHttpStatus.mounted + ' allowHttp=' + lastHttpStatus.ppAllowAllHttpApps);
+                log('http routing on (' + (st.path || targetPath) + '): mounted=' + lastHttpStatus.mounted + ' allowHttp=' + lastHttpStatus.ppAllowAllHttpApps);
                 return lastHttpStatus;
             });
         }).catch(rollbackHttp);
@@ -372,13 +411,14 @@ module.exports = function (ctx) {
                     lastHelperStatus = st;
                     if (running && st.unitState !== 'active') {
                         watcherRestarted = true;
-                        return helper.startWatcher(next, { parentGraceSec: PARENT_GRACE_SEC });
+                        return helper.startWatcher(next, { parentGraceSec: PARENT_GRACE_SEC, ppWhitelistPath: lastHttpStatus.path || '' });
                     }
                     return helper.writeHelperConfig(next);
                 }).then(function () {
                     var prevWantHttp = Boolean(prev.enabled && prev.routeHttpToMuse);
                     var nextWantHttp = Boolean(next.enabled && next.routeHttpToMuse);
-                    var needsHttpMount = nextWantHttp && !lastHttpStatus.mounted && lastHttpStatus.ppAllowAllHttpApps !== false;
+                    var httpKnownUnavailable = lastHttpStatus.available === false;
+                    var needsHttpMount = nextWantHttp && !httpKnownUnavailable && !lastHttpStatus.mounted && lastHttpStatus.ppAllowAllHttpApps !== false;
                     if (prevWantHttp !== nextWantHttp || watcherRestarted || needsHttpMount || (!nextWantHttp && lastHttpStatus.mounted)) {
                         return syncHttpRouting(nextWantHttp).catch(function (hErr) {
                             if (nextWantHttp) {
@@ -446,7 +486,7 @@ module.exports = function (ctx) {
         var cfg = getConfig();
         var p;
         if (cfg.enabled) {
-            p = helper.startWatcher(cfg, { parentGraceSec: PARENT_GRACE_SEC }).then(function () {
+            p = helper.startWatcher(cfg, { parentGraceSec: PARENT_GRACE_SEC, ppWhitelistPath: lastHttpStatus.path || '' }).then(function () {
                 return syncHttpRouting(Boolean(cfg.routeHttpToMuse));
             });
         } else {
@@ -498,7 +538,7 @@ module.exports = function (ctx) {
                 var needsWatcher = cfg.enabled ? !unitActive : unitActive;
                 var wantHttp = Boolean(cfg.enabled && cfg.routeHttpToMuse);
                 var httpSt = live.httpRouting || lastHttpStatus;
-                var needsHttp = wantHttp ? (!httpSt.mounted && httpSt.ppAllowAllHttpApps !== false) : Boolean(httpSt.mounted);
+                var needsHttp = wantHttp ? (httpSt.available !== false && !httpSt.mounted && httpSt.ppAllowAllHttpApps !== false) : Boolean(httpSt.mounted);
                 var wrtSt = live.wrt || lastWrtStatus;
                 var needsWrt = cfg.wrtDeviceProfile ? !wrtSt.mounted : Boolean(wrtSt.mounted);
                 if (!needsWatcher && !needsHttp && !needsWrt) {
@@ -509,7 +549,7 @@ module.exports = function (ctx) {
                 var step = Promise.resolve();
                 if (needsWatcher) {
                     if (cfg.enabled) {
-                        step = step.then(function () { return helper.startWatcher(cfg, { parentGraceSec: PARENT_GRACE_SEC }); });
+                        step = step.then(function () { return helper.startWatcher(cfg, { parentGraceSec: PARENT_GRACE_SEC, ppWhitelistPath: httpSt.path || '' }); });
                     } else {
                         step = step.then(function () { return helper.stopUnitOnly().catch(function () {}); })
                             .then(function () { return helper.restoreNow().catch(function () {}); });
@@ -705,6 +745,9 @@ module.exports = function (ctx) {
             tvDspGuardEvents: Array.isArray(h.tvDspGuardEvents) ? h.tvDspGuardEvents : [],
             spdifFormat: h.spdifFormat || 'unknown',
             passThrough: h.passThrough || 'unknown',
+            mchPcmOutCh: h.mchPcmOutCh || 'n/a',
+            firmwareProfile: h.firmwareProfile || '',
+            discoveryMode: h.discoveryMode || '',
             httpRouting: lastHttpStatus,
             wrtMounted: Boolean(lastWrtStatus.mounted),
             nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),

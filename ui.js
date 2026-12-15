@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '1.5.0-beta.3').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '1.5.1-beta').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -207,12 +207,13 @@ function renderPage(version) {
         '    var caps=h.capabilities||null;\n' +
         '    var capsEl=$("stCaps");\n' +
         '    if(capsEl){\n' +
+        '      var fwProf=h.firmwareProfile?String(h.firmwareProfile):"";\n' +
         '      if(caps){\n' +
         '        var pm=caps.patchMode||"unknown";\n' +
-        '        capsEl.textContent=(caps.arch||"?")+" · "+pm;\n' +
+        '        capsEl.textContent=(caps.arch||"?")+" · "+pm+(fwProf?(" · "+fwProf):"");\n' +
         '        capsEl.className="chip "+(pm==="tv-dsp-only"?"warn":"ok");\n' +
         '      }else{\n' +
-        '        capsEl.textContent=h.state==="tv-dsp-only"?"tv-dsp-only":"-";\n' +
+        '        capsEl.textContent=h.state==="tv-dsp-only"?"tv-dsp-only":(fwProf||"-");\n' +
         '        capsEl.className="chip"+(h.state==="tv-dsp-only"?" warn":"");\n' +
         '      }\n' +
         '    }\n' +
@@ -223,7 +224,10 @@ function renderPage(version) {
         '    $("stPath").textContent=d.helper?formatPath(h):"-";\n' +
         '    var spFmt=h.spdifFormat&&h.spdifFormat!=="unknown"?h.spdifFormat:"-";\n' +
         '    var pt=h.passThrough&&h.passThrough!=="unknown"?h.passThrough:"-";\n' +
-        '    $("stSpdif").textContent=spFmt==="-"&&pt==="-"?"-":(spFmt+" · Pass-Through: "+pt);\n' +
+        '    var mch=h.mchPcmOutCh&&h.mchPcmOutCh!=="n/a"&&h.mchPcmOutCh!=="unknown"?String(h.mchPcmOutCh):"";\n' +
+        '    var spTxt=spFmt==="-"&&pt==="-"?"-":(spFmt+" · Pass-Through: "+pt);\n' +
+        '    if(mch){spTxt=(spTxt==="-"?"":(spTxt+" · "))+"MCH PCM: "+mch;}\n' +
+        '    $("stSpdif").textContent=spTxt;\n' +
         '    var gs=h.tvDspGuardState||(c.enabled===false?"off":(lastSoundMode==="original"?"bypass":(c.tvDspGuardMode==="off"?"off":"standby")));\n' +
         '    var gChip=$("stGuard");\n' +
         '    var gParts=[gs];\n' +
@@ -265,6 +269,7 @@ function renderPage(version) {
         '    var hr=d.httpRouting||{};\n' +
         '    var httpTxt="-";\n' +
         '    if(hr.mounted){httpTxt=hr.ppAllowAllHttpApps===false?"muse-server (RAM bind)":"Mounted (allowHttp="+String(hr.ppAllowAllHttpApps)+")";}\n' +
+        '    else if(hr.available===false){httpTxt="Unavailable ("+(hr.reason||"not-found")+")";}\n' +
         '    else if(hr.ppAllowAllHttpApps===false){httpTxt="muse-server (Stock)";}\n' +
         '    else if(hr.ppAllowAllHttpApps===true){httpTxt="PlusPlayer (Stock)";}\n' +
         '    $("stHttp").textContent=httpTxt;\n' +

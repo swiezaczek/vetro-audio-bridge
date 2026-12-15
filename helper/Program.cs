@@ -25,6 +25,8 @@ public static class Program
                 return RunRestoreOnly();
             case "--verify-stock":
                 return RunVerifyStock();
+            case "--discover-check":
+                return RunDiscoverCheck(args);
             case "--bench-native":
                 return RunBenchNative(args);
             case "--watch":
@@ -62,12 +64,13 @@ public static class Program
             "Entire trampoline + HDR + CodeProbe must fit in single 4 KiB page");
         Assert(Trampoline.OFF_SW_CHANNELS_RW == 0x14c430 && Trampoline.OFF_SW_CHANNELS_RW + 4u <= 0x14c76c, "swCh cell must sit in shdr tail (0x14c430..0x14c76c) before dl-minimal-malloc");
         Assert(Trampoline.OFF_MMPCM_CAVE == 0xba0c, "OFF_MMPCM_CAVE");
+        Assert(Trampoline.MmpcmCave.Length == 76, $"MmpcmCave must be tightened to 76 B, got {Trampoline.MmpcmCave.Length}");
         Assert(Trampoline.OFF_MMPCM_CAVE + (uint)Trampoline.MmpcmCave.Length <= Trampoline.OFF_MMPCM_CAVE_END,
             "MmpcmCave must fit strictly inside 0xba0c..0xbdc4");
 
-        // 2. Verify all 27 code patches have matching Expected/Replacement lengths & safe ordering
+        // 2. Verify all 37 S90C reference code patches have matching Expected/Replacement lengths & safe ordering
         var patches = Trampoline.BuildCodePatches();
-        Assert(patches.Count == 36, $"Expected 36 patches, got {patches.Count}");
+        Assert(patches.Count == 37, $"Expected 37 patches, got {patches.Count}");
         var labels = new HashSet<string>();
         int idxInfoCap = -1, idxCountCap = -1;
         for (int i = 0; i < patches.Count; i++)
@@ -1315,6 +1318,7 @@ public static class Program
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse 3d sound enable") == AlsaWakeKind.Dsp, "Classify dnse 3d sound enable as Dsp");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse ai sound") == AlsaWakeKind.Dsp, "Classify dnse ai sound as Dsp");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("dnse scene info") == AlsaWakeKind.Telemetry, "Classify dnse scene info as Telemetry");
+        Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("mch pcm output channel") == AlsaWakeKind.Telemetry, "Classify mch pcm output channel as Telemetry");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("master playback volume") == AlsaWakeKind.None, "Unmonitored volume control returns None");
         Assert(NativeAlsa.AlsaEventMonitor.ClassifyControl("") == AlsaWakeKind.None && NativeAlsa.AlsaEventMonitor.ClassifyControl(null) == AlsaWakeKind.None, "Empty/null control returns None");
 
@@ -1507,34 +1511,168 @@ public static class Program
         var capTest = new DeviceCapabilities { CgroupMemoryLimitBytes = 300L * 1024 * 1024 };
         Assert(capTest.ComputeSafeRingBufferBytes(64 * 1024 * 1024) == 32 * 1024 * 1024, "300 MiB cgroup must cap 64 MiB ring buffer to 32 MiB");
 
-        // 7. System.Text.Json 3.1 mutable DTO round-trip (#73)
+        // 7. System.Text.Json 3.1 mutable DTO round-trip (#73) + extended AppliedPlan fields
         var samplePlan = new MusePatcher.AppliedPlan
         {
             Pid = 1234,
             StartTime = 5678,
             PatchMode = "breakthrough-b",
+            FirmwareId = "s95h-tizen9",
+            DiscoveryMode = "verified-baseline",
+            RegionAddress = 0x701393e0UL,
+            RegionLength = Trampoline.REGION_LEN,
+            ProbeOffsetInRegion = (int)SemanticPatcher.REL_PROBE_CODE,
+            HdrAddress = 0x701395a0UL,
+            SwChAddress = 0x7014c430UL,
+            SwChOriginalHex = "04D50100",
+            MmpcmCaveAddress = 0x7100bd78UL,
+            MmpcmCaveLength = 76,
             Entries = new List<MusePatcher.AppliedPatchEntry>
             {
                 new MusePatcher.AppliedPatchEntry { Label = "test", Address = 0x1000UL, OriginalHex = "AABBCCDD" }
             }
         };
         var roundTrip = JsonSerializer.Deserialize<MusePatcher.AppliedPlan>(JsonSerializer.Serialize(samplePlan));
-        Assert(roundTrip != null && roundTrip.Pid == 1234 && roundTrip.Entries.Count == 1 && roundTrip.Entries[0].OriginalHex == "AABBCCDD", "AppliedPlan JSON 3.1 round-trip failed");
+        Assert(roundTrip != null && roundTrip.Pid == 1234 && roundTrip.FirmwareId == "s95h-tizen9" &&
+            roundTrip.RegionAddress == 0x701393e0UL && roundTrip.MmpcmCaveLength == 76 &&
+            roundTrip.SwChOriginalHex == "04D50100" && roundTrip.Entries.Count == 1 && roundTrip.Entries[0].OriginalHex == "AABBCCDD",
+            "AppliedPlan JSON 3.1 round-trip failed");
+
+        // 8. SemanticPatcher Thumb-2 encoder/decoder round-trip checks (S90C + S95H verified instruction encodings)
+        Assert(Compat.ToHexString(SemanticPatcher.EncodeB16(0x083d5cu, 0x083ceeu)) == "C7E7", "EncodeB16 mmf_check_caps");
+        Assert(Compat.ToHexString(SemanticPatcher.EncodeBW(0x041318u, 0x0420d8u)) == "00F0DEBE", "EncodeBW ff_truehd S95H");
+        Assert(Compat.ToHexString(SemanticPatcher.EncodeBL(0x0c6766u, 0x1393e0u)) == "72F03BFE", "EncodeBL mmf_hook_3b S95H");
+        Assert(Compat.ToHexString(SemanticPatcher.EncodeBLX(0x0b85a4u, 0x022888u)) == "6AF770E9", "EncodeBLX autoplug strstr S95H");
+        Assert(Compat.ToHexString(SemanticPatcher.EncodeBccW(0x1394e0u, 0x0c697au, 0u)) == "0DF44B8A", "EncodeBccW EQ Code3A S95H");
+        Assert(Compat.ToHexString(SemanticPatcher.EncodeBccW(0x1394eau, 0x0c5fc2u, 1u)) == "4CF46A8D", "EncodeBccW NE Code3A S95H");
+        Assert(Compat.ToHexString(SemanticPatcher.EncodeLdrSp16(0u, 0x1cu)) == "0798", "EncodeLdrSp16 S90C [sp,#0x1c]");
+        Assert(Compat.ToHexString(SemanticPatcher.EncodeLdrSp16(0u, 0x24u)) == "0998", "EncodeLdrSp16 S95H [sp,#0x24]");
+        byte[] encBcc = SemanticPatcher.EncodeBccW(0x1394e0u, 0x0c697au, 0u);
+        Assert(SemanticPatcher.TryDecodeBccW(encBcc, 0u, 0x1394e0u, out uint decCond, out uint decTgt) && decCond == 0u && decTgt == 0x0c697au, "DecodeBccW round-trip");
+        byte[] encBlx = SemanticPatcher.EncodeBLX(0x0b85a4u, 0x022888u);
+        Assert(SemanticPatcher.TryDecodeBLX(encBlx, 0u, 0x0b85a4u, out uint decBlx) && decBlx == 0x022888u, "DecodeBLX round-trip");
+
+        // 9. Read-only 'mch pcm output channel' telemetry parsing & fingerprint isolation (never triggers DSP reload)
+        var parsedMch6 = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 2\nEARC|  : values=on\nMCHPCM|; Item #0 '6CH_OUTPUT'; Item #1 '8CH_OUTPUT';  : values=0");
+        var parsedMch8 = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 2\nEARC|  : values=on\nMCHPCM|; Item #0 '6CH_OUTPUT'; Item #1 '8CH_OUTPUT';  : values=1");
+        var parsedMchAbsent = OutputDetector.Parse("SPK|file/private/sound/feature/SpeakerSelection, value = 2\nEARC|  : values=on");
+        Assert(parsedMch6.MchPcmOutCh == "6CH_OUTPUT", $"Expected 6CH_OUTPUT, got {parsedMch6.MchPcmOutCh}");
+        Assert(parsedMch8.MchPcmOutCh == "8CH_OUTPUT", $"Expected 8CH_OUTPUT, got {parsedMch8.MchPcmOutCh}");
+        Assert(parsedMchAbsent.MchPcmOutCh == "n/a", $"Expected n/a when absent, got {parsedMchAbsent.MchPcmOutCh}");
+        Assert(parsedMch6.Fingerprint() == parsedMch8.Fingerprint(), "MchPcmOutCh must be excluded from Fingerprint() so it never triggers DSP reloads");
+        Assert(parsedMch6.TelemetryFingerprint() != parsedMch8.TelemetryFingerprint(), "MchPcmOutCh must be included in TelemetryFingerprint()");
+
+        // 10. SemanticPatcher fail-closed on malformed buffers & multi-PT_LOAD (r-xp + separate r--p .rodata + tail cave length check)
+        var badBufPlan = SemanticPatcher.DiscoverFromBuffers("a", new byte[16], "00", "b", new byte[16], "00", "c", new byte[16], "00");
+        Assert(!badBufPlan.Ok && badBufPlan.Error.StartsWith("semantic-mismatch:", StringComparison.Ordinal), "Malformed ELF buffers must fail closed");
+        var sepCodeMaps = ElfInspector.ParseProcMaps(
+            "70000000-70010000 r-xp 00000000 fd:00 1 /usr/lib/libmmfplayer.so.0.0.0\n" +
+            "70020000-70030000 r--p 00010000 fd:00 1 /usr/lib/libmmfplayer.so.0.0.0\n" +
+            "70030000-70032000 rw-p 00020000 fd:00 1 /usr/lib/libmmfplayer.so.0.0.0\n");
+        var sepCodeSegs = new List<ElfSegmentInfo>
+        {
+            new ElfSegmentInfo { Flags = 5u, Offset = 0x0u, VAddr = 0x0u, FileSz = 0xf200u, MemSz = 0xf200u },
+            new ElfSegmentInfo { Flags = 4u, Offset = 0x10000u, VAddr = 0x20000u, FileSz = 0x8000u, MemSz = 0x8000u },
+            new ElfSegmentInfo { Flags = 6u, Offset = 0x20000u, VAddr = 0x30000u, FileSz = 0x1000u, MemSz = 0x1200u }
+        };
+        Assert(SemanticPatcher.TryMapFileOffsetToRuntimeAddr(sepCodeMaps, "libmmfplayer.so", sepCodeSegs, 0x10300u, out uint roAddr, 2u) && roAddr == 0x70020300u,
+            "Multi-PT_LOAD separate r--p (.rodata mmf_s24le) must map into r--p VMA");
+        Assert(SemanticPatcher.TryMapFileOffsetToRuntimeAddr(sepCodeMaps, "libmmfplayer.so", sepCodeSegs, 0xf300u, out uint caveAddr, 0x900u) && caveAddr == 0x7000f300u,
+            "Tail r-xp cave inside mapped page must resolve");
+        Assert(!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(sepCodeMaps, "libmmfplayer.so", sepCodeSegs, 0xf800u, out _, 0x900u),
+            "Tail r-xp cave overflowing VMA end must fail closed");
+        // Missing r--p VMA must NOT falsely fall back into r-xp VMA
+        var rxOnlyMaps = ElfInspector.ParseProcMaps("70000000-70020000 r-xp 00000000 fd:00 1 /usr/lib/libmmfplayer.so.0.0.0\n");
+        Assert(!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(rxOnlyMaps, "libmmfplayer.so", sepCodeSegs, 0x10300u, out _, 2u),
+            "Missing r--p VMA for .rodata offset must fail closed instead of falling back to r-xp");
+
+        // Full RELRO split PT_LOAD[rw] (exact S90C/S95H /proc/maps layout: r--p @ 0x139000 + rw-p @ 0x13c000)
+        var relroMaps = ElfInspector.ParseProcMaps(
+            "adf99000-ae0d3000 r-xp 00000000 b3:19 81241 /usr/lib/libmmfplayer.so.0.0.0\n" +
+            "ae0d3000-ae0e2000 ---p 0013a000 b3:19 81241 /usr/lib/libmmfplayer.so.0.0.0\n" +
+            "ae0e2000-ae0e5000 r--p 00139000 b3:19 81241 /usr/lib/libmmfplayer.so.0.0.0\n" +
+            "ae0e5000-ae0e6000 rw-p 0013c000 b3:19 81241 /usr/lib/libmmfplayer.so.0.0.0\n");
+        var relroSegs = new List<ElfSegmentInfo>
+        {
+            new ElfSegmentInfo { Flags = 5u, Offset = 0x0u, VAddr = 0x0u, FileSz = 0x1393dcu, MemSz = 0x1393dcu },
+            new ElfSegmentInfo { Flags = 6u, Offset = 0x139da8u, VAddr = 0x149da8u, FileSz = 0x2478u, MemSz = 0x2688u }
+        };
+        Assert(SemanticPatcher.TryMapRwVAddrToRuntimeAddr(relroMaps, "libmmfplayer.so", relroSegs, 0x14c430u, 4u, out uint relroSwCh) && relroSwCh == 0xae0e5430u,
+            $"Full RELRO split PT_LOAD[rw] must map swCh vaddr 0x14c430 -> 0xae0e5430 (got 0x{relroSwCh:x})");
 
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             ok = true,
             selfTest = "PASS",
-            version = "1.5.0-beta.3",
+            version = "1.5.1-beta",
             patches = patches.Count,
             regionBytes = Trampoline.REGION_LEN,
             hdrBytes = Trampoline.HDR_LEN,
+            mmpcmCaveBytes = Trampoline.MmpcmCave.Length,
             singlePageHdr = true,
             tier1LiveProbe = true,
             breakthroughB = true,
-            option2a = true
+            option2a = true,
+            semanticDiscovery = true
         }, JsonOpts));
         return 0;
+    }
+
+    private static int RunDiscoverCheck(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine("Usage: --discover-check <libmmfplayer.so> <libgstffmpeg.so> <libgstmmpcmsink.so>");
+            return 2;
+        }
+        var plan = SemanticPatcher.DiscoverFromFiles(args[1], args[2], args[3]);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok = plan.Ok,
+            error = plan.Error,
+            firmwareId = plan.FirmwareId,
+            discoveryMode = plan.DiscoveryMode,
+            mmfSha256 = plan.MmfSha256,
+            ffSha256 = plan.FfSha256,
+            mmpcmSha256 = plan.MmpcmSha256,
+            regionStart = $"0x{plan.RegionStart:x}",
+            hdrOffset = $"0x{plan.HdrOffset:x}",
+            probeOffset = $"0x{plan.ProbeOffset:x}",
+            regionLength = plan.RegionLength,
+            swChannelsVaddr = $"0x{plan.SwChannelsVaddr:x}",
+            swChannelsDiskOffset = $"0x{plan.SwChannelsDiskOffset:x}",
+            swChannelsStockHex = Compat.ToHexStringLower(plan.SwChannelsStockBytes),
+            swChannelsStackOffset = $"0x{plan.SwChannelsStackOffset:x}",
+            mmpcmCaveOffset = $"0x{plan.MmpcmCaveOffset:x}",
+            mmpcmCaveLength = plan.MmpcmCaveBytes.Length,
+            mmpcmCaveHex = Compat.ToHexStringLower(plan.MmpcmCaveBytes),
+            mmpcmMaxLatenessCount = plan.MmpcmMaxLatenessCount,
+            degradedOptional = plan.DegradedOptional,
+            patchCount = plan.AllPatches.Count,
+            trampolines = plan.Ok ? new
+            {
+                code3B = Compat.ToHexStringLower(plan.Code3B),
+                codeAutoplugAc3 = Compat.ToHexStringLower(plan.CodeAutoplugAc3),
+                code3A = Compat.ToHexStringLower(plan.Code3A),
+                codeWaitMmpcm = Compat.ToHexStringLower(plan.CodeWaitMmpcm),
+                codeIni = Compat.ToHexStringLower(plan.CodeIni),
+                codeTrackCap = Compat.ToHexStringLower(plan.CodeTrackCap),
+                codeTrackInfoCap = Compat.ToHexStringLower(plan.CodeTrackInfoCap),
+                codeSetArgDup = Compat.ToHexStringLower(plan.CodeSetArgDup),
+                code3BHelper = Compat.ToHexStringLower(plan.Code3BHelper),
+                attachProbe = Compat.ToHexStringLower(plan.AttachProbe),
+                codeProbe = Compat.ToHexStringLower(plan.CodeProbe)
+            } : null,
+            patches = plan.AllPatches.Select(p => new
+            {
+                label = p.Label,
+                targetLib = p.TargetLib,
+                fileOffset = $"0x{p.FileOffset:x}",
+                expectedHex = Compat.ToHexStringLower(p.Expected),
+                replacementHex = Compat.ToHexStringLower(p.Replacement)
+            }).ToArray()
+        }, JsonOpts));
+        return plan.Ok ? 0 : 1;
     }
 
     private static int RunRestoreOnly()
@@ -1557,9 +1695,9 @@ public static class Program
     private static int RunVerifyStock()
     {
         int pid = MusePatcher.FindMuseServerPid();
-        var fw = MusePatcher.VerifyFirmwareDiskBaselines();
+        var fw = MusePatcher.VerifyFirmwareDiskBaselines(pid);
         var entries = pid > 1 ? MusePatcher.VerifyStockRxp(pid) : new List<RxpVerifyEntry>();
-        bool hasMmf = entries.Any(e => e.Library == Trampoline.LIB_MMF);
+        bool hasMmf = entries.Any(e => e.Library.Contains("libmmfplayer.so", StringComparison.Ordinal));
         bool allMatch = pid <= 1 || (hasMmf && entries.All(e => e.Match));
         Console.WriteLine(JsonSerializer.Serialize(new
         {
@@ -1702,6 +1840,7 @@ public static class Program
             dec0Locked = outputWarm.Dec0Locked,
             dec0Codec = outputWarm.Dec0Codec,
             spdifFormat = outputWarm.SpdifFormat,
+            mchPcmOutCh = outputWarm.MchPcmOutCh,
             dnseScene = outputWarm.DnseScene,
             dnse3dOn = outputWarm.Dnse3dOn,
             alsaAutoVol = outputWarm.AlsaAutoVol,
@@ -1773,8 +1912,10 @@ public static class Program
         object stateLock = new();
         int patchedPid = 0;
         long patchedMuseStart = -1;
-        uint mmfBase = 0, hdrAddr = 0;
+        uint mmfBase = 0, hdrAddr = 0, swChAddr = 0;
         MuseSymbols? syms = null;
+        string firmwareProfile = "";
+        string discoveryMode = "";
         string lastCfgRaw = "";
         DspConfig cfg = LoadConfig(configPath, ref lastCfgRaw);
         string lastCfgFp = "";
@@ -1816,7 +1957,7 @@ public static class Program
         EffectiveDspPlan? cachedPlan = null;
 
         static string NonSceneTelemetryFingerprint(AudioOutputState o) =>
-            $"{o.Fingerprint()}|{o.SpdifFormat}|{o.PassThrough}|{o.MainOutSource}|{o.Dec0Locked}|{o.Dec0Codec}|{o.AtmosPresent}|{o.Dec0Channels}|{o.MainOutMuted}|{o.Dnse3dOn}|{o.DnseAiSound}|{o.AlsaAutoVol}|{o.AlsaSoundMode}";
+            $"{o.Fingerprint()}|{o.SpdifFormat}|{o.PassThrough}|{o.MainOutSource}|{o.Dec0Locked}|{o.Dec0Codec}|{o.AtmosPresent}|{o.Dec0Channels}|{o.MainOutMuted}|{o.Dnse3dOn}|{o.DnseAiSound}|{o.AlsaAutoVol}|{o.AlsaSoundMode}|{o.MchPcmOutCh}";
 
         EffectiveDspPlan GetCachedPlan(DspConfig c, AudioOutputState o)
         {
@@ -1849,6 +1990,7 @@ public static class Program
                     speakerSelection = output.SpeakerSelection,
                     spdifFormat = output.SpdifFormat,
                     passThrough = output.PassThrough,
+                    mchPcmOutCh = output.MchPcmOutCh,
                     mainOutSource = output.MainOutSource,
                     dec0Locked = output.Dec0Locked,
                     dec0Codec = output.Dec0Codec,
@@ -1891,6 +2033,8 @@ public static class Program
                     effectiveForceSwEac3 = plan.ForceSwEac3,
                     configFingerprint = cfg.Fingerprint().ToLowerInvariant(),
                     liveDspSupported = deviceCaps == null || deviceCaps.PatchMode != "tv-dsp-only",
+                    firmwareProfile,
+                    discoveryMode,
                     capabilities = deviceCaps,
                     fingerprint = deviceCaps?.Fingerprint,
                     message = lastMsg,
@@ -1968,7 +2112,7 @@ public static class Program
             cfgWatcher = null;
         }
 
-        using var openMonitor = new MusePatcher.FileOpenMonitor(Trampoline.LIB_MMPCM);
+        using var openMonitor = new MusePatcher.FileOpenMonitor(MusePatcher.ResolveLibraryPaths().MmpcmPath);
         var mmpcmThread = new Thread(() =>
         {
             int lastFallbackPid = 0;
@@ -1982,7 +2126,7 @@ public static class Program
                 {
                     targetPid = patchedPid;
                     curHdrAddr = hdrAddr;
-                    shouldWatch = targetPid > 1 && cfg.Enabled && !mmpcmPatched && !otaBlocked;
+                    shouldWatch = targetPid > 1 && corePatched && cfg.Enabled && !mmpcmPatched && !otaBlocked;
                 }
                 if (!shouldWatch)
                 {
@@ -2011,23 +2155,39 @@ public static class Program
                 {
                     lock (stateLock)
                     {
-                        if (patchedPid != targetPid || !cfg.Enabled || mmpcmPatched || otaBlocked) break;
+                        if (patchedPid != targetPid || !corePatched || !cfg.Enabled || mmpcmPatched || otaBlocked) break;
                         curHdrAddr = hdrAddr;
                     }
                     var mr = MusePatcher.ApplyMmpcmIfMapped(targetPid, curHdrAddr);
                     if (mr.Mapped)
                     {
+                        bool needRollbackCore = false;
                         lock (stateLock)
                         {
-                            if (patchedPid == targetPid && cfg.Enabled && !mmpcmPatched && !otaBlocked)
+                            if (patchedPid == targetPid && corePatched && cfg.Enabled && !mmpcmPatched && !otaBlocked)
                             {
                                 if (mr.OtaBlocked)
                                 {
                                     otaBlocked = true;
-                                    state = "ota-blocked";
+                                    corePatched = false;
+                                    mmpcmPatched = false;
+                                    mmfBase = 0;
+                                    hdrAddr = 0;
+                                    swChAddr = 0;
+                                    syms = null;
+                                    state = "tv-dsp-only";
+                                    if (deviceCaps != null)
+                                    {
+                                        deviceCaps.PatchMode = "tv-dsp-only";
+                                        deviceCaps.FailClosedReason = mr.Message;
+                                        deviceCaps.CoreUnlock = false;
+                                        deviceCaps.LiveDspTier1 = false;
+                                        deviceCaps.MmpcmS24Align = false;
+                                        deviceCaps.TrackCap32 = false;
+                                    }
                                     lastMsg = mr.Message;
-                                    Console.Error.WriteLine($"[audio-bridge] mmpcm patch refused pid={targetPid}: {lastMsg}");
-                                    WriteStatusUnlocked();
+                                    needRollbackCore = true;
+                                    Console.Error.WriteLine($"[audio-bridge] mmpcm patch refused pid={targetPid}: {lastMsg} — rolling back core patches to tv-dsp-only");
                                 }
                                 else if (mr.Ok)
                                 {
@@ -2043,6 +2203,11 @@ public static class Program
                                     WriteStatusUnlocked();
                                 }
                             }
+                        }
+                        if (needRollbackCore)
+                        {
+                            try { MusePatcher.RestoreToStock(targetPid); } catch { }
+                            WriteStatus();
                         }
                         break;
                     }
@@ -2198,8 +2363,9 @@ public static class Program
 
                 var plan = GetCachedPlan(cfgSnap, outSnap);
                 AlsaWakeKind rawAlsaWake = (AlsaWakeKind)Interlocked.Exchange(ref alsaWakeMask, 0);
-                // Suppress noisy dnse scene info telemetry wakes during steady-state AI=1 playback (no 3D collision risk)
-                bool allowTelemetryWake = !(outSnap.DnseScene > 0 && outSnap.Dnse3dOn != true);
+                // Suppress noisy dnse scene info telemetry wakes on standalone TV speakers during steady-state AI=1 playback;
+                // never suppress telemetry wakes on eARC/external outputs so live 'mch pcm output channel' updates surface promptly.
+                bool allowTelemetryWake = !(outSnap.IsStandaloneTvSpeakers && outSnap.DnseScene > 0 && outSnap.Dnse3dOn != true);
                 AlsaWakeDecision alsaDecision = alsaCoalescer.Evaluate(rawAlsaWake, tickNowUtc, allowTelemetryWake);
 
                 // Fast O(1) SRC/LOCK/SPK checks run BEFORE sink probe so stream transitions trigger immediate full sink scan.
@@ -2327,9 +2493,9 @@ public static class Program
 
                 // Read live SW input channels from writable rw-p scratch cell while mmpcmsink is open (cleared when closed).
                 // Throttle retries when null (>= 2 s) and steady-state refreshes (>= 5 s) to avoid hammering /proc/<musePid>/mem mmap_lock!
-                uint curMmfBase;
-                lock (stateLock) curMmfBase = mmfBase;
-                if (!sinkSnap.MmpcmOpen || curMusePid <= 1 || curMmfBase == 0)
+                uint curMmfBase, curSwChAddr;
+                lock (stateLock) { curMmfBase = mmfBase; curSwChAddr = swChAddr; }
+                if (!sinkSnap.MmpcmOpen || curMusePid <= 1 || (curMmfBase == 0 && curSwChAddr == 0))
                 {
                     cachedSwCh = null;
                 }
@@ -2338,7 +2504,7 @@ public static class Program
                          (cachedSwCh.HasValue && (tickNowUtc - lastSwChReadUtc).TotalMilliseconds >= 5000))
                 {
                     lastSwChReadUtc = tickNowUtc;
-                    cachedSwCh = MusePatcher.ReadSwChannels(curMusePid, curMmfBase);
+                    cachedSwCh = MusePatcher.ReadSwChannels(curMusePid, curMmfBase, curSwChAddr);
                 }
                 int? curSwCh = cachedSwCh;
 
@@ -2424,18 +2590,22 @@ public static class Program
                     waitingMmfPid = 0;
                     waitingMmfStart = -1;
                     bool needBypass;
+                    bool needRestore;
                     lock (stateLock)
                     {
                         needBypass = patchedPid != 0 || state != "bypassed-stock" || guardChanged || telChanged || cfgChanged;
+                        needRestore = corePatched || MusePatcher.HasAppliedPlanForPid(curMusePid);
                     }
                     if (needBypass)
                     {
-                        var rr = MusePatcher.RestoreToStock(curMusePid);
+                        PatchRestoreResult? rr = needRestore ? MusePatcher.RestoreToStock(curMusePid) : null;
                         lock (stateLock)
                         {
-                            patchedPid = 0; patchedMuseStart = -1; mmfBase = 0; hdrAddr = 0; syms = null; mmpcmPatched = false; corePatched = false;
+                            patchedPid = 0; patchedMuseStart = -1; mmfBase = 0; hdrAddr = 0; swChAddr = 0; syms = null; mmpcmPatched = false; corePatched = false; otaBlocked = false;
                             state = "bypassed-stock";
-                            lastMsg = rr.Ok ? "disabled-by-config (" + rr.Message + ")" : rr.Message;
+                            lastMsg = rr == null
+                                ? "disabled-by-config"
+                                : (rr.Ok ? "disabled-by-config (" + rr.Message + ")" : rr.Message);
                             WriteStatusUnlocked();
                         }
                     }
@@ -2514,11 +2684,14 @@ public static class Program
                             if (wasPreviouslyPatched) reapplyCount++;
                             patchedPid = curMusePid;
                             patchedMuseStart = curMuseStart;
+                            swChAddr = ar.SwChRuntimeAddr;
+                            firmwareProfile = ar.FirmwareId;
+                            discoveryMode = ar.DiscoveryMode;
                             corePatched = true;
                             mmpcmPatched = ar.MmpcmPatched;
                             otaBlocked = false;
                             state = "active";
-                            lastMsg = $"{ar.Message} (patches={ar.AppliedCount}, mmpcm={mmpcmPatched}, dsp={plan.Reason})";
+                            lastMsg = $"{ar.Message} (fw={ar.FirmwareId}, patches={ar.AppliedCount}, mmpcm={mmpcmPatched}, dsp={plan.Reason})";
                             lastCfgFp = cfgSnap.Fingerprint();
                             lastOutFp = outSnap.Fingerprint();
                             lastTelFp = outSnap.TelemetryFingerprint();
@@ -2559,16 +2732,35 @@ public static class Program
                         lock (stateLock)
                         {
                             otaBlocked = ar.OtaBlocked;
-                            state = ar.OtaBlocked ? "ota-blocked" : "error";
+                            if (ar.OtaBlocked)
+                            {
+                                // Fail-closed into safe tv-dsp-only without spin-retrying (zero /proc/pid/mem writes)
+                                patchedPid = curMusePid;
+                                patchedMuseStart = curMuseStart;
+                                corePatched = false;
+                                mmpcmPatched = false;
+                                state = "tv-dsp-only";
+                                if (deviceCaps != null)
+                                {
+                                    deviceCaps.PatchMode = "tv-dsp-only";
+                                    deviceCaps.FailClosedReason = ar.Message;
+                                    deviceCaps.CoreUnlock = false;
+                                    deviceCaps.LiveDspTier1 = false;
+                                    deviceCaps.MmpcmS24Align = false;
+                                    deviceCaps.TrackCap32 = false;
+                                }
+                                lastCfgFp = cfgSnap.Fingerprint();
+                                lastOutFp = outSnap.Fingerprint();
+                                lastTelFp = outSnap.TelemetryFingerprint();
+                                lastNonSceneTelFp = NonSceneTelemetryFingerprint(outSnap);
+                            }
+                            else
+                            {
+                                state = "error";
+                            }
                             lastMsg = ar.Message;
                             Console.Error.WriteLine($"[audio-bridge] patch refused/failed pid={curMusePid}: {lastMsg}");
                             WriteStatusUnlocked();
-                        }
-                        if (ar.OtaBlocked)
-                        {
-                            // Fail-closed: do not spin-retry an OTA-mismatched binary
-                            WaitMs(5000, stopCts.Token);
-                            continue;
                         }
                     }
                     }

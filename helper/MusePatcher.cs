@@ -12,7 +12,10 @@ public sealed record PatchApplyResult(
     int AppliedCount,
     bool AlreadyPatched,
     bool MmpcmPatched,
-    string Message);
+    string Message,
+    string FirmwareId = "",
+    string DiscoveryMode = "",
+    uint SwChRuntimeAddr = 0);
 
 public sealed record PatchMmpcmResult(
     bool Ok,
@@ -185,7 +188,7 @@ public static unsafe class MusePatcher
                 try
                 {
                     string comm = File.ReadAllText(Path.Combine(dir, "comm")).Trim();
-                    if (comm == "muse-server") return pid;
+                    if (comm == "muse-server" && !IsProcessState(pid, 'Z')) return pid;
                 }
                 catch { }
             }
@@ -281,15 +284,16 @@ public static unsafe class MusePatcher
         return null;
     }
 
-    public static int? ReadSwChannels(int musePid, uint mmfBase)
+    public static int? ReadSwChannels(int musePid, uint mmfBase, uint swChRuntimeAddr = 0)
     {
-        if (!Compat.IsLinux() || musePid <= 1 || mmfBase == 0) return null;
-        int fd = open($"/proc/{musePid}/mem", O_RDONLY);
+        if (!Compat.IsLinux() || musePid <= 1 || (mmfBase == 0 && swChRuntimeAddr == 0)) return null;
+        int fd = open($"/proc/{musePid}/mem", O_RDONLY | O_CLOEXEC);
         if (fd < 0) return null;
         try
         {
+            uint targetAddr = swChRuntimeAddr != 0 ? swChRuntimeAddr : (mmfBase + Trampoline.OFF_SW_CHANNELS_RW);
             byte[] buf = new byte[4];
-            if (!ReadMem(fd, mmfBase + Trampoline.OFF_SW_CHANNELS_RW, buf)) return null;
+            if (!ReadMem(fd, targetAddr, buf)) return null;
             uint ch = BitConverter.ToUInt32(buf, 0);
             return (ch >= 1 && ch <= 16) ? (int)ch : null;
         }
@@ -310,33 +314,51 @@ public static unsafe class MusePatcher
         return Compat.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
     }
 
-    public static (bool Ok, string Detail) VerifyFirmwareDiskBaselines()
+    internal static (string MmfPath, string FfPath, string MmpcmPath) ResolveLibraryPaths(IReadOnlyList<ProcVma>? maps = null)
     {
-        var checks = new (string Path, string Expected)[]
+        string? mmf = maps?.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, "libmmfplayer.so") && m.IsExec)?.Path;
+        string? ff = maps?.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, "libgstffmpeg.so") && m.IsExec)?.Path;
+        string? mmpcm = maps?.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so") && m.IsExec)?.Path;
+
+        if (string.IsNullOrEmpty(mmf))
         {
-            (Trampoline.LIB_MMF,   Trampoline.EXPECTED_MMF_FILE_SHA256),
-            (Trampoline.LIB_FF,    Trampoline.EXPECTED_FF_FILE_SHA256),
-            (Trampoline.LIB_MMPCM, Trampoline.EXPECTED_MMPCM_FILE_SHA256),
-        };
-        foreach (var (path, expected) in checks)
-        {
-            if (!File.Exists(path))
-                return (false, $"missing:{path}");
-            string actual = Sha256File(path);
-            if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
-                return (false, $"ota-mismatch:{Path.GetFileName(path)} got={actual.Substring(0, 12)} exp={expected.Substring(0, 12)}");
+            string[] cands = { Trampoline.LIB_MMF, "/usr/lib/libmmfplayer.so.0", "/usr/lib64/libmmfplayer.so.0.0.0", "/usr/lib64/libmmfplayer.so.0" };
+            mmf = cands.FirstOrDefault(File.Exists) ?? Trampoline.LIB_MMF;
         }
-        return (true, "verified");
+        if (string.IsNullOrEmpty(ff))
+        {
+            string[] cands = { Trampoline.LIB_FF, "/usr/lib64/gstreamer-1.0/libgstffmpeg.so" };
+            ff = cands.FirstOrDefault(File.Exists) ?? Trampoline.LIB_FF;
+        }
+        if (string.IsNullOrEmpty(mmpcm))
+        {
+            string[] cands = { Trampoline.LIB_MMPCM, "/usr/lib64/gstreamer-1.0/libgstmmpcmsink.so" };
+            mmpcm = cands.FirstOrDefault(File.Exists) ?? Trampoline.LIB_MMPCM;
+        }
+        return (mmf, ff, mmpcm);
     }
 
-    public static (bool Ok, string Detail) VerifyMmpcmDiskBaseline()
+    internal static ResolvedFirmwarePlan DiscoverFirmwareForProcess(int musePid = 0, IReadOnlyList<ProcVma>? maps = null)
     {
-        if (!File.Exists(Trampoline.LIB_MMPCM))
-            return (false, $"missing:{Trampoline.LIB_MMPCM}");
-        string actual = Sha256File(Trampoline.LIB_MMPCM);
-        if (!string.Equals(actual, Trampoline.EXPECTED_MMPCM_FILE_SHA256, StringComparison.OrdinalIgnoreCase))
-            return (false, $"ota-mismatch:libgstmmpcmsink.so got={actual.Substring(0, 12)} exp={Trampoline.EXPECTED_MMPCM_FILE_SHA256.Substring(0, 12)}");
-        return (true, "verified");
+        var effectiveMaps = maps ?? (musePid > 1 ? ElfInspector.ReadProcMaps(musePid) : null);
+        var (mmfPath, ffPath, mmpcmPath) = ResolveLibraryPaths(effectiveMaps);
+        return SemanticPatcher.DiscoverCached(mmfPath, ffPath, mmpcmPath);
+    }
+
+    public static (bool Ok, string Detail) VerifyFirmwareDiskBaselines(int musePid = 0)
+    {
+        var plan = DiscoverFirmwareForProcess(musePid);
+        if (!plan.Ok)
+            return (false, plan.Error);
+        return (true, $"{plan.FirmwareId}:{plan.DiscoveryMode}");
+    }
+
+    public static (bool Ok, string Detail) VerifyMmpcmDiskBaseline(int musePid = 0)
+    {
+        var plan = DiscoverFirmwareForProcess(musePid);
+        if (!plan.Ok)
+            return (false, plan.Error);
+        return (true, $"{plan.FirmwareId}:{plan.DiscoveryMode}");
     }
 
     private static bool ReadMem(int fd, uint addr, byte[] buf)
@@ -489,74 +511,101 @@ public static unsafe class MusePatcher
         mmfBase = hdrMuseAddr = 0;
         syms = null;
 
-        // 1. Fail-closed OTA check before touching /proc/<pid>/mem
-        var fw = VerifyFirmwareDiskBaselines();
-        if (!fw.Ok)
-            return new PatchApplyResult(false, true, musePid, 0, false, false, fw.Detail);
-
-        // Single-pass /proc/<musePid>/maps parse shared by core mapping lookup + ELF symbol resolution
+        // Single-pass /proc/<musePid>/maps parse shared by core mapping lookup + semantic discovery + ELF symbol resolution
         var allMaps = ElfInspector.ReadProcMaps(musePid);
-        var mmfMap   = ToRxpMapping(allMaps.FirstOrDefault(m => m.Perms == "r-xp" && m.Path.Contains("libmmfplayer.so.0.0.0", StringComparison.Ordinal)));
-        var mmfRwMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.Perms == "rw-p" && m.Path.Contains("libmmfplayer.so.0.0.0", StringComparison.Ordinal)));
-        var ffMap    = ToRxpMapping(allMaps.FirstOrDefault(m => m.Perms == "r-xp" && m.Path.Contains("libgstffmpeg.so", StringComparison.Ordinal)));
-        var mmpcmMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.Perms == "r-xp" && m.Path.Contains("libgstmmpcmsink.so", StringComparison.Ordinal)));
+        var mmfMap   = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libmmfplayer.so")));
+        var ffMap    = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstffmpeg.so")));
+        var mmpcmMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so")));
         if (mmfMap == null || ffMap == null)
             return new PatchApplyResult(false, false, musePid, 0, false, false, "muse-maps-missing");
+
+        // 1. Fail-closed Dynamic Semantic Discovery against this TV's actual on-disk ELF binaries before touching /proc/<pid>/mem
+        var fwPlan = DiscoverFirmwareForProcess(musePid, allMaps);
+        if (!fwPlan.Ok)
+            return new PatchApplyResult(false, true, musePid, 0, false, false, fwPlan.Error);
 
         if (!ResolveMuseSymbols(musePid, allMaps, out syms, out string symErr) || syms == null)
             return new PatchApplyResult(false, false, musePid, 0, false, false, symErr);
 
-        mmfBase        = mmfMap.Start - mmfMap.FileOffset;
-        uint ffBase    = ffMap.Start  - ffMap.FileOffset;
-        uint mmpcmBase = mmpcmMap != null ? (mmpcmMap.Start - mmpcmMap.FileOffset) : 0u;
-        hdrMuseAddr = mmfBase + Trampoline.OFF_HDR;
+        mmfBase = mmfMap.Start - mmfMap.FileOffset;
+        if (!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.RegionStart, out uint regionRuntimeAddr, (uint)fwPlan.RegionLength) ||
+            !SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.HdrOffset, out hdrMuseAddr, (uint)Trampoline.HDR_LEN))
+            return new PatchApplyResult(false, false, musePid, 0, false, false, "map-region-failed");
 
-        // Verify libmmfplayer.so rw-p page covers our 4-byte swCh scratch cell @ 0x14c430 (immediately past .bss, before dl-minimal-malloc)
-        bool swChCellOk = mmfRwMap != null &&
-            mmfBase + Trampoline.OFF_SW_CHANNELS_RW >= mmfRwMap.Start &&
-            mmfBase + Trampoline.OFF_SW_CHANNELS_RW + 4u <= mmfRwMap.End;
+        uint mmpcmCaveRuntimeAddr = 0u;
+        if (mmpcmMap != null &&
+            !SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstmmpcmsink.so", fwPlan.MmpcmSegments, fwPlan.MmpcmCaveOffset, out mmpcmCaveRuntimeAddr, (uint)fwPlan.MmpcmCaveBytes.Length))
+            return new PatchApplyResult(false, false, musePid, 0, false, false, "map-mmpcm-cave-failed");
 
-        var patches = Trampoline.BuildCodePatches();
+        // Verify libmmfplayer.so rw-p page covers our 4-byte swCh scratch cell immediately past .bss (before dl-minimal-malloc)
+        bool swChCellOk = SemanticPatcher.TryMapRwVAddrToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.SwChannelsVaddr, 4u, out uint swChRuntimeAddr);
+
+        var patches = fwPlan.AllPatches;
+        uint[] patchAddrs = new uint[patches.Count];
+        bool[] skipPatch = new bool[patches.Count];
+        for (int i = 0; i < patches.Count; i++)
+        {
+            var p = patches[i];
+            if (p.TargetLib == Trampoline.LIB_MMPCM && mmpcmMap == null)
+            {
+                skipPatch[i] = true;
+                continue;
+            }
+            string prefix = p.TargetLib == Trampoline.LIB_FF ? "libgstffmpeg.so"
+                          : (p.TargetLib == Trampoline.LIB_MMPCM ? "libgstmmpcmsink.so" : "libmmfplayer.so");
+            var segs = p.TargetLib == Trampoline.LIB_FF ? fwPlan.FfSegments
+                     : (p.TargetLib == Trampoline.LIB_MMPCM ? fwPlan.MmpcmSegments : fwPlan.MmfSegments);
+            if (!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, prefix, segs, p.FileOffset, out uint addr, (uint)p.Expected.Length))
+                return new PatchApplyResult(false, false, musePid, 0, false, false, $"map-patch-failed:{p.Label}");
+            patchAddrs[i] = addr;
+        }
+
         long museStartTime = ReadProcessStartTime(musePid);
         uint initHdrSeq = NextMonotonicHdrSeq(musePid, museStartTime);
-        byte[] initHdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, hdrSeq: initHdrSeq, swChCellAvailable: swChCellOk, audioBufferSplitAvailable: Trampoline.HasAudioBufferSplitPlugin(), deviceCaps: deviceCaps);
-        byte[] initRegion = Trampoline.BuildInitRegion(initHdr);
+        byte[] initHdr = Trampoline.BuildHdr(
+            mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null,
+            hdrSeq: initHdrSeq, swChCellAvailable: swChCellOk,
+            audioBufferSplitAvailable: Trampoline.HasAudioBufferSplitPlugin(),
+            deviceCaps: deviceCaps, fwPlan: fwPlan,
+            swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null);
+        byte[] initRegion = fwPlan.BuildInitRegion(initHdr);
 
-        int fd = open($"/proc/{musePid}/mem", O_RDWR);
+        int fd = open($"/proc/{musePid}/mem", O_RDWR | O_CLOEXEC);
         if (fd < 0)
             return new PatchApplyResult(false, false, musePid, 0, false, false, $"open-mem-failed:errno={Marshal.GetLastWin32Error()}");
 
         try
         {
             // 2. Atomic pre-check of 0-xref region + mmpcm cave + ALL mapped code sites BEFORE writing a single byte
-            byte[] curRegion = new byte[Trampoline.REGION_LEN];
-            if (!ReadMem(fd, mmfBase + Trampoline.OFF_3B_CODE, curRegion))
+            byte[] curRegion = new byte[fwPlan.RegionLength];
+            if (!ReadMem(fd, regionRuntimeAddr, curRegion))
                 return new PatchApplyResult(false, false, musePid, 0, false, false, "read-0xref-failed");
 
             bool regionIsStock = curRegion.All(b => b == 0);
-            int autoplugAc3Off  = (int)(Trampoline.OFF_AUTOPLUG_AC3_CODE - Trampoline.OFF_3B_CODE);
-            int code3aOff       = (int)(Trampoline.OFF_3A_CODE - Trampoline.OFF_3B_CODE);
-            int waitMmpcmOff    = (int)(Trampoline.OFF_WAIT_MMPCM_CODE - Trampoline.OFF_3B_CODE);
-            int iniOff          = (int)(Trampoline.OFF_INI_CODE - Trampoline.OFF_3B_CODE);
-            int trackCapOff     = (int)(Trampoline.OFF_TRACKCAP_CODE - Trampoline.OFF_3B_CODE);
-            int trackInfoCapOff = (int)(Trampoline.OFF_TRACKINFOCAP_CODE - Trampoline.OFF_3B_CODE);
-            int setArgDupOff    = (int)(Trampoline.OFF_SETARGDUP_CODE - Trampoline.OFF_3B_CODE);
-            int helper3bOff     = (int)(Trampoline.OFF_3B_HELPER_CODE - Trampoline.OFF_3B_CODE);
-            int attachProbeOff  = (int)(Trampoline.OFF_ATTACH_PROBE_CODE - Trampoline.OFF_3B_CODE);
-            int probeOff        = (int)(Trampoline.OFF_PROBE_CODE - Trampoline.OFF_3B_CODE);
+            int autoplugAc3Off  = (int)SemanticPatcher.REL_AUTOPLUG_AC3_CODE;
+            int code3aOff       = (int)SemanticPatcher.REL_3A_CODE;
+            int waitMmpcmOff    = (int)SemanticPatcher.REL_WAIT_MMPCM_CODE;
+            int iniOff          = (int)SemanticPatcher.REL_INI_CODE;
+            int trackCapOff     = (int)SemanticPatcher.REL_TRACKCAP_CODE;
+            int trackInfoCapOff = (int)SemanticPatcher.REL_TRACKINFOCAP_CODE;
+            int setArgDupOff    = (int)SemanticPatcher.REL_SETARGDUP_CODE;
+            int helper3bOff     = (int)SemanticPatcher.REL_3B_HELPER_CODE;
+            int attachProbeOff  = (int)SemanticPatcher.REL_ATTACH_PROBE_CODE;
+            int probeOff        = fwPlan.ProbeOffsetInRegion;
+            uint probeRuntimeAddr = regionRuntimeAddr + (uint)probeOff;
 
             bool regionIsOurs =
-                curRegion.AsSpan(0, Trampoline.Code3B.Length).SequenceEqual(Trampoline.Code3B) &&
-                curRegion.AsSpan(autoplugAc3Off, Trampoline.CodeAutoplugAc3.Length).SequenceEqual(Trampoline.CodeAutoplugAc3) &&
-                curRegion.AsSpan(code3aOff, Trampoline.Code3A.Length).SequenceEqual(Trampoline.Code3A) &&
-                curRegion.AsSpan(waitMmpcmOff, Trampoline.CodeWaitMmpcm.Length).SequenceEqual(Trampoline.CodeWaitMmpcm) &&
-                curRegion.AsSpan(iniOff, Trampoline.CodeIni.Length).SequenceEqual(Trampoline.CodeIni) &&
-                curRegion.AsSpan(trackCapOff, Trampoline.CodeTrackCap.Length).SequenceEqual(Trampoline.CodeTrackCap) &&
-                curRegion.AsSpan(trackInfoCapOff, Trampoline.CodeTrackInfoCap.Length).SequenceEqual(Trampoline.CodeTrackInfoCap) &&
-                curRegion.AsSpan(setArgDupOff, Trampoline.CodeSetArgDup.Length).SequenceEqual(Trampoline.CodeSetArgDup) &&
-                curRegion.AsSpan(helper3bOff, Trampoline.Code3BHelper.Length).SequenceEqual(Trampoline.Code3BHelper) &&
-                curRegion.AsSpan(attachProbeOff, Trampoline.AttachProbe.Length).SequenceEqual(Trampoline.AttachProbe) &&
-                curRegion.AsSpan(probeOff, Trampoline.CodeProbe.Length).SequenceEqual(Trampoline.CodeProbe);
+                curRegion.AsSpan(0, fwPlan.Code3B.Length).SequenceEqual(fwPlan.Code3B) &&
+                curRegion.AsSpan(autoplugAc3Off, fwPlan.CodeAutoplugAc3.Length).SequenceEqual(fwPlan.CodeAutoplugAc3) &&
+                curRegion.AsSpan(code3aOff, fwPlan.Code3A.Length).SequenceEqual(fwPlan.Code3A) &&
+                curRegion.AsSpan(waitMmpcmOff, fwPlan.CodeWaitMmpcm.Length).SequenceEqual(fwPlan.CodeWaitMmpcm) &&
+                curRegion.AsSpan(iniOff, fwPlan.CodeIni.Length).SequenceEqual(fwPlan.CodeIni) &&
+                curRegion.AsSpan(trackCapOff, fwPlan.CodeTrackCap.Length).SequenceEqual(fwPlan.CodeTrackCap) &&
+                curRegion.AsSpan(trackInfoCapOff, fwPlan.CodeTrackInfoCap.Length).SequenceEqual(fwPlan.CodeTrackInfoCap) &&
+                curRegion.AsSpan(setArgDupOff, fwPlan.CodeSetArgDup.Length).SequenceEqual(fwPlan.CodeSetArgDup) &&
+                curRegion.AsSpan(helper3bOff, fwPlan.Code3BHelper.Length).SequenceEqual(fwPlan.Code3BHelper) &&
+                curRegion.AsSpan(attachProbeOff, fwPlan.AttachProbe.Length).SequenceEqual(fwPlan.AttachProbe) &&
+                curRegion.AsSpan(probeOff, fwPlan.CodeProbe.Length).SequenceEqual(fwPlan.CodeProbe);
 
             bool regionIsRetiredProbe =
                 IsZeroSlice(curRegion, 0, probeOff) &&
@@ -566,49 +615,45 @@ public static unsafe class MusePatcher
             if (!regionIsStock && !regionIsOurs && !regionIsRetiredProbe)
                 return new PatchApplyResult(false, true, musePid, 0, false, false, "0xref-region-unexpected-bytes");
 
+            byte[]? capturedSwChStock = null;
             if (swChCellOk)
             {
                 byte[] curSwCh = new byte[4];
-                if (!ReadMem(fd, mmfBase + Trampoline.OFF_SW_CHANNELS_RW, curSwCh))
+                if (!ReadMem(fd, swChRuntimeAddr, curSwCh))
                     return new PatchApplyResult(false, false, musePid, 0, false, false, "read-swch-cell-failed");
-                byte[] stockSwCh = ReadDiskBytes(Trampoline.LIB_MMF, Trampoline.OFF_SW_CHANNELS_DISK, 4) ?? Trampoline.EXPECTED_SW_CHANNELS_STOCK;
+                byte[] stockSwCh = fwPlan.SwChannelsStockBytes.Length == 4 ? fwPlan.SwChannelsStockBytes : Trampoline.EXPECTED_SW_CHANNELS_STOCK;
                 uint curSwChVal = BitConverter.ToUInt32(curSwCh, 0);
                 bool swChIsStock = curSwCh.SequenceEqual(stockSwCh);
                 bool swChIsValidLive = curSwChVal <= 16u;
                 if (regionIsStock && !swChIsStock && !swChIsValidLive)
                     return new PatchApplyResult(false, true, musePid, 0, false, false, "swch-cell-unexpected-bytes");
+                if (regionIsStock && (swChIsStock || curSwChVal == 0u))
+                    capturedSwChStock = curSwCh;
             }
 
             bool mmpcmCaveIsStock = false;
             bool mmpcmCaveIsOurs = false;
             if (mmpcmMap != null)
             {
-                byte[] curMmpcmCave = new byte[Trampoline.MmpcmCave.Length];
-                if (!ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, curMmpcmCave))
+                byte[] curMmpcmCave = new byte[fwPlan.MmpcmCaveBytes.Length];
+                if (!ReadMem(fd, mmpcmCaveRuntimeAddr, curMmpcmCave))
                     return new PatchApplyResult(false, false, musePid, 0, false, false, "read-mmpcm-cave-failed");
                 mmpcmCaveIsStock = IsZeroSlice(curMmpcmCave, 0, curMmpcmCave.Length);
-                mmpcmCaveIsOurs  = curMmpcmCave.SequenceEqual(Trampoline.MmpcmCave);
+                mmpcmCaveIsOurs  = curMmpcmCave.SequenceEqual(fwPlan.MmpcmCaveBytes);
                 if (!mmpcmCaveIsStock && !mmpcmCaveIsOurs)
                     return new PatchApplyResult(false, true, musePid, 0, false, false, "mmpcm-cave-unexpected-bytes");
             }
 
             int stockCount = 0, patchedCount = 0, activeCount = 0;
             bool[] needsWrite = new bool[patches.Count];
-            bool[] skipPatch  = new bool[patches.Count];
             bool hasPatchedMmpcmCallSite = false;
             for (int i = 0; i < patches.Count; i++)
             {
+                if (skipPatch[i]) continue;
                 var p = patches[i];
-                if (p.TargetLib == Trampoline.LIB_MMPCM && mmpcmMap == null)
-                {
-                    skipPatch[i] = true;
-                    continue;
-                }
                 activeCount++;
-                uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
-                              : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : mmfBase);
                 byte[] cur = new byte[p.Expected.Length];
-                if (!ReadMem(fd, baseAddr + p.FileOffset, cur))
+                if (!ReadMem(fd, patchAddrs[i], cur))
                     return new PatchApplyResult(false, false, musePid, 0, false, false, $"read-fail:{p.Label}");
                 if (cur.SequenceEqual(p.Expected)) { stockCount++; needsWrite[i] = true; }
                 else if (cur.SequenceEqual(p.Replacement))
@@ -628,31 +673,61 @@ public static unsafe class MusePatcher
 
             bool alreadyAllPatched = regionIsOurs && patchedCount == activeCount && stockCount == 0;
 
-            // #4 Atomic Rollback: persist applied-plan.json BEFORE writing any instruction patches
+            // #4 Atomic Rollback: persist full applied-plan.json BEFORE writing a single byte to /proc/<pid>/mem
             bool hasInstructionWrites = false;
             for (int i = 0; i < patches.Count; i++)
             {
                 if (!skipPatch[i] && needsWrite[i]) { hasInstructionWrites = true; break; }
             }
-            if (hasInstructionWrites || !HasAppliedPlanForPid(musePid))
+            var curSavedPlan = LoadAppliedPlan();
+            bool savedPlanComplete = curSavedPlan != null &&
+                curSavedPlan.Pid == musePid &&
+                (curSavedPlan.StartTime <= 0 || museStartTime <= 0 || curSavedPlan.StartTime == museStartTime) &&
+                curSavedPlan.RegionAddress == regionRuntimeAddr &&
+                curSavedPlan.Entries != null &&
+                curSavedPlan.Entries.Count >= activeCount &&
+                (mmpcmMap == null || curSavedPlan.MmpcmCaveAddress == mmpcmCaveRuntimeAddr);
+            if (hasInstructionWrites || !savedPlanComplete)
             {
+                string swChOrigHex = "";
+                if (swChCellOk)
+                {
+                    if (capturedSwChStock != null)
+                        swChOrigHex = Compat.ToHexString(capturedSwChStock);
+                    else if (curSavedPlan != null && curSavedPlan.Pid == musePid &&
+                             (curSavedPlan.StartTime <= 0 || museStartTime <= 0 || curSavedPlan.StartTime == museStartTime) &&
+                             curSavedPlan.SwChAddress == swChRuntimeAddr &&
+                             !string.IsNullOrEmpty(curSavedPlan.SwChOriginalHex) &&
+                             curSavedPlan.SwChOriginalHex.Length == 8)
+                        swChOrigHex = curSavedPlan.SwChOriginalHex;
+                    else
+                        swChOrigHex = Compat.ToHexString(fwPlan.SwChannelsStockBytes);
+                }
                 var appliedPlan = new AppliedPlan
                 {
                     Pid = musePid,
-                    StartTime = ReadProcessStartTime(musePid),
+                    StartTime = museStartTime,
                     PatchMode = "breakthrough-b",
+                    FirmwareId = fwPlan.FirmwareId,
+                    DiscoveryMode = fwPlan.DiscoveryMode,
+                    RegionAddress = regionRuntimeAddr,
+                    RegionLength = fwPlan.RegionLength,
+                    ProbeOffsetInRegion = probeOff,
+                    HdrAddress = hdrMuseAddr,
+                    SwChAddress = swChCellOk ? swChRuntimeAddr : 0UL,
+                    SwChOriginalHex = swChOrigHex,
+                    MmpcmCaveAddress = mmpcmMap != null ? mmpcmCaveRuntimeAddr : 0UL,
+                    MmpcmCaveLength = mmpcmMap != null ? fwPlan.MmpcmCaveBytes.Length : 0,
                     Entries = new List<AppliedPatchEntry>()
                 };
                 for (int i = 0; i < patches.Count; i++)
                 {
                     if (skipPatch[i]) continue;
                     var p = patches[i];
-                    uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
-                                  : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : mmfBase);
                     appliedPlan.Entries.Add(new AppliedPatchEntry
                     {
                         Label = p.Label,
-                        Address = (ulong)(baseAddr + p.FileOffset),
+                        Address = patchAddrs[i],
                         OriginalHex = Compat.ToHexString(p.Expected)
                     });
                 }
@@ -666,17 +741,16 @@ public static unsafe class MusePatcher
             //      under multi-thread SIGSTOP/SIGCONT so no streaming thread can observe half-written instructions or HDR.
             int applied = 0;
             string? failedLabel = null;
-            uint localMmfBase = mmfBase;
             bool patchOk;
             if (regionIsOurs)
             {
-                if (!WriteHdrSeqlock(fd, musePid, museStartTime, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, swChCellOk, deviceCaps))
+                if (!WriteHdrSeqlock(fd, musePid, museStartTime, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, swChCellOk, deviceCaps, fwPlan, swChCellOk ? swChRuntimeAddr : (uint?)null))
                     return new PatchApplyResult(false, false, musePid, 0, false, false, "write-hdr-seqlock-failed");
 
                 if (mmpcmMap != null && mmpcmCaveIsStock)
                 {
                     bool caveOk = RunUnderSigStopBracket(musePid, () =>
-                        WriteMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, Trampoline.MmpcmCave));
+                        WriteMem(fd, mmpcmCaveRuntimeAddr, fwPlan.MmpcmCaveBytes));
                     if (!caveOk)
                     {
                         try { RestoreToStockUnlocked(musePid); } catch { }
@@ -697,9 +771,7 @@ public static unsafe class MusePatcher
                                 applied++;
                                 continue;
                             }
-                            uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
-                                          : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : localMmfBase);
-                            if (!WriteMem(fd, baseAddr + p.FileOffset, p.Replacement))
+                            if (!WriteMem(fd, patchAddrs[i], p.Replacement))
                             {
                                 failedLabel = p.Label;
                                 return false;
@@ -715,22 +787,22 @@ public static unsafe class MusePatcher
                 patchOk = RunUnderSigStopBracket(musePid, () =>
                 {
                     if (swChCellOk)
-                        WriteMem(fd, localMmfBase + Trampoline.OFF_SW_CHANNELS_RW, BitConverter.GetBytes(0u));
+                        WriteMem(fd, swChRuntimeAddr, BitConverter.GetBytes(0u));
                     if (regionIsRetiredProbe)
                     {
                         // Write prefix (including HDR) and CodeProbe tail first, then flip +12..+15 back to active CodeProbe.
-                        if (!WriteMem(fd, localMmfBase + Trampoline.OFF_3B_CODE, initRegion.AsSpan(0, probeOff).ToArray()))
+                        if (!WriteMem(fd, regionRuntimeAddr, initRegion.AsSpan(0, probeOff).ToArray()))
                         {
                             stageErr = "write-0xref-failed";
                             return false;
                         }
                         int tailOff = probeOff + Trampoline.CodeProbeRetiredStub.Length;
-                        if (!WriteMem(fd, localMmfBase + Trampoline.OFF_3B_CODE + (uint)tailOff, initRegion.AsSpan(tailOff).ToArray()))
+                        if (!WriteMem(fd, regionRuntimeAddr + (uint)tailOff, initRegion.AsSpan(tailOff).ToArray()))
                         {
                             stageErr = "write-0xref-failed";
                             return false;
                         }
-                        if (!WriteMem(fd, localMmfBase + Trampoline.OFF_PROBE_CODE + 12u, Trampoline.CodeProbe.AsSpan(12, 4).ToArray()))
+                        if (!WriteMem(fd, probeRuntimeAddr + 12u, fwPlan.CodeProbe.AsSpan(12, 4).ToArray()))
                         {
                             stageErr = "write-0xref-failed";
                             return false;
@@ -738,7 +810,7 @@ public static unsafe class MusePatcher
                     }
                     else
                     {
-                        if (!WriteMem(fd, localMmfBase + Trampoline.OFF_3B_CODE, initRegion))
+                        if (!WriteMem(fd, regionRuntimeAddr, initRegion))
                         {
                             stageErr = "write-0xref-failed";
                             return false;
@@ -748,7 +820,7 @@ public static unsafe class MusePatcher
 
                     if (mmpcmMap != null && mmpcmCaveIsStock)
                     {
-                        if (!WriteMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, Trampoline.MmpcmCave))
+                        if (!WriteMem(fd, mmpcmCaveRuntimeAddr, fwPlan.MmpcmCaveBytes))
                         {
                             stageErr = "write-mmpcm-cave-failed";
                             return false;
@@ -764,9 +836,7 @@ public static unsafe class MusePatcher
                             applied++;
                             continue;
                         }
-                        uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
-                                      : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : localMmfBase);
-                        if (!WriteMem(fd, baseAddr + p.FileOffset, p.Replacement))
+                        if (!WriteMem(fd, patchAddrs[i], p.Replacement))
                         {
                             failedLabel = p.Label;
                             return false;
@@ -801,7 +871,7 @@ public static unsafe class MusePatcher
             string statusMsg = alreadyAllPatched
                 ? (mmpcmPatched ? "reattached-and-refreshed" : "reattached-awaiting-mmpcm")
                 : (mmpcmPatched ? "applied-all" : "applied-core-awaiting-mmpcm");
-            return new PatchApplyResult(true, false, musePid, applied, alreadyAllPatched, mmpcmPatched, statusMsg);
+            return new PatchApplyResult(true, false, musePid, applied, alreadyAllPatched, mmpcmPatched, statusMsg, fwPlan.FirmwareId, fwPlan.DiscoveryMode, swChCellOk ? swChRuntimeAddr : 0u);
         }
         finally
         {
@@ -809,7 +879,7 @@ public static unsafe class MusePatcher
         }
     }
 
-    private static bool WriteHdrSeqlock(int fd, int musePid, long museStartTime, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady, bool swChCellAvailable = true, DeviceCapabilities? deviceCaps = null)
+    private static bool WriteHdrSeqlock(int fd, int musePid, long museStartTime, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady, bool swChCellAvailable = true, DeviceCapabilities? deviceCaps = null, ResolvedFirmwarePlan? fwPlan = null, uint? swChRuntimeAddr = null)
     {
         byte[] seqBytes = new byte[4];
         if (!ReadMem(fd, hdrMuseAddr + 0x8cu, seqBytes)) return false;
@@ -821,7 +891,7 @@ public static unsafe class MusePatcher
         byte[] mmpcmBytes = new byte[4];
         bool curMmpcm = ReadMem(fd, hdrMuseAddr + 0x54u, mmpcmBytes) && BitConverter.ToUInt32(mmpcmBytes, 0) != 0;
 
-        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq, swChCellAvailable: swChCellAvailable, audioBufferSplitAvailable: Trampoline.HasAudioBufferSplitPlugin(), deviceCaps: deviceCaps);
+        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq, swChCellAvailable: swChCellAvailable, audioBufferSplitAvailable: Trampoline.HasAudioBufferSplitPlugin(), deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChRuntimeAddr);
 
         // 3-step seqlock:
         //   1) odd seq+1 -> signals readers (CodeProbe / Code3B) that a write is in progress
@@ -841,28 +911,38 @@ public static unsafe class MusePatcher
             if (musePid <= 1)
                 return new PatchMmpcmResult(false, false, false, 0, "muse-server-not-running");
 
-            var mmpcmMap = FindRxpMapping(musePid, "libgstmmpcmsink.so");
+            var allMaps = ElfInspector.ReadProcMaps(musePid);
+            var mmpcmMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so")));
             if (mmpcmMap == null)
                 return new PatchMmpcmResult(true, false, false, 0, "mmpcm-not-mapped");
 
-            var fw = VerifyMmpcmDiskBaseline();
-            if (!fw.Ok)
-                return new PatchMmpcmResult(false, true, true, 0, fw.Detail);
+            var fwPlan = DiscoverFirmwareForProcess(musePid, allMaps);
+            if (!fwPlan.Ok)
+                return new PatchMmpcmResult(false, true, true, 0, fwPlan.Error);
 
-            uint mmpcmBase = mmpcmMap.Start - mmpcmMap.FileOffset;
-            var mmpcmPatches = Trampoline.BuildCodePatches().Where(p => p.TargetLib == Trampoline.LIB_MMPCM).ToList();
+            if (!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstmmpcmsink.so", fwPlan.MmpcmSegments, fwPlan.MmpcmCaveOffset, out uint mmpcmCaveAddr, (uint)fwPlan.MmpcmCaveBytes.Length))
+                return new PatchMmpcmResult(false, false, true, 0, "map-mmpcm-cave-failed");
 
-            int fd = open($"/proc/{musePid}/mem", O_RDWR);
+            var mmpcmPatches = fwPlan.MmpcmPatches;
+            uint[] patchAddrs = new uint[mmpcmPatches.Count];
+            for (int i = 0; i < mmpcmPatches.Count; i++)
+            {
+                if (!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstmmpcmsink.so", fwPlan.MmpcmSegments, mmpcmPatches[i].FileOffset, out uint addr, (uint)mmpcmPatches[i].Expected.Length))
+                    return new PatchMmpcmResult(false, false, true, 0, $"map-patch-failed:{mmpcmPatches[i].Label}");
+                patchAddrs[i] = addr;
+            }
+
+            int fd = open($"/proc/{musePid}/mem", O_RDWR | O_CLOEXEC);
             if (fd < 0)
                 return new PatchMmpcmResult(false, false, true, 0, $"open-mem-failed:errno={Marshal.GetLastWin32Error()}");
 
             try
             {
-                byte[] curCave = new byte[Trampoline.MmpcmCave.Length];
-                if (!ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, curCave))
+                byte[] curCave = new byte[fwPlan.MmpcmCaveBytes.Length];
+                if (!ReadMem(fd, mmpcmCaveAddr, curCave))
                     return new PatchMmpcmResult(false, false, true, 0, "read-mmpcm-cave-failed");
                 bool caveIsStock = IsZeroSlice(curCave, 0, curCave.Length);
-                bool caveIsOurs  = curCave.SequenceEqual(Trampoline.MmpcmCave);
+                bool caveIsOurs  = curCave.SequenceEqual(fwPlan.MmpcmCaveBytes);
                 if (!caveIsStock && !caveIsOurs)
                     return new PatchMmpcmResult(false, true, true, 0, "mmpcm-cave-unexpected-bytes");
 
@@ -873,7 +953,7 @@ public static unsafe class MusePatcher
                 {
                     var p = mmpcmPatches[i];
                     byte[] cur = new byte[p.Expected.Length];
-                    if (!ReadMem(fd, mmpcmBase + p.FileOffset, cur))
+                    if (!ReadMem(fd, patchAddrs[i], cur))
                         return new PatchMmpcmResult(false, false, true, 0, $"read-fail:{p.Label}");
                     if (cur.SequenceEqual(p.Expected)) { needsWrite[i] = true; }
                     else if (cur.SequenceEqual(p.Replacement))
@@ -890,12 +970,50 @@ public static unsafe class MusePatcher
                 if (caveIsStock && hasPatchedCallSite)
                     return new PatchMmpcmResult(false, true, true, 0, "mmpcm-hook-without-cave");
 
+                // Update applied-plan.json with mmpcm cave + entries BEFORE writing to libgstmmpcmsink.so
+                long curMuseStart = ReadProcessStartTime(musePid);
+                var existingPlan = LoadAppliedPlan();
+                if (existingPlan != null && existingPlan.Pid == musePid &&
+                    (existingPlan.StartTime <= 0 || curMuseStart <= 0 || existingPlan.StartTime == curMuseStart))
+                {
+                    existingPlan.Entries ??= new List<AppliedPatchEntry>();
+                    existingPlan.MmpcmCaveAddress = mmpcmCaveAddr;
+                    existingPlan.MmpcmCaveLength = fwPlan.MmpcmCaveBytes.Length;
+                    var existingByLabel = new Dictionary<string, AppliedPatchEntry>(StringComparer.Ordinal);
+                    foreach (var e in existingPlan.Entries)
+                    {
+                        if (!string.IsNullOrEmpty(e.Label)) existingByLabel[e.Label] = e;
+                    }
+                    for (int i = 0; i < mmpcmPatches.Count; i++)
+                    {
+                        var p = mmpcmPatches[i];
+                        string origHex = Compat.ToHexString(p.Expected);
+                        if (existingByLabel.TryGetValue(p.Label, out var prevEntry))
+                        {
+                            prevEntry.Address = patchAddrs[i];
+                            prevEntry.OriginalHex = origHex;
+                        }
+                        else
+                        {
+                            var added = new AppliedPatchEntry
+                            {
+                                Label = p.Label,
+                                Address = patchAddrs[i],
+                                OriginalHex = origHex
+                            };
+                            existingPlan.Entries.Add(added);
+                            existingByLabel[p.Label] = added;
+                        }
+                    }
+                    SaveAppliedPlan(existingPlan);
+                }
+
                 int applied = 0;
                 string? failedLabel = null;
                 bool caveWriteFailed = false;
                 bool mmpcmOk = RunUnderSigStopBracket(musePid, () =>
                 {
-                    if (caveIsStock && !WriteMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, Trampoline.MmpcmCave))
+                    if (caveIsStock && !WriteMem(fd, mmpcmCaveAddr, fwPlan.MmpcmCaveBytes))
                     {
                         caveWriteFailed = true;
                         return false;
@@ -908,7 +1026,7 @@ public static unsafe class MusePatcher
                             applied++;
                             continue;
                         }
-                        if (!WriteMem(fd, mmpcmBase + p.FileOffset, p.Replacement))
+                        if (!WriteMem(fd, patchAddrs[i], p.Replacement))
                         {
                             failedLabel = p.Label;
                             return false;
@@ -922,7 +1040,7 @@ public static unsafe class MusePatcher
                 {
                     if (caveWriteFailed)
                         return new PatchMmpcmResult(false, false, true, 0, "write-mmpcm-cave-failed");
-                    try { RestoreMmpcmOnly(musePid, fd, mmpcmBase, mmpcmPatches); } catch { }
+                    try { RestoreMmpcmOnly(musePid, fd, mmpcmCaveAddr, fwPlan.MmpcmCaveBytes.Length, mmpcmPatches, patchAddrs); } catch { }
                     return new PatchMmpcmResult(false, false, true, applied, $"write-fail:{failedLabel ?? "unknown"}");
                 }
 
@@ -939,7 +1057,7 @@ public static unsafe class MusePatcher
         }
     }
 
-    private static int RestoreMmpcmOnly(int musePid, int fd, uint mmpcmBase, List<PatchDef> mmpcmPatches)
+    private static int RestoreMmpcmOnly(int musePid, int fd, uint mmpcmCaveAddr, int caveLen, List<PatchDef> mmpcmPatches, uint[] patchAddrs)
     {
         int ok = 0;
         RunUnderSigStopBracket(musePid, () =>
@@ -947,17 +1065,17 @@ public static unsafe class MusePatcher
             for (int i = mmpcmPatches.Count - 1; i >= 0; i--)
             {
                 var p = mmpcmPatches[i];
-                byte[] stock = ReadDiskBytes(p.TargetLib, p.FileOffset, p.Expected.Length) ?? p.Expected;
+                byte[] stock = p.Expected;
                 byte[] cur = new byte[stock.Length];
-                if (ReadMem(fd, mmpcmBase + p.FileOffset, cur) && cur.SequenceEqual(stock))
+                if (ReadMem(fd, patchAddrs[i], cur) && cur.SequenceEqual(stock))
                 {
                     ok++;
                     continue;
                 }
-                if (WriteMem(fd, mmpcmBase + p.FileOffset, stock))
+                if (WriteMem(fd, patchAddrs[i], stock))
                 {
                     byte[] rb = new byte[stock.Length];
-                    if (ReadMem(fd, mmpcmBase + p.FileOffset, rb) && rb.SequenceEqual(stock))
+                    if (ReadMem(fd, patchAddrs[i], rb) && rb.SequenceEqual(stock))
                         ok++;
                 }
             }
@@ -966,17 +1084,16 @@ public static unsafe class MusePatcher
         Thread.Sleep(BreakthroughB.TEARDOWN_DRAIN_MS);
         RunUnderSigStopBracket(musePid, () =>
         {
-            byte[] stockCave = ReadDiskBytes(Trampoline.LIB_MMPCM, Trampoline.OFF_MMPCM_CAVE, Trampoline.MmpcmCave.Length)
-                ?? new byte[Trampoline.MmpcmCave.Length];
-            byte[] curCave = new byte[stockCave.Length];
-            if (ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, curCave) && curCave.SequenceEqual(stockCave))
+            byte[] stockCave = new byte[caveLen];
+            byte[] curCave = new byte[caveLen];
+            if (ReadMem(fd, mmpcmCaveAddr, curCave) && curCave.SequenceEqual(stockCave))
             {
                 ok++;
             }
-            else if (WriteMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, stockCave))
+            else if (WriteMem(fd, mmpcmCaveAddr, stockCave))
             {
-                byte[] rb = new byte[stockCave.Length];
-                if (ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, rb) && rb.SequenceEqual(stockCave))
+                byte[] rb = new byte[caveLen];
+                if (ReadMem(fd, mmpcmCaveAddr, rb) && rb.SequenceEqual(stockCave))
                     ok++;
             }
             return true;
@@ -989,15 +1106,25 @@ public static unsafe class MusePatcher
         if (musePid <= 1 || mmfBase == 0 || hdrMuseAddr == 0 || syms == null) return false;
         lock (PatchLock)
         {
-            var mmfRwMap = FindRwMapping(musePid, "libmmfplayer.so.0.0.0");
-            bool swChCellOk = mmfRwMap != null &&
-                mmfBase + Trampoline.OFF_SW_CHANNELS_RW >= mmfRwMap.Start &&
-                mmfBase + Trampoline.OFF_SW_CHANNELS_RW + 4u <= mmfRwMap.End;
-            int fd = open($"/proc/{musePid}/mem", O_RDWR);
+            var allMaps = ElfInspector.ReadProcMaps(musePid);
+            var fwPlan = DiscoverFirmwareForProcess(musePid, allMaps);
+            bool swChCellOk;
+            uint swChRuntimeAddr = 0u;
+            if (fwPlan.Ok)
+            {
+                swChCellOk = SemanticPatcher.TryMapRwVAddrToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.SwChannelsVaddr, 4u, out swChRuntimeAddr);
+            }
+            else
+            {
+                var mmfRwMap = FindRwMapping(musePid, "libmmfplayer.so");
+                swChRuntimeAddr = mmfBase + Trampoline.OFF_SW_CHANNELS_RW;
+                swChCellOk = mmfRwMap != null && swChRuntimeAddr >= mmfRwMap.Start && swChRuntimeAddr + 4u <= mmfRwMap.End;
+            }
+            int fd = open($"/proc/{musePid}/mem", O_RDWR | O_CLOEXEC);
             if (fd < 0) return false;
             try
             {
-                return WriteHdrSeqlock(fd, musePid, ReadProcessStartTime(musePid), mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk, deviceCaps: deviceCaps);
+                return WriteHdrSeqlock(fd, musePid, ReadProcessStartTime(musePid), mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk, deviceCaps: deviceCaps, fwPlan: fwPlan.Ok ? fwPlan : null, swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null);
             }
             finally
             {
@@ -1022,113 +1149,146 @@ public static unsafe class MusePatcher
             return new PatchRestoreResult(true, 0, 0, 0, "muse-server-not-running");
         }
 
+        long museStartTime = ReadProcessStartTime(musePid);
         var savedPlan = LoadAppliedPlan();
         var savedEntries = savedPlan?.Entries;
         bool savedPlanValid = savedPlan != null &&
             savedPlan.Pid == musePid &&
-            (savedPlan.StartTime <= 0 || savedPlan.StartTime == ReadProcessStartTime(musePid)) &&
+            (savedPlan.StartTime <= 0 || museStartTime <= 0 || savedPlan.StartTime == museStartTime) &&
             savedEntries != null &&
             savedEntries.Count > 0;
 
-        var mmfMap   = FindRxpMapping(musePid, "libmmfplayer.so.0.0.0");
-        var ffMap    = FindRxpMapping(musePid, "libgstffmpeg.so");
-        var mmpcmMap = FindRxpMapping(musePid, "libgstmmpcmsink.so");
-        if (mmfMap == null || ffMap == null)
+        var allMaps = ElfInspector.ReadProcMaps(musePid);
+        var mmfMap   = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libmmfplayer.so")));
+        var ffMap    = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstffmpeg.so")));
+        var mmpcmMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so")));
+
+        // Build restore target list: prefer applied-plan.json (never needs re-scanning patched binaries); fall back to on-disk SemanticPatcher discovery.
+        List<(string Label, uint Addr, byte[] Original)> restoreEntries;
+        uint regionAddr = 0u;
+        int regionLen = Trampoline.REGION_LEN;
+        int probeOff = (int)SemanticPatcher.REL_PROBE_CODE;
+        uint hdrAddr = 0u;
+        uint swChAddr = 0u;
+        byte[]? swChOrig = null;
+        uint mmpcmCaveAddr = 0u;
+        int mmpcmCaveLen = Trampoline.MmpcmCave.Length;
+        string? mmfDiskPath = mmfMap?.Path;
+        uint regionDiskOff = 0u;
+        bool hasRegionDiskOff = false;
+
+        if (savedPlanValid && savedPlan != null && savedEntries != null && savedPlan.RegionAddress != 0)
         {
-            if (savedPlanValid && savedEntries != null)
+            restoreEntries = new List<(string, uint, byte[])>(savedEntries.Count);
+            foreach (var e in savedEntries)
             {
-                int fbFd = open($"/proc/{musePid}/mem", O_RDWR);
-                if (fbFd >= 0)
-                {
-                    try
-                    {
-                        int fbOk = 0;
-                        RunUnderSigStopBracket(musePid, () =>
-                        {
-                            for (int i = savedEntries.Count - 1; i >= 0; i--)
-                            {
-                                var e = savedEntries[i];
-                                byte[] orig = Compat.FromHexString(e.OriginalHex);
-                                if (orig.Length == 0) continue;
-                                if (WriteMem(fbFd, (uint)e.Address, orig))
-                                    fbOk++;
-                            }
-                            return true;
-                        });
-                        if (fbOk == savedEntries.Count)
-                            ClearAppliedPlan();
-                        return new PatchRestoreResult(fbOk == savedEntries.Count, musePid, fbOk, savedEntries.Count,
-                            fbOk == savedEntries.Count ? "restored-from-applied-plan" : $"partial-applied-plan-restore:{fbOk}/{savedEntries.Count}");
-                    }
-                    finally { close(fbFd); }
-                }
+                byte[] orig = Compat.FromHexString(e.OriginalHex);
+                if (orig.Length > 0 && e.Address != 0)
+                    restoreEntries.Add((e.Label, (uint)e.Address, orig));
             }
-            return new PatchRestoreResult(false, musePid, 0, 0, "muse-maps-missing");
+            regionAddr = (uint)savedPlan.RegionAddress;
+            regionLen = savedPlan.RegionLength > 0 ? savedPlan.RegionLength : Trampoline.REGION_LEN;
+            probeOff = savedPlan.ProbeOffsetInRegion > 0 ? savedPlan.ProbeOffsetInRegion : (int)SemanticPatcher.REL_PROBE_CODE;
+            hdrAddr = savedPlan.HdrAddress != 0 ? (uint)savedPlan.HdrAddress : (regionAddr + SemanticPatcher.REL_HDR);
+            swChAddr = (uint)savedPlan.SwChAddress;
+            if (!string.IsNullOrEmpty(savedPlan.SwChOriginalHex))
+                swChOrig = Compat.FromHexString(savedPlan.SwChOriginalHex);
+            mmpcmCaveAddr = (uint)savedPlan.MmpcmCaveAddress;
+            mmpcmCaveLen = savedPlan.MmpcmCaveLength > 0 ? savedPlan.MmpcmCaveLength : Trampoline.MmpcmCave.Length;
+        }
+        else
+        {
+            if (mmfMap == null || ffMap == null)
+                return new PatchRestoreResult(false, musePid, 0, 0, "muse-maps-missing");
+
+            var fwPlan = DiscoverFirmwareForProcess(musePid, allMaps);
+            if (!fwPlan.Ok)
+                return new PatchRestoreResult(false, musePid, 0, 0, fwPlan.Error);
+
+            restoreEntries = new List<(string, uint, byte[])>();
+            foreach (var p in fwPlan.AllPatches)
+            {
+                if (p.TargetLib == Trampoline.LIB_MMPCM && mmpcmMap == null) continue;
+                string prefix = p.TargetLib == Trampoline.LIB_FF ? "libgstffmpeg.so"
+                              : (p.TargetLib == Trampoline.LIB_MMPCM ? "libgstmmpcmsink.so" : "libmmfplayer.so");
+                var segs = p.TargetLib == Trampoline.LIB_FF ? fwPlan.FfSegments
+                         : (p.TargetLib == Trampoline.LIB_MMPCM ? fwPlan.MmpcmSegments : fwPlan.MmfSegments);
+                if (SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, prefix, segs, p.FileOffset, out uint addr, (uint)p.Expected.Length))
+                    restoreEntries.Add((p.Label, addr, p.Expected));
+            }
+            if (!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.RegionStart, out regionAddr, (uint)fwPlan.RegionLength))
+                return new PatchRestoreResult(false, musePid, 0, 0, "map-region-failed");
+            regionLen = fwPlan.RegionLength;
+            probeOff = fwPlan.ProbeOffsetInRegion;
+            hdrAddr = regionAddr + SemanticPatcher.REL_HDR;
+            regionDiskOff = fwPlan.RegionStart;
+            hasRegionDiskOff = true;
+            if (SemanticPatcher.TryMapRwVAddrToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.SwChannelsVaddr, 4u, out uint scAddr))
+            {
+                swChAddr = scAddr;
+                swChOrig = fwPlan.SwChannelsStockBytes;
+            }
+            if (mmpcmMap != null && SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstmmpcmsink.so", fwPlan.MmpcmSegments, fwPlan.MmpcmCaveOffset, out uint mcAddr, (uint)fwPlan.MmpcmCaveBytes.Length))
+            {
+                mmpcmCaveAddr = mcAddr;
+                mmpcmCaveLen = fwPlan.MmpcmCaveBytes.Length;
+            }
         }
 
-        uint mmfBase   = mmfMap.Start - mmfMap.FileOffset;
-        uint ffBase    = ffMap.Start  - ffMap.FileOffset;
-        uint mmpcmBase = mmpcmMap != null ? (mmpcmMap.Start - mmpcmMap.FileOffset) : 0u;
-
-        var patches = Trampoline.BuildCodePatches();
-        int activePatchCount = patches.Count(p => p.TargetLib != Trampoline.LIB_MMPCM || mmpcmMap != null);
-        int total = activePatchCount + 1 + (mmpcmMap != null ? 1 : 0);
-
-        int fd = open($"/proc/{musePid}/mem", O_RDWR);
+        int total = restoreEntries.Count + (regionAddr != 0 ? 1 : 0) + (mmpcmMap != null && mmpcmCaveAddr != 0 ? 1 : 0);
+        int fd = open($"/proc/{musePid}/mem", O_RDWR | O_CLOEXEC);
         if (fd < 0)
             return new PatchRestoreResult(false, musePid, 0, total, $"open-mem-failed:errno={Marshal.GetLastWin32Error()}");
 
         try
         {
             int ok = 0;
-            long museStartTime = ReadProcessStartTime(musePid);
-            byte[] seqBuf = new byte[4];
-            if (ReadMem(fd, mmfBase + Trampoline.OFF_HDR + 0x8cu, seqBuf))
+            if (hdrAddr != 0)
             {
-                uint curSeq = BitConverter.ToUInt32(seqBuf, 0);
-                if (curSeq > 0) RecordHdrSeq(musePid, museStartTime, curSeq);
+                byte[] seqBuf = new byte[4];
+                if (ReadMem(fd, hdrAddr + 0x8cu, seqBuf))
+                {
+                    uint curSeq = BitConverter.ToUInt32(seqBuf, 0);
+                    if (curSeq > 0) RecordHdrSeq(musePid, museStartTime, curSeq);
+                }
             }
 
             bool preserveRetiredProbe = false;
-            int probeOff = (int)(Trampoline.OFF_PROBE_CODE - Trampoline.OFF_3B_CODE);
+            uint probeAddr = regionAddr + (uint)probeOff;
+
             // Step 1: Restore call-sites in REVERSE order under multi-thread SIGSTOP/SIGCONT bracket.
             // If libgstmmpcmsink.so is mapped, atomically retire active CodeProbe (+12: 01D10120 -> 00BF0220 = nop; movs r0, #2 = GST_PAD_PROBE_REMOVE)
             // so any in-flight or future buffer on active/paused audioconvert:sink pads self-removes cleanly instead of faulting into zeroed code.
             RunUnderSigStopBracket(musePid, () =>
             {
-                for (int i = patches.Count - 1; i >= 0; i--)
+                for (int i = restoreEntries.Count - 1; i >= 0; i--)
                 {
-                    var p = patches[i];
-                    if (p.TargetLib == Trampoline.LIB_MMPCM && mmpcmMap == null)
-                        continue;
-                    uint baseAddr = p.TargetLib == Trampoline.LIB_FF ? ffBase
-                                  : (p.TargetLib == Trampoline.LIB_MMPCM ? mmpcmBase : mmfBase);
-                    byte[] stock = ReadDiskBytes(p.TargetLib, p.FileOffset, p.Expected.Length) ?? p.Expected;
+                    var (_, addr, stock) = restoreEntries[i];
                     byte[] cur = new byte[stock.Length];
-                    if (ReadMem(fd, baseAddr + p.FileOffset, cur) && cur.SequenceEqual(stock))
+                    if (ReadMem(fd, addr, cur) && cur.SequenceEqual(stock))
                     {
                         ok++;
                         continue;
                     }
-                    if (WriteMem(fd, baseAddr + p.FileOffset, stock))
+                    if (WriteMem(fd, addr, stock))
                     {
                         byte[] rb = new byte[stock.Length];
-                        if (ReadMem(fd, baseAddr + p.FileOffset, rb) && rb.SequenceEqual(stock))
+                        if (ReadMem(fd, addr, rb) && rb.SequenceEqual(stock))
                             ok++;
                     }
                 }
 
-                if (mmpcmMap != null)
+                if (mmpcmMap != null && regionAddr != 0)
                 {
                     byte[] probeHead = new byte[Trampoline.CodeProbeRetiredStub.Length];
-                    if (ReadMem(fd, mmfBase + Trampoline.OFF_PROBE_CODE, probeHead))
+                    if (ReadMem(fd, probeAddr, probeHead))
                     {
                         bool isActiveProbe = probeHead.AsSpan(0, 12).SequenceEqual(Trampoline.CodeProbe.AsSpan(0, 12)) &&
                             probeHead.AsSpan(12, 4).SequenceEqual(Trampoline.CodeProbe.AsSpan(12, 4));
                         bool isAlreadyRetired = probeHead.SequenceEqual(Trampoline.CodeProbeRetiredStub);
                         if (isActiveProbe)
                         {
-                            if (WriteMem(fd, mmfBase + Trampoline.OFF_PROBE_CODE + 12u, Trampoline.CodeProbeRetirePatch))
+                            if (WriteMem(fd, probeAddr + 12u, Trampoline.CodeProbeRetirePatch))
                                 preserveRetiredProbe = true;
                         }
                         else if (isAlreadyRetired)
@@ -1146,65 +1306,63 @@ public static unsafe class MusePatcher
             // Step 3: Restore trampoline & mmpcm cave regions under multi-thread SIGSTOP/SIGCONT.
             RunUnderSigStopBracket(musePid, () =>
             {
-                byte[] stockRegion = ReadDiskBytes(Trampoline.LIB_MMF, Trampoline.OFF_3B_CODE, Trampoline.REGION_LEN)
-                    ?? new byte[Trampoline.REGION_LEN];
-                byte[] expectedRegion = (byte[])stockRegion.Clone();
-                if (preserveRetiredProbe)
+                if (regionAddr != 0)
                 {
-                    Buffer.BlockCopy(Trampoline.CodeProbeRetiredStub, 0, expectedRegion, probeOff, Trampoline.CodeProbeRetiredStub.Length);
-                }
+                    byte[] stockRegion = (hasRegionDiskOff && !string.IsNullOrEmpty(mmfDiskPath) ? ReadDiskBytes(mmfDiskPath, regionDiskOff, regionLen) : null)
+                        ?? new byte[regionLen];
+                    byte[] expectedRegion = (byte[])stockRegion.Clone();
+                    if (preserveRetiredProbe)
+                    {
+                        Buffer.BlockCopy(Trampoline.CodeProbeRetiredStub, 0, expectedRegion, probeOff, Trampoline.CodeProbeRetiredStub.Length);
+                    }
 
-                byte[] curReg = new byte[expectedRegion.Length];
-                if (ReadMem(fd, mmfBase + Trampoline.OFF_3B_CODE, curReg) && curReg.SequenceEqual(expectedRegion))
-                {
-                    ok++;
-                }
-                else if (preserveRetiredProbe)
-                {
-                    int tailOff = probeOff + Trampoline.CodeProbeRetiredStub.Length;
-                    bool preOk = WriteMem(fd, mmfBase + Trampoline.OFF_3B_CODE, expectedRegion.AsSpan(0, probeOff).ToArray());
-                    bool postOk = WriteMem(fd, mmfBase + Trampoline.OFF_3B_CODE + (uint)tailOff, expectedRegion.AsSpan(tailOff).ToArray());
-                    if (preOk && postOk)
+                    byte[] curReg = new byte[expectedRegion.Length];
+                    if (ReadMem(fd, regionAddr, curReg) && curReg.SequenceEqual(expectedRegion))
+                    {
+                        ok++;
+                    }
+                    else if (preserveRetiredProbe)
+                    {
+                        int tailOff = probeOff + Trampoline.CodeProbeRetiredStub.Length;
+                        bool preOk = WriteMem(fd, regionAddr, expectedRegion.AsSpan(0, probeOff).ToArray());
+                        bool postOk = WriteMem(fd, regionAddr + (uint)tailOff, expectedRegion.AsSpan(tailOff).ToArray());
+                        if (preOk && postOk)
+                        {
+                            byte[] rb = new byte[expectedRegion.Length];
+                            if (ReadMem(fd, regionAddr, rb) && rb.SequenceEqual(expectedRegion))
+                                ok++;
+                        }
+                    }
+                    else if (WriteMem(fd, regionAddr, expectedRegion))
                     {
                         byte[] rb = new byte[expectedRegion.Length];
-                        if (ReadMem(fd, mmfBase + Trampoline.OFF_3B_CODE, rb) && rb.SequenceEqual(expectedRegion))
+                        if (ReadMem(fd, regionAddr, rb) && rb.SequenceEqual(expectedRegion))
                             ok++;
                     }
                 }
-                else if (WriteMem(fd, mmfBase + Trampoline.OFF_3B_CODE, expectedRegion))
-                {
-                    byte[] rb = new byte[expectedRegion.Length];
-                    if (ReadMem(fd, mmfBase + Trampoline.OFF_3B_CODE, rb) && rb.SequenceEqual(expectedRegion))
-                        ok++;
-                }
 
-                // Restore 4-byte swCh scratch cell @ 0x14c430 back to exact stock ELF shdr disk bytes
-                var mmfRwMap = FindRwMapping(musePid, "libmmfplayer.so.0.0.0");
-                if (mmfRwMap != null &&
-                    mmfBase + Trampoline.OFF_SW_CHANNELS_RW >= mmfRwMap.Start &&
-                    mmfBase + Trampoline.OFF_SW_CHANNELS_RW + 4u <= mmfRwMap.End)
+                // Restore 4-byte swCh scratch cell back to exact stock bytes
+                if (swChAddr != 0 && swChOrig != null && swChOrig.Length == 4)
                 {
-                    byte[] stockSwCh = ReadDiskBytes(Trampoline.LIB_MMF, Trampoline.OFF_SW_CHANNELS_DISK, 4) ?? Trampoline.EXPECTED_SW_CHANNELS_STOCK;
                     byte[] curSwCh = new byte[4];
-                    if (ReadMem(fd, mmfBase + Trampoline.OFF_SW_CHANNELS_RW, curSwCh) && !curSwCh.SequenceEqual(stockSwCh))
+                    if (ReadMem(fd, swChAddr, curSwCh) && !curSwCh.SequenceEqual(swChOrig))
                     {
-                        WriteMem(fd, mmfBase + Trampoline.OFF_SW_CHANNELS_RW, stockSwCh);
+                        WriteMem(fd, swChAddr, swChOrig);
                     }
                 }
 
-                if (mmpcmMap != null)
+                if (mmpcmMap != null && mmpcmCaveAddr != 0)
                 {
-                    byte[] stockCave = ReadDiskBytes(Trampoline.LIB_MMPCM, Trampoline.OFF_MMPCM_CAVE, Trampoline.MmpcmCave.Length)
-                        ?? new byte[Trampoline.MmpcmCave.Length];
-                    byte[] curCave = new byte[stockCave.Length];
-                    if (ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, curCave) && curCave.SequenceEqual(stockCave))
+                    byte[] stockCave = new byte[mmpcmCaveLen];
+                    byte[] curCave = new byte[mmpcmCaveLen];
+                    if (ReadMem(fd, mmpcmCaveAddr, curCave) && curCave.SequenceEqual(stockCave))
                     {
                         ok++;
                     }
-                    else if (WriteMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, stockCave))
+                    else if (WriteMem(fd, mmpcmCaveAddr, stockCave))
                     {
-                        byte[] rb = new byte[stockCave.Length];
-                        if (ReadMem(fd, mmpcmBase + Trampoline.OFF_MMPCM_CAVE, rb) && rb.SequenceEqual(stockCave))
+                        byte[] rb = new byte[mmpcmCaveLen];
+                        if (ReadMem(fd, mmpcmCaveAddr, rb) && rb.SequenceEqual(stockCave))
                             ok++;
                     }
                 }
@@ -1225,6 +1383,22 @@ public static unsafe class MusePatcher
         }
     }
 
+    private static bool IsRelroWritableVma(ProcVma map, IReadOnlyList<ElfSegmentInfo>? segs)
+    {
+        if (map.IsExec || segs == null || segs.Count == 0) return false;
+        ulong vmaOff = map.FileOffset;
+        ulong vmaEnd = vmaOff + (map.End > map.Start ? (map.End - map.Start) : 0UL);
+        foreach (var seg in segs)
+        {
+            if (!seg.IsWrite) continue;
+            ulong segPageStart = seg.Offset & ~0xFFFUL;
+            ulong segPageEnd = (seg.Offset + seg.FileSz + 0xFFFUL) & ~0xFFFUL;
+            if (vmaOff < segPageEnd && vmaEnd > segPageStart)
+                return true;
+        }
+        return false;
+    }
+
     public static List<RxpVerifyEntry> VerifyStockRxp(int musePid)
     {
         var results = new List<RxpVerifyEntry>();
@@ -1232,16 +1406,26 @@ public static unsafe class MusePatcher
         var prefixes = new[] { "libmmfplayer.so", "libgstffmpeg.so", "libgstmmpcmsink.so" };
         var maps = ElfInspector.ReadProcMaps(musePid);
         bool hasMmpcmMapped = maps.Any(m => ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so") && m.IsExec);
+        uint probeFileOffset = Trampoline.OFF_PROBE_CODE;
+        var discovered = DiscoverFirmwareForProcess(musePid, maps);
+        if (discovered.Ok) probeFileOffset = discovered.ProbeOffset;
+
         int fd = open($"/proc/{musePid}/mem", O_RDONLY | 0x80000);
         if (fd < 0) return results;
         try
         {
             foreach (var prefix in prefixes)
             {
+                IReadOnlyList<ElfSegmentInfo>? segs = discovered.Ok
+                    ? (prefix == "libmmfplayer.so" ? discovered.MmfSegments
+                        : (prefix == "libgstffmpeg.so" ? discovered.FfSegments : discovered.MmpcmSegments))
+                    : null;
                 foreach (var map in maps)
                 {
                     if (!ElfInspector.MatchesLibPrefix(map.Path, prefix)) continue;
-                    if (!map.IsRead || map.IsWrite) continue; // Verify both r-xp and r--p (.rodata)
+                    if (!map.IsRead || map.IsWrite) continue; // Verify r-xp and immutable r--p (.rodata)
+                    // Skip Full-RELRO r--p VMAs (.data.rel.ro / .got inside PT_LOAD[PF_R|PF_W]), which ld.so relocates at load time!
+                    if (IsRelroWritableVma(map, segs)) continue;
                     if (!File.Exists(map.Path)) continue;
                     long fileLen = new FileInfo(map.Path).Length;
                     if ((long)map.FileOffset >= fileLen) continue;
@@ -1257,7 +1441,7 @@ public static unsafe class MusePatcher
                     string label = $"{map.Path}[{map.Perms}@0x{map.FileOffset:x}]";
                     if (!isMatch && hasMmpcmMapped && prefix == "libmmfplayer.so" && map.IsExec)
                     {
-                        long probeRel = (long)Trampoline.OFF_PROBE_CODE - (long)map.FileOffset;
+                        long probeRel = (long)probeFileOffset - (long)map.FileOffset;
                         if (probeRel >= 0 && probeRel + Trampoline.CodeProbeRetiredStub.Length <= len &&
                             memBuf.AsSpan((int)probeRel, Trampoline.CodeProbeRetiredStub.Length).SequenceEqual(Trampoline.CodeProbeRetiredStub))
                         {
@@ -1359,7 +1543,7 @@ public static unsafe class MusePatcher
             foreach (var line in File.ReadLines($"/proc/{musePid}/maps"))
             {
                 if (!line.Contains("r-xp", StringComparison.Ordinal)) continue;
-                if (!hasMmf && line.Contains("libmmfplayer.so.0.0.0", StringComparison.Ordinal)) hasMmf = true;
+                if (!hasMmf && line.Contains("libmmfplayer.so", StringComparison.Ordinal)) hasMmf = true;
                 else if (!hasFf && line.Contains("libgstffmpeg.so", StringComparison.Ordinal)) hasFf = true;
                 if (hasMmf && hasFf) return true;
             }
@@ -1440,6 +1624,16 @@ public static unsafe class MusePatcher
         public int Pid { get; set; }
         public long StartTime { get; set; }
         public string PatchMode { get; set; } = "";
+        public string FirmwareId { get; set; } = "";
+        public string DiscoveryMode { get; set; } = "";
+        public ulong RegionAddress { get; set; }
+        public int RegionLength { get; set; }
+        public int ProbeOffsetInRegion { get; set; }
+        public ulong HdrAddress { get; set; }
+        public ulong SwChAddress { get; set; }
+        public string SwChOriginalHex { get; set; } = "";
+        public ulong MmpcmCaveAddress { get; set; }
+        public int MmpcmCaveLength { get; set; }
         public List<AppliedPatchEntry> Entries { get; set; } = new();
     }
 

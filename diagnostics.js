@@ -17,7 +17,7 @@ function buildSystemProbeCommand() {
         'echo "=== MUSE MAPS ==="',
         'MPID=$(pidof muse-server 2>/dev/null | awk \'{print $1}\'); [ -n "$MPID" ] && grep -E "libmmfplayer|libgstffmpeg|libgstmmpcmsink|libavcodec|libgstreamer" /proc/$MPID/maps 2>/dev/null || true',
         'echo "=== PATHS ==="',
-        'ls -la /usr/share/dotnet/shared/Microsoft.NETCore.App/ /etc/mmfw_player.ini /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini /etc/plusplayer_whitelist_conf.ini /usr/etc/plusplayer_whitelist_conf.ini /etc/multimedia/plusplayer_whitelist_conf.ini /hal/etc/multimedia/plusplayer_whitelist_conf.ini /usr/share/wrt/app/src/runtime.js 2>/dev/null || true',
+        'ls -la /usr/share/dotnet/shared/Microsoft.NETCore.App/ /etc/mmfw_player.ini /hal/etc/multimedia/mmfw_player.ini /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini /etc/multimedia/models/plusplayer_whitelist_conf.ini /etc/multimedia/plusplayer_whitelist_conf.ini /hal/etc/multimedia/plusplayer_whitelist_conf.ini /etc/plusplayer_whitelist_conf.ini /usr/etc/plusplayer_whitelist_conf.ini /usr/lib*/gstreamer-1.0/libgstaudiobuffersplit.so /usr/share/wrt/app/src/runtime.js 2>/dev/null || true',
         'echo "=== LIB SHA256 ==="',
         'sha256sum /usr/lib*/libmmfplayer.so.0.* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so 2>/dev/null || true'
     ].join('; ');
@@ -30,7 +30,8 @@ function buildAudioProbeCommand() {
         'echo "=== ALSA CARDS ==="',
         'cat /proc/asound/cards 2>/dev/null || true',
         'echo "=== ALSA CONTROLS ==="',
-        'for c in 0 1 2 3; do amixer -c $c controls 2>/dev/null | grep -iE "main out|earc|arc|spdif|pass through|dnse|dec0|dec1|speaker|symphony|atmos|sound mode" | sed "s/^/c$c: /"; done',
+        'for c in 0 1 2 3; do amixer -c $c controls 2>/dev/null | grep -iE "main out|earc|arc|spdif|pass through|mch pcm|dnse|dec0|dec1|speaker|symphony|atmos|sound mode" | sed "s/^/c$c: /"; done',
+        'amixer -c 0 cget \'name=mch pcm output channel\' 2>/dev/null || true',
         'echo "=== SPEAKER SELECTION ==="',
         'vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null || buxton2ctl get system file/private/sound/feature/SpeakerSelection 2>/dev/null || true',
         'echo "=== AVOC ==="',
@@ -44,7 +45,7 @@ function buildArchiveCommand(opts) {
         'mkdir -p ' + BUNDLE_DIR,
         'rm -f ' + BUNDLE_TMP_PATH,
         'FILES=""',
-        'for f in /usr/lib*/libmmfplayer.so.0.* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so /etc/mmfw_player.ini /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini /etc/plusplayer_whitelist_conf.ini /usr/etc/plusplayer_whitelist_conf.ini /etc/multimedia/plusplayer_whitelist_conf.ini /hal/etc/multimedia/plusplayer_whitelist_conf.ini /usr/share/wrt/app/src/runtime.js; do [ -f "$f" ] && FILES="$FILES $f"; done'
+        'for f in /usr/lib*/libmmfplayer.so.0.* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so /etc/mmfw_player.ini /hal/etc/multimedia/mmfw_player.ini /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini /etc/multimedia/models/plusplayer_whitelist_conf.ini /etc/multimedia/plusplayer_whitelist_conf.ini /hal/etc/multimedia/plusplayer_whitelist_conf.ini /etc/plusplayer_whitelist_conf.ini /usr/etc/plusplayer_whitelist_conf.ini /usr/share/wrt/app/src/runtime.js; do [ -f "$f" ] && FILES="$FILES $f"; done'
     ];
     if (includeSdp) {
         parts.push('SDP=$(find /lib/modules /usr/lib/modules -name "sdp_alsa.ko" -type f 2>/dev/null | awk \'NR==1{print}\')');
@@ -113,7 +114,8 @@ function formatFullReport(info) {
     if (Buffer.byteLength(out, 'utf8') > MAX_REPORT_BYTES) {
         var suffix = '\n[... truncated to 256 KB ...]\n';
         var maxPrefixBytes = MAX_REPORT_BYTES - Buffer.byteLength(suffix, 'utf8');
-        out = new Buffer(out, 'utf8').slice(0, maxPrefixBytes).toString('utf8') + suffix;
+        var buf = typeof Buffer.from === 'function' ? Buffer.from(out, 'utf8') : new Buffer(out, 'utf8');
+        out = buf.slice(0, maxPrefixBytes).toString('utf8') + suffix;
     }
     return out;
 }

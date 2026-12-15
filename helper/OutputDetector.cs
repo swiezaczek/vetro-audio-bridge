@@ -37,7 +37,8 @@ public sealed record AudioOutputState(
     DateTime ProbedAtUtc = default,
     string? DnseAiSound = null,
     int? AlsaAutoVol = null,
-    int? AlsaSoundMode = null)
+    int? AlsaSoundMode = null,
+    string MchPcmOutCh = "n/a")
 {
     public static bool IsSymphonySelection(int? sel) =>
         sel is 8 or 12 or 17;
@@ -97,7 +98,7 @@ public sealed record AudioOutputState(
         $"{Ok}|{SpeakerSelection}|{EarcOn}|{ArcOn}|{SymphonyOn}|{WifiConnected}|{BtKernelOut}|{ExternalSpeaker}|{IsEffectivePassThrough}";
 
     public string TelemetryFingerprint() =>
-        $"{Fingerprint()}|{SpdifFormat}|{PassThrough}|{MainOutSource}|{Dec0Locked}|{Dec0Codec}|{AtmosPresent}|{Dec0Channels}|{MainOutMuted}|{DnseScene}|{Dnse3dOn}|{DnseAiSound}|{AlsaAutoVol}|{AlsaSoundMode}";
+        $"{Fingerprint()}|{SpdifFormat}|{PassThrough}|{MainOutSource}|{Dec0Locked}|{Dec0Codec}|{AtmosPresent}|{Dec0Channels}|{MainOutMuted}|{DnseScene}|{Dnse3dOn}|{DnseAiSound}|{AlsaAutoVol}|{AlsaSoundMode}|{MchPcmOutCh}";
 }
 
 public static unsafe class OutputDetector
@@ -609,6 +610,7 @@ public static unsafe class OutputDetector
             string? dnseAiSound = NativeAlsa.TryReadIntVector("dnse ai sound", out string aiVec) ? aiVec : null;
             int? alsaAutoVol = NativeAlsa.TryReadInt("dnse auto vol", out int avVal) ? avVal : (int?)null;
             int? alsaSoundMode = NativeAlsa.TryReadInt("sound mode", out int smVal) ? smVal : (int?)null;
+            string mchPcmOutCh = NativeAlsa.TryReadOptionalEnumName("mch pcm output channel", out string mchOutName, out _) ? mchOutName : "n/a";
 
             bool earcOn = earcOk && earcVal;
             bool arcOn = arcOk && arcVal;
@@ -618,7 +620,7 @@ public static unsafe class OutputDetector
                 true, spk, earcOn, arcOn, symphOn, wifiOn, btOn, externalSpk,
                 spdifFmt, passThrough, mainOutSrc, dec0Locked, dec0Codec, atmosPresent,
                 Dec0Channels: null, MainOutMuted: mainOutMuted, DnseScene: dnseScene, Dnse3dOn: dnse3dOn, ProbedAtUtc: startedUtc,
-                DnseAiSound: dnseAiSound, AlsaAutoVol: alsaAutoVol, AlsaSoundMode: alsaSoundMode);
+                DnseAiSound: dnseAiSound, AlsaAutoVol: alsaAutoVol, AlsaSoundMode: alsaSoundMode, MchPcmOutCh: mchPcmOutCh);
         }
         catch
         {
@@ -657,6 +659,7 @@ public static unsafe class OutputDetector
                 "echo \"AISOUND|$(amixer -c 0 cget 'name=dnse ai sound' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"AVALSA|$(amixer -c 0 cget 'name=dnse auto vol' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"SMALSA|$(amixer -c 0 cget 'name=sound mode' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"MCHPCM|$(amixer -c 0 cget 'name=mch pcm output channel' 2>/dev/null | grep -E 'Item #|: *values=' | tr '\\n' ';')\"; " +
                 dec0ChCmd;
 
             DateTime startedUtc = DateTime.UtcNow;
@@ -706,6 +709,8 @@ public static unsafe class OutputDetector
         string? dnseAiSound = ParseAlsaVector(map.GetValueOrDefault("AISOUND"));
         int? alsaAutoVol = ParseAlsaInt(map.GetValueOrDefault("AVALSA"));
         int? alsaSoundMode = ParseAlsaInt(map.GetValueOrDefault("SMALSA"));
+        string mchPcmOutCh = ParseAlsaEnumOrValue(map.GetValueOrDefault("MCHPCM"));
+        if (mchPcmOutCh == "unknown") mchPcmOutCh = "n/a";
 
         bool ok = spk.HasValue || earc.HasValue || arc.HasValue;
         bool earcOn = earc == true;
@@ -717,7 +722,7 @@ public static unsafe class OutputDetector
 
         return new AudioOutputState(
             ok, spk, earcOn, arcOn, symphOn, wifiOn, btOn, externalSpk,
-            spdifFmt, passThrough, mainOutSrc, dec0Locked, dec0Codec, atmosPresent, dec0Channels, mainOutMuted, dnseScene, dnse3dOn, probedAtUtc, dnseAiSound, alsaAutoVol, alsaSoundMode);
+            spdifFmt, passThrough, mainOutSrc, dec0Locked, dec0Codec, atmosPresent, dec0Channels, mainOutMuted, dnseScene, dnse3dOn, probedAtUtc, dnseAiSound, alsaAutoVol, alsaSoundMode, mchPcmOutCh);
     }
 
     private static string ParseAlsaRawValue(string? s)

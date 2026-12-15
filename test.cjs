@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.5.0-beta.3 identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.5.1-beta identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.5.0-beta.3');
+            assert.strictEqual(m.version, '1.5.1-beta');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
         });
@@ -141,7 +141,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.5.0-beta.3.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.5.1-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
             assert(res.helperInfo && res.helperInfo.dllBytes > 8000, 'helper DLL too small');
@@ -158,12 +158,14 @@ function runAll() {
             assert.strictEqual(r.status, 0, 'self-test failed: ' + r.stdout + '\n' + r.stderr);
             var parsed = helperLib.parseJsonLine(r.stdout);
             assert(parsed && parsed.ok === true && parsed.selfTest === 'PASS', 'unexpected self-test JSON: ' + r.stdout);
-            assert.strictEqual(parsed.patches, 36);
+            assert.strictEqual(parsed.patches, 37);
             assert.strictEqual(parsed.regionBytes, 2474);
             assert.strictEqual(parsed.hdrBytes, 1312);
+            assert.strictEqual(parsed.mmpcmCaveBytes, 76);
             assert.strictEqual(parsed.singlePageHdr, true);
             assert.strictEqual(parsed.tier1LiveProbe, true);
             assert.strictEqual(parsed.option2a, true);
+            assert.strictEqual(parsed.semanticDiscovery, true);
         });
     });
 
@@ -562,17 +564,40 @@ function runAll() {
             assert.throws(function () { ppWhitelist.transformWhitelistJson('{"pp_allow_all_HLS_apps":true}'); }, /missing boolean pp_allow_all_HTTP_apps/);
 
             var stStock = ppWhitelist.parseStatusOutput('PP_MOUNTED=0\nPP_JSON_BEGIN\n' + stockJson + '\nPP_JSON_END\n');
-            assert.deepStrictEqual(stStock, { mounted: false, isStock: true, ppAllowAllHttpApps: true });
+            assert.deepStrictEqual(stStock, {
+                available: true,
+                path: ppWhitelist.STOCK_WHITELIST_PATH,
+                mounted: false,
+                isStock: true,
+                ppAllowAllHttpApps: true,
+                reason: ''
+            });
 
-            var stMounted = ppWhitelist.parseStatusOutput('PP_MOUNTED=1\nPP_JSON_BEGIN\n' + res.source + '\nPP_JSON_END\n');
-            assert.deepStrictEqual(stMounted, { mounted: true, isStock: false, ppAllowAllHttpApps: false });
+            var stMounted = ppWhitelist.parseStatusOutput('PP_PATH=/etc/multimedia/models/plusplayer_whitelist_conf.ini\nPP_MOUNTED=1\nPP_JSON_BEGIN\n' + res.source + '\nPP_JSON_END\n');
+            assert.deepStrictEqual(stMounted, {
+                available: true,
+                path: '/etc/multimedia/models/plusplayer_whitelist_conf.ini',
+                mounted: true,
+                isStock: false,
+                ppAllowAllHttpApps: false,
+                reason: ''
+            });
 
             var snippet = ppWhitelist.buildExecStopPostSnippet();
             assert.strictEqual(snippet.indexOf('"'), -1);
             assert.strictEqual(snippet.indexOf("'"), -1);
             assert.strictEqual(snippet.indexOf('\\'), -1);
-            assert(snippet.indexOf('nsenter -t 1 -m -- umount ' + ppWhitelist.STOCK_WHITELIST_PATH) >= 0);
+            assert.strictEqual(snippet.indexOf('${'), -1);
+            assert.strictEqual(snippet.indexOf('%%'), -1);
+            assert(snippet.indexOf('/opt/usr/apps/multimedia/models') >= 0 && snippet.indexOf('/etc/multimedia/models') >= 0);
+            assert(snippet.indexOf('nsenter -t 1 -m -- umount ') >= 0);
             assert(snippet.indexOf('rm -f ' + ppWhitelist.STAGE_WHITELIST_PATH) >= 0);
+
+            var singleSnippet = ppWhitelist.buildExecStopPostSnippet(ppWhitelist.STOCK_WHITELIST_PATH);
+            assert.strictEqual(singleSnippet.indexOf('"'), -1);
+            assert.strictEqual(singleSnippet.indexOf("'"), -1);
+            assert.strictEqual(singleSnippet.indexOf('\\'), -1);
+            assert(singleSnippet.indexOf('nsenter -t 1 -m -- umount ' + ppWhitelist.STOCK_WHITELIST_PATH) >= 0);
         });
     });
 
@@ -1156,7 +1181,8 @@ function runAll() {
                         c.indexOf('TimeoutStopSec=8s') >= 0 &&
                         c.indexOf('--restore-only') >= 0 &&
                         c.indexOf('| head') === -1 &&
-                        c.indexOf(ppWhitelist.STOCK_WHITELIST_PATH) >= 0;
+                        c.indexOf('/opt/usr/apps/multimedia/models') >= 0 &&
+                        c.indexOf('plusplayer_whitelist_conf') >= 0;
                 }));
                 assert.strictEqual(ppMounted, true);
 
@@ -1859,6 +1885,292 @@ function runAll() {
                 assert.strictEqual(cmds.some(function (c) { return c.indexOf('--restore-only') >= 0; }), false, 'stopAndCleanup must skip redundant restoreNow when clean-stopped');
                 assert.strictEqual(cmds.some(function (c) { return c.indexOf('rm -rf ') >= 0; }), true, 'stopAndCleanup must clean WORK_DIR');
             });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('v1.5.1-beta: multi-path pp-whitelist (S95H /etc/multimedia/models, absent, unsupported schema) & startWatcher < 2010 B', function () {
+            assert(ppWhitelist.WHITELIST_CANDIDATE_PATHS.indexOf('/opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini') === 0);
+            assert(ppWhitelist.WHITELIST_CANDIDATE_PATHS.indexOf('/etc/multimedia/models/plusplayer_whitelist_conf.ini') === 1);
+            assert(ppWhitelist.WHITELIST_CANDIDATE_PATHS.length >= 6);
+
+            var stMissing = ppWhitelist.parseStatusOutput('PP_PATH=\nPP_MOUNTED=0\nPP_JSON_BEGIN\nPP_JSON_END\n');
+            assert.deepStrictEqual(stMissing, {
+                available: false,
+                path: '',
+                mounted: false,
+                isStock: false,
+                ppAllowAllHttpApps: null,
+                reason: 'not-found'
+            });
+
+            var stBadSchema = ppWhitelist.parseStatusOutput('PP_PATH=/etc/multimedia/models/plusplayer_whitelist_conf.ini\nPP_MOUNTED=0\nPP_JSON_BEGIN\n{"unrelated":true}\nPP_JSON_END\n');
+            assert.deepStrictEqual(stBadSchema, {
+                available: false,
+                path: '/etc/multimedia/models/plusplayer_whitelist_conf.ini',
+                mounted: false,
+                isStock: false,
+                ppAllowAllHttpApps: null,
+                reason: 'unsupported-schema'
+            });
+
+            var s95hPath = '/etc/multimedia/models/plusplayer_whitelist_conf.ini';
+            var snLoop = ppWhitelist.buildExecStopPostSnippet();
+            var snSingle = ppWhitelist.buildExecStopPostSnippet(s95hPath);
+            [snLoop, snSingle].forEach(function (sn) {
+                assert.strictEqual(sn.indexOf('"'), -1);
+                assert.strictEqual(sn.indexOf("'"), -1);
+                assert.strictEqual(sn.indexOf('\\'), -1);
+                assert.strictEqual(sn.indexOf('${'), -1);
+                assert.strictEqual(sn.indexOf('%%'), -1);
+            });
+            assert(snSingle.indexOf(s95hPath) >= 0);
+
+            var watchCmds = [];
+            var mgr = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    watchCmds.push(cmd);
+                    return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+            var cfg = configLib.normalize({});
+            return mgr.startWatcher(cfg, { parentGraceSec: 45 }).then(function () {
+                return mgr.startWatcher(cfg, { parentGraceSec: 45, ppWhitelistPath: s95hPath });
+            }).then(function () {
+                return mgr.startWatcher(cfg, { parentGraceSec: 90 });
+            }).then(function () {
+                var srCmds = watchCmds.filter(function (c) { return c.indexOf('systemd-run') >= 0; });
+                assert.strictEqual(srCmds.length, 3);
+                for (var i = 0; i < srCmds.length; i++) {
+                    // Reserve +12 B headroom for 10-digit Linux /proc/pid/stat starttime ticks vs host -1
+                    assert(Buffer.byteLength(srCmds[i], 'utf8') + 12 < 2010, 'startWatcher command must leave >=12 B headroom below 2010 B, got ' + Buffer.byteLength(srCmds[i], 'utf8'));
+                    assert.strictEqual(srCmds[i].indexOf('\\'), -1, 'startWatcher must contain zero backslashes');
+                }
+                assert(srCmds[0].indexOf('/etc/multimedia/models') >= 0, 'cold-boot ExecStopPost must cover /etc/multimedia/models');
+                assert(srCmds[1].indexOf(s95hPath) >= 0, 'targeted ExecStopPost must unmount resolved S95H path');
+                assert(srCmds[2].indexOf('--parent-grace-sec 90') >= 0, 'custom parentGraceSec must still stay within budget');
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('v1.5.1-beta: non-fatal syncHttpRouting when whitelist absent preserves routeHttpToMuse & allows WRT hook', function () {
+            var tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-nohttp-'));
+            var wrtProfile = require('./wrt-profile.js');
+            var savedCfg = configLib.normalize({ enabled: true, routeHttpToMuse: true, wrtDeviceProfile: false });
+            var wrtStatusChecks = 0;
+            var ppReadCalls = 0;
+            var plugin = pluginFactory({
+                dir: __dirname,
+                config: {
+                    get: function () { return savedCfg; },
+                    set: function (v) { savedCfg = v; }
+                },
+                execute: function (cmd) {
+                    if (cmd.indexOf('PP_JSON_BEGIN') >= 0) {
+                        ppReadCalls++;
+                        return Promise.resolve({ stdout: 'PP_PATH=\nPP_MOUNTED=0\nPP_JSON_BEGIN\nPP_JSON_END\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf(wrtProfile.STOCK_RUNTIME_PATH) >= 0) {
+                        wrtStatusChecks++;
+                        return Promise.resolve({ stdout: 'MOUNTED=0\nSHA=' + wrtProfile.STOCK_RUNTIME_SHA256 + '\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('UNIT=') >= 0) {
+                        return Promise.resolve({ stdout: 'UNIT=active\nNATIVE=inactive\n{"state":"active","output":"earc"}\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: '', exit_code: 0 });
+                }
+            });
+
+            function postCfg(bodyObj) {
+                return new Promise(function (resolve) {
+                    var req = new EventEmitter();
+                    req.method = 'POST';
+                    var res = {
+                        statusCode: 0,
+                        headers: {},
+                        body: '',
+                        writableEnded: false,
+                        writeHead: function (c, h) { res.statusCode = c; res.headers = h || {}; },
+                        end: function (b) { res.body = String(b || ''); res.writableEnded = true; resolve(res); }
+                    };
+                    assert.strictEqual(plugin.route(req, res, 'config'), true);
+                    req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'));
+                    req.emit('end');
+                });
+            }
+
+            return plugin.start().then(function () {
+                var st = plugin.status();
+                assert.strictEqual(st.lastError, null, 'missing whitelist must NOT set lastError on start');
+                assert.strictEqual(savedCfg.routeHttpToMuse, true, 'missing whitelist must NOT roll back routeHttpToMuse on start');
+                assert.strictEqual(st.httpRouting.available, false);
+                assert.strictEqual(st.httpRouting.reason, 'not-found');
+                assert(wrtStatusChecks > 0, 'WRT status refresh must still run after unavailable whitelist');
+                return postCfg({ soundMode: 'dialog', dialogBoostDb: 6 });
+            }).then(function (res) {
+                assert.strictEqual(res.statusCode, 200, 'POST /config must succeed when whitelist is absent: ' + res.body);
+                var st2 = plugin.status();
+                assert.strictEqual(st2.lastError, null, 'POST /config must NOT set lastError when whitelist is absent');
+                assert.strictEqual(savedCfg.routeHttpToMuse, true, 'POST /config must NOT roll back routeHttpToMuse');
+                assert.strictEqual(savedCfg.soundMode, 'dialog');
+                plugin.onAgent(true);
+                return new Promise(function (resolve) { setTimeout(resolve, 40); });
+            }).then(function () {
+                var st3 = plugin.status();
+                assert.strictEqual(st3.lastError, null, 'onAgent(true) must NOT set lastError when whitelist is absent');
+                assert.strictEqual(savedCfg.routeHttpToMuse, true, 'onAgent(true) must NOT roll back routeHttpToMuse');
+                assert(ppReadCalls >= 1);
+                return plugin.stop();
+            }).then(function () {
+                try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('v1.5.1-beta: read-only mchPcmOutCh & firmwareProfile telemetry (status, UI, diagnostics, zero ALSA writes)', function () {
+            var diag = require('./diagnostics.js');
+            var sysCmd = diag.buildSystemProbeCommand();
+            var audCmd = diag.buildAudioProbeCommand();
+            var arcCmd = diag.buildArchiveCommand({});
+            assert(sysCmd.indexOf('/etc/multimedia/models/plusplayer_whitelist_conf.ini') >= 0);
+            assert(sysCmd.indexOf('/hal/etc/multimedia/mmfw_player.ini') >= 0);
+            assert(sysCmd.indexOf('libgstaudiobuffersplit.so') >= 0);
+            assert(audCmd.indexOf('mch pcm output channel') >= 0 && audCmd.indexOf('cget') >= 0);
+            assert(arcCmd.indexOf('/etc/multimedia/models/plusplayer_whitelist_conf.ini') >= 0);
+            assert(Buffer.byteLength(sysCmd, 'utf8') < 1500);
+            assert(Buffer.byteLength(audCmd, 'utf8') < 1500);
+            assert(Buffer.byteLength(arcCmd, 'utf8') < 1500);
+
+            // Strictly enforce read-only constraint: ZERO ALSA writes to 'mch pcm output channel' anywhere in helper or JS!
+            var alsaFiles = [
+                path.join(__dirname, 'helper', 'NativeAlsa.cs'),
+                path.join(__dirname, 'helper', 'OutputDetector.cs'),
+                path.join(__dirname, 'helper', 'TvDspGuard.cs'),
+                path.join(__dirname, 'helper', 'Program.cs'),
+                path.join(__dirname, 'diagnostics.js'),
+                path.join(__dirname, 'helper-manager.js')
+            ];
+            for (var fi = 0; fi < alsaFiles.length; fi++) {
+                var txt = fs.readFileSync(alsaFiles[fi], 'utf8');
+                assert(!/cset[^\r\n]*mch\s+pcm/i.test(txt), alsaFiles[fi] + ' must NEVER cset mch pcm output channel');
+                assert(!/Write[A-Za-z]*\s*\([^\)]*mch\s+pcm/i.test(txt), alsaFiles[fi] + ' must NEVER write mch pcm output channel via NativeAlsa');
+            }
+
+            // Status passthrough from status.json
+            var tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-mch-'));
+            var stPath = path.join(tmpDir, 'status.json');
+            fs.writeFileSync(stPath, JSON.stringify({
+                state: 'active',
+                output: 'earc',
+                spdifFormat: 'MCH PCM',
+                passThrough: 'off',
+                mchPcmOutCh: '7.1ch',
+                firmwareProfile: 's95h-tizen9',
+                discoveryMode: 'verified-baseline'
+            }), 'utf8');
+            var plugin = pluginFactory({ statusPath: stPath });
+            var st = plugin.status();
+            assert.strictEqual(st.mchPcmOutCh, '7.1ch');
+            assert.strictEqual(st.firmwareProfile, 's95h-tizen9');
+            assert.strictEqual(st.discoveryMode, 'verified-baseline');
+            try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+
+            // UI mock DOM check for mchPcmOutCh, firmwareProfile, and unavailable httpRouting
+            var html = ui.renderPage('1.5.1-beta');
+            var scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+            var els = {};
+            function mkEl(id) {
+                if (!els[id]) {
+                    els[id] = { id: id, value: '', textContent: '', checked: false, disabled: false, className: '', style: { display: '' }, addEventListener: function () {} };
+                }
+                return els[id];
+            }
+            var sandbox = {
+                document: { getElementById: mkEl, execCommand: function () { return true; } },
+                window: { location: { href: 'http://192.168.1.10:8080/p/audio-bridge/ui' } },
+                fetch: function () {
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        text: function () {
+                            return Promise.resolve(JSON.stringify({
+                                helper: {
+                                    state: 'active',
+                                    output: 'earc',
+                                    spdifFormat: 'MCH PCM',
+                                    passThrough: 'off',
+                                    mchPcmOutCh: '7.1ch',
+                                    firmwareProfile: 's95h-tizen9',
+                                    capabilities: { arch: 'armv7l', patchMode: 'native-layer0a' }
+                                },
+                                httpRouting: { available: false, reason: 'not-found', mounted: false },
+                                config: { enabled: true }
+                            }));
+                        }
+                    });
+                },
+                setInterval: null, clearInterval: null, Promise: Promise
+            };
+            vm.runInNewContext(scriptMatch[1], sandbox);
+            return new Promise(function (resolve) { setTimeout(resolve, 20); }).then(function () {
+                assert(els.stSpdif.textContent.indexOf('MCH PCM: 7.1ch') >= 0, 'stSpdif must display read-only MCH PCM: 7.1ch, got: ' + els.stSpdif.textContent);
+                assert(els.stCaps.textContent.indexOf('s95h-tizen9') >= 0, 'stCaps must display firmwareProfile, got: ' + els.stCaps.textContent);
+                assert(els.stHttp.textContent.indexOf('Unavailable (not-found)') >= 0, 'stHttp must display Unavailable (not-found), got: ' + els.stHttp.textContent);
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('v1.5.1-beta: SemanticPatcher --discover-check verifies S90C & S95H retail binaries when present', function () {
+            var s90c = ['E:\\tmp\\vna_live_re\\libmmfplayer.so.0.0.0', 'E:\\tmp\\vna_live_re\\libgstffmpeg.so', 'E:\\tmp\\verify_round3\\libgstmmpcmsink.so'];
+            var s95h = [
+                'E:\\tmp\\s95h-issue1\\rootfs\\usr\\lib\\libmmfplayer.so.0.0.0',
+                'E:\\tmp\\s95h-issue1\\rootfs\\usr\\lib\\gstreamer-1.0\\libgstffmpeg.so',
+                'E:\\tmp\\s95h-issue1\\rootfs\\usr\\lib\\gstreamer-1.0\\libgstmmpcmsink.so'
+            ];
+            var haveS90c = s90c.every(function (p) { return fs.existsSync(p); });
+            var haveS95h = s95h.every(function (p) { return fs.existsSync(p); });
+            if (!haveS90c && !haveS95h) return;
+
+            var dotnet = pack.resolveDotnetExe();
+            var dll = path.join(__dirname, 'helper', 'bin', 'Release', 'netcoreapp3.1', 'audio-bridge.dll');
+            function runDiscover(paths) {
+                var r = childProcess.spawnSync(dotnet, ['--roll-forward', 'Major', dll, '--discover-check'].concat(paths), { encoding: 'utf8' });
+                assert.strictEqual(r.status, 0, '--discover-check failed: ' + r.stdout + '\n' + r.stderr);
+                return JSON.parse(r.stdout);
+            }
+            if (haveS90c) {
+                var d90 = runDiscover(s90c);
+                assert.strictEqual(d90.ok, true);
+                assert.strictEqual(d90.firmwareId, 's90c-tizen9');
+                assert.strictEqual(d90.patchCount, 37);
+                assert.strictEqual(d90.degradedOptional.length, 0);
+                assert.strictEqual(d90.mmpcmCaveLength, 76);
+                assert.strictEqual(d90.swChannelsStackOffset, '0x1c');
+            }
+            if (haveS95h) {
+                var d95 = runDiscover(s95h);
+                assert.strictEqual(d95.ok, true);
+                assert.strictEqual(d95.firmwareId, 's95h-tizen9');
+                assert.strictEqual(d95.patchCount, 37);
+                assert.strictEqual(d95.degradedOptional.length, 0);
+                assert.strictEqual(d95.mmpcmCaveOffset, '0xbd78');
+                assert.strictEqual(d95.mmpcmCaveLength, 76);
+                assert.strictEqual(d95.swChannelsStackOffset, '0x24');
+                var retCh = d95.patches.filter(function (p) { return p.label === 'mmf_ret_channels'; })[0];
+                assert.strictEqual(retCh.fileOffset, '0x63fc8');
+                assert.strictEqual(retCh.replacementHex, '0998');
+                var initMl = d95.patches.filter(function (p) { return p.label === 'mmpcm_no_maxlat_init'; })[0];
+                assert.strictEqual(initMl.fileOffset, '0x5840');
+                assert.strictEqual(initMl.replacementHex, '00bf00bf');
+            }
         });
     });
 
