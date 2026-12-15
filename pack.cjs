@@ -5,6 +5,7 @@ var os = require('os');
 var path = require('path');
 var zlib = require('zlib');
 var crypto = require('crypto');
+var vm = require('vm');
 var childProcess = require('child_process');
 
 var pluginHostPath = process.env.VETRO_PLUGIN_HOST || 'e:/VETRO/app/service/plugin-host.js';
@@ -55,6 +56,230 @@ function buildHelper(rootDir) {
     };
 }
 
+// [CM1]: 100% ES5 & CSP-safe LF normalization + comment/indentation compaction for .vplugin bundle.
+// Preserves all string literals (including multiline continuations), regex literals (including after if/while/for/with),
+// dot-property keywords (e.g. obj.in / 2), and line breaks (zero ASI risk), validating via vm.Script.
+var REGEX_PREV_KEYWORDS = {
+    'return': 1, 'case': 1, 'throw': 1, 'typeof': 1, 'void': 1,
+    'delete': 1, 'in': 1, 'instanceof': 1, 'new': 1, 'else': 1, 'do': 1
+};
+var COND_PAREN_KEYWORDS = {
+    'if': 1, 'while': 1, 'for': 1, 'with': 1
+};
+
+function canStartRegex(prevKind, prevWord) {
+    if (prevKind === 'none' || prevKind === 'punct') return true;
+    if (prevKind === 'word' && REGEX_PREV_KEYWORDS[prevWord]) return true;
+    return false;
+}
+
+function isIdentStart(ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$';
+}
+
+function isIdentPart(ch) {
+    return isIdentStart(ch) || (ch >= '0' && ch <= '9');
+}
+
+function compactJsForBundle(source, filename) {
+    var src = String(source || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    var out = '';
+    var i = 0;
+    var n = src.length;
+    var prevKind = 'none'; // 'none' | 'punct' | 'word' | 'value'
+    var prevWord = '';
+    var prevWasDot = false;
+    var parenStack = [];
+    var curLine = 0;
+    var protectedLines = Object.create(null);
+
+    while (i < n) {
+        var ch = src[i];
+        var next = i + 1 < n ? src[i + 1] : '';
+
+        // String literal ('...' or "...") — preserve verbatim, protect any continuation lines from trimming
+        if (ch === "'" || ch === '"') {
+            var q = ch;
+            var sStart = i++;
+            while (i < n) {
+                var sc = src[i++];
+                if (sc === '\\') {
+                    if (i < n) {
+                        if (src[i] === '\n') {
+                            protectedLines[curLine] = true;
+                            curLine++;
+                            protectedLines[curLine] = true;
+                        }
+                        i++;
+                    }
+                } else if (sc === q) {
+                    break;
+                } else if (sc === '\n') {
+                    protectedLines[curLine] = true;
+                    curLine++;
+                    protectedLines[curLine] = true;
+                }
+            }
+            out += src.slice(sStart, i);
+            prevKind = 'value';
+            prevWord = '';
+            prevWasDot = false;
+            continue;
+        }
+
+        // Single-line comment // ...
+        if (ch === '/' && next === '/') {
+            i += 2;
+            while (i < n && src[i] !== '\n') i++;
+            continue;
+        }
+
+        // Block comment /* ... */ (preserve a newline if multiline, else space to keep tokens separated)
+        if (ch === '/' && next === '*') {
+            i += 2;
+            var hasNl = false;
+            while (i < n) {
+                if (src[i] === '\n') hasNl = true;
+                if (src[i] === '*' && i + 1 < n && src[i + 1] === '/') {
+                    i += 2;
+                    break;
+                }
+                i++;
+            }
+            if (hasNl) {
+                out += '\n';
+                curLine++;
+            } else {
+                out += ' ';
+            }
+            continue;
+        }
+
+        // Regex literal /.../flags — preserve verbatim
+        if (ch === '/' && canStartRegex(prevKind, prevWord)) {
+            var rStart = i++;
+            var inClass = false;
+            while (i < n) {
+                var rc = src[i++];
+                if (rc === '\\') {
+                    if (i < n) i++;
+                } else if (rc === '[') {
+                    inClass = true;
+                } else if (rc === ']') {
+                    inClass = false;
+                } else if (rc === '/' && !inClass) {
+                    break;
+                } else if (rc === '\n') {
+                    curLine++;
+                    break;
+                }
+            }
+            while (i < n && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z'))) i++;
+            out += src.slice(rStart, i);
+            prevKind = 'value';
+            prevWord = '';
+            prevWasDot = false;
+            continue;
+        }
+
+        // Identifier / keyword (dot-accessed property names like obj.in are values, never keywords)
+        if (isIdentStart(ch)) {
+            var wStart = i++;
+            while (i < n && isIdentPart(src[i])) i++;
+            var word = src.slice(wStart, i);
+            out += word;
+            if (prevWasDot) {
+                prevKind = 'value';
+                prevWord = '';
+            } else {
+                prevKind = 'word';
+                prevWord = word;
+            }
+            prevWasDot = false;
+            continue;
+        }
+
+        // Number
+        if (ch >= '0' && ch <= '9') {
+            var nStart = i++;
+            while (i < n && (isIdentPart(src[i]) || src[i] === '.')) i++;
+            out += src.slice(nStart, i);
+            prevKind = 'value';
+            prevWord = '';
+            prevWasDot = false;
+            continue;
+        }
+
+        // Whitespace
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\f' || ch === '\v') {
+            out += ch;
+            if (ch === '\n') curLine++;
+            i++;
+            continue;
+        }
+
+        // Track condition parentheses: if (...), while (...), for (...), with (...) can be followed by a regex literal
+        if (ch === '(') {
+            parenStack.push(prevKind === 'word' && Boolean(COND_PAREN_KEYWORDS[prevWord]));
+            out += ch;
+            prevKind = 'punct';
+            prevWord = '';
+            prevWasDot = false;
+            i++;
+            continue;
+        }
+        if (ch === ')') {
+            var wasCondParen = parenStack.length > 0 ? parenStack.pop() : false;
+            out += ch;
+            prevKind = wasCondParen ? 'punct' : 'value';
+            prevWord = '';
+            prevWasDot = false;
+            i++;
+            continue;
+        }
+        if (ch === ']' || ch === '}') {
+            out += ch;
+            prevKind = ch === '}' ? 'punct' : 'value';
+            prevWord = '';
+            prevWasDot = false;
+            i++;
+            continue;
+        }
+        if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+            out += ch + next;
+            prevKind = 'value';
+            prevWord = '';
+            prevWasDot = false;
+            i += 2;
+            continue;
+        }
+
+        // All other punctuation / operators
+        out += ch;
+        prevKind = 'punct';
+        prevWord = '';
+        prevWasDot = (ch === '.');
+        i++;
+    }
+
+    // Strip leading/trailing indentation and blank lines outside multiline strings while preserving newlines (ASI-safe)
+    var lines = out.split('\n');
+    var kept = [];
+    for (var li = 0; li < lines.length; li++) {
+        if (protectedLines[li]) {
+            kept.push(lines[li]);
+        } else {
+            var trimmed = lines[li].replace(/^[ \t]+|[ \t]+$/g, '');
+            if (trimmed.length > 0) kept.push(trimmed);
+        }
+    }
+    var compacted = kept.join('\n') + '\n';
+
+    // Validate compacted ES5 syntax immediately
+    new vm.Script(compacted, { filename: filename || 'bundle.js' });
+    return compacted;
+}
+
 function buildBundle(rootDir, opts) {
     var dir = rootDir || __dirname;
     opts = opts || {};
@@ -72,6 +297,11 @@ function buildBundle(rootDir, opts) {
             throw new Error(name + ' contains binary null bytes');
         }
         var text = buf.toString('utf8');
+        if (/\.js$/i.test(name)) {
+            text = compactJsForBundle(text, name);
+        } else {
+            text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        }
         files[name] = text;
         totalBytes += Buffer.byteLength(text, 'utf8');
     }
@@ -127,6 +357,7 @@ if (require.main === module) {
 module.exports = {
     buildBundle: buildBundle,
     buildHelper: buildHelper,
+    compactJsForBundle: compactJsForBundle,
     resolveDotnetExe: resolveDotnetExe,
     PLUGIN_FILES: PLUGIN_FILES
 };

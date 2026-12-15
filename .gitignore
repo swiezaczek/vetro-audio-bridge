@@ -1,5 +1,7 @@
 helper/bin/
 helper/obj/
+helper-tests/bin/
+helper-tests/obj/
 audio-bridge.dll.gz.b64
 dist/
 *.log

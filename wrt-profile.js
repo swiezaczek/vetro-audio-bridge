@@ -147,16 +147,21 @@ function patchRuntimeSource(stockText) {
 
 // Respawn ONLY the idle wrt-loader pool process ("/usr/bin/wrt-loader 0") without killing active foreground WebApps.
 // Zero backslashes so SamsungTvRootAgent (which doubles backslashes) never corrupts NUL decoding.
+// [N1]: Uses pidof /usr/bin/wrt-loader || pidof wrt-loader (1-5 PIDs) with safe /proc/[0-9]* fallback when pidof is absent or misses (eliminates ~200-280 tr spawns).
 var RESPAWN_IDLE_WRT_SNIPPET =
-    'for p in /proc/[0-9]*; do ' +
-    'pid=${p#/proc/}; ' +
-    '[ "$pid" = "$$" ] && continue; ' +
-    'cl=$(tr "[:cntrl:]" " " < "$p/cmdline" 2>/dev/null || true); ' +
-    'set -- $cl; ' +
-    'if [ "$1" = "/usr/bin/wrt-loader" ] && [ "$2" = "0" ] && [ $# -eq 2 ]; then kill -TERM "$pid" >/dev/null 2>&1 || true; fi; ' +
-    'done; ';
+    '_rw(){ _p=$1; [ "$_p" = "$$" ] && return 0; [ -r "/proc/$_p/cmdline" ] || return 0; cl=$(tr "[:cntrl:]" " " < "/proc/$_p/cmdline" 2>/dev/null || true); set -- $cl; ' +
+    'if [ "$1" = "/usr/bin/wrt-loader" ] && [ "$2" = "0" ] && [ $# -eq 2 ]; then kill -TERM "$_p" >/dev/null 2>&1 || true; fi; }; ' +
+    '_pids=$(pidof /usr/bin/wrt-loader 2>/dev/null || pidof wrt-loader 2>/dev/null || true); ' +
+    'if [ -n "$_pids" ]; then for _pid in $_pids; do _rw "$_pid"; done; ' +
+    'else for _d in /proc/[0-9]*; do _rw "${_d#/proc/}"; done; fi; ';
 
-function buildStatusCommand() {
+function buildStatusCommand(opts) {
+    var skipShaIfUnmounted = Boolean(opts && opts.skipShaIfUnmounted);
+    if (skipShaIfUnmounted) {
+        return 'MOUNTED=$(grep -c " ' + STOCK_RUNTIME_PATH + ' " /proc/1/mountinfo 2>/dev/null || true); ' +
+            'SHA=""; if [ "${MOUNTED:-0}" -gt 0 ]; then SHA=$(nsenter -t 1 -m -- sha256sum ' + STOCK_RUNTIME_PATH + ' 2>/dev/null | cut -d" " -f1); fi; ' +
+            'echo "MOUNTED=${MOUNTED:-0}"; echo "SHA=$SHA"';
+    }
     return 'MOUNTED=$(grep -c " ' + STOCK_RUNTIME_PATH + ' " /proc/1/mountinfo 2>/dev/null || true); ' +
         'SHA=$(nsenter -t 1 -m -- sha256sum ' + STOCK_RUNTIME_PATH + ' 2>/dev/null | cut -d" " -f1); ' +
         'echo "MOUNTED=${MOUNTED:-0}"; echo "SHA=$SHA"';
@@ -199,14 +204,21 @@ function buildInstallFromFileCommand(stagedInputPath) {
         'echo "WRT_MOUNTED=OK"';
 }
 
-function buildUninstallCommand() {
+function buildUninstallCommand(opts) {
+    var skipSha = Boolean(opts && opts.skipSha);
+    var tail = skipSha
+        ? ('MOUNTED=$(grep -c " ' + STOCK_RUNTIME_PATH + ' " /proc/1/mountinfo 2>/dev/null || true); ' +
+           'echo "MOUNTED=${MOUNTED:-0}"')
+        : ('MOUNTED=$(grep -c " ' + STOCK_RUNTIME_PATH + ' " /proc/1/mountinfo 2>/dev/null || true); ' +
+           'SHA=$(nsenter -t 1 -m -- sha256sum ' + STOCK_RUNTIME_PATH + ' 2>/dev/null | cut -d" " -f1); ' +
+           'echo "MOUNTED=${MOUNTED:-0}"; echo "SHA=$SHA"');
+    // [N1]: Respawn idle wrt-loader ONLY when runtime.js was actually bind-mounted and unmounted.
     return 'if grep -q " ' + STOCK_RUNTIME_PATH + ' " /proc/1/mountinfo 2>/dev/null; then ' +
-        'nsenter -t 1 -m -- umount ' + STOCK_RUNTIME_PATH + ' >/dev/null 2>&1 || true; fi; ' +
-        'rm -f ' + STAGE_RUNTIME_PATH + ' ' + STAGE_RUNTIME_PATH + '.tmp; ' +
+        'nsenter -t 1 -m -- umount ' + STOCK_RUNTIME_PATH + ' >/dev/null 2>&1 || true; ' +
         RESPAWN_IDLE_WRT_SNIPPET +
-        'MOUNTED=$(grep -c " ' + STOCK_RUNTIME_PATH + ' " /proc/1/mountinfo 2>/dev/null || true); ' +
-        'SHA=$(nsenter -t 1 -m -- sha256sum ' + STOCK_RUNTIME_PATH + ' 2>/dev/null | cut -d" " -f1); ' +
-        'echo "MOUNTED=${MOUNTED:-0}"; echo "SHA=$SHA"';
+        'fi; ' +
+        'rm -f ' + STAGE_RUNTIME_PATH + ' ' + STAGE_RUNTIME_PATH + '.tmp; ' +
+        tail;
 }
 
 module.exports = {

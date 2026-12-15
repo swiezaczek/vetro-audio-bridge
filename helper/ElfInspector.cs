@@ -1,5 +1,5 @@
+using System.Buffers;
 using System.Buffers.Binary;
-using System.Globalization;
 using System.Text;
 
 namespace AudioBridge;
@@ -35,13 +35,10 @@ internal sealed class ElfInfo
     public bool Is64Bit { get; set; }
     public bool IsLittleEndian { get; set; }
     public ElfMachine Machine { get; set; }
-    public ulong Entry { get; set; }
     public ulong ShOff { get; set; }
     public ushort ShEntSize { get; set; }
     public ushort ShNum { get; set; }
-    public ushort ShStrNdx { get; set; }
     public List<ElfProgramHeader> ProgramHeaders { get; set; } = new();
-    public List<string> NeededLibraries { get; set; } = new();
     public Dictionary<string, ulong> ExportedSymbols { get; set; } = new(StringComparer.Ordinal);
 }
 
@@ -74,20 +71,9 @@ internal sealed class CodecAvailability
 
 internal static class ElfInspector
 {
-    private const uint PT_LOAD = 1;
-    private const uint PT_DYNAMIC = 2;
     private const uint SHT_DYNSYM = 11;
     private const ushort SHN_UNDEF = 0;
     private const byte STT_GNU_IFUNC = 10;
-
-    private const ulong DT_NULL = 0;
-    private const ulong DT_NEEDED = 1;
-    private const ulong DT_STRTAB = 5;
-    private const ulong DT_SYMTAB = 6;
-    private const ulong DT_STRSZ = 10;
-    private const ulong DT_SYMENT = 11;
-    private const ulong DT_HASH = 4;
-    private const ulong DT_GNU_HASH = 0x6ffffef5UL;
 
     // Targeted zero-LOH ELF symbol resolver: reads only ELF header + Phdrs + .dynsym/.dynstr (skips .text)
     // and matches requested ASCII names in raw bytes so 7,500+ unused GStreamer/GLib symbols allocate 0 strings!
@@ -296,18 +282,24 @@ internal static class ElfInspector
         return total;
     }
 
-    public static ElfInfo? ParseFile(string path)
+    internal static bool TryParseElfHeader(ReadOnlySpan<byte> hdr, out bool is64Bit, out ElfMachine machine)
     {
-        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
-        try
-        {
-            var data = File.ReadAllBytes(path);
-            return ParseBytes(data);
-        }
-        catch
-        {
-            return null;
-        }
+        is64Bit = false;
+        machine = ElfMachine.Unknown;
+        if (hdr.Length < 20) return false;
+        if (hdr[0] != 0x7f || hdr[1] != (byte)'E' || hdr[2] != (byte)'L' || hdr[3] != (byte)'F')
+            return false;
+        byte elfClass = hdr[4];
+        byte elfData = hdr[5];
+        if ((elfClass != 1 && elfClass != 2) || (elfData != 1 && elfData != 2))
+            return false;
+        is64Bit = elfClass == 2;
+        bool le = elfData == 1;
+        ushort mach = le
+            ? BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(18, 2))
+            : BinaryPrimitives.ReadUInt16BigEndian(hdr.Slice(18, 2));
+        machine = (ElfMachine)mach;
+        return true;
     }
 
     public static ElfMachine ReadExeMachine(int pid)
@@ -316,115 +308,15 @@ internal static class ElfInspector
         try
         {
             using var fs = new FileStream($"/proc/{pid}/exe", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            var hdr = new byte[64];
-            int n = fs.Read(hdr, 0, hdr.Length);
+            Span<byte> hdr = stackalloc byte[64];
+            int n = fs.Read(hdr);
             if (n < 20) return ElfMachine.Unknown;
-            if (hdr[0] != 0x7f || hdr[1] != (byte)'E' || hdr[2] != (byte)'L' || hdr[3] != (byte)'F')
-                return ElfMachine.Unknown;
-            bool le = hdr[5] == 1;
-            ushort mach = le
-                ? BinaryPrimitives.ReadUInt16LittleEndian(hdr.AsSpan(18, 2))
-                : BinaryPrimitives.ReadUInt16BigEndian(hdr.AsSpan(18, 2));
-            return (ElfMachine)mach;
+            return TryParseElfHeader(hdr.Slice(0, n), out _, out var mach) ? mach : ElfMachine.Unknown;
         }
         catch
         {
             return ElfMachine.Unknown;
         }
-    }
-
-    public static ElfInfo? ParseBytes(ReadOnlySpan<byte> data)
-    {
-        if (data.Length < 52) return null;
-        if (data[0] != 0x7f || data[1] != (byte)'E' || data[2] != (byte)'L' || data[3] != (byte)'F')
-            return null;
-
-        byte elfClass = data[4];
-        byte elfData = data[5];
-        if ((elfClass != 1 && elfClass != 2) || elfData != 1) return null; // ELF32/64 little-endian only
-        bool is64 = elfClass == 2;
-        if (is64 && data.Length < 64) return null;
-
-        var info = new ElfInfo
-        {
-            Is64Bit = is64,
-            IsLittleEndian = true,
-            Machine = (ElfMachine)BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(18, 2))
-        };
-
-        ulong phOff;
-        ushort phEntSize, phNum;
-        if (is64)
-        {
-            info.Entry = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(24, 8));
-            phOff = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(32, 8));
-            info.ShOff = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(40, 8));
-            phEntSize = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(54, 2));
-            phNum = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(56, 2));
-            info.ShEntSize = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(58, 2));
-            info.ShNum = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(60, 2));
-            info.ShStrNdx = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(62, 2));
-        }
-        else
-        {
-            info.Entry = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(24, 4));
-            phOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(28, 4));
-            info.ShOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(32, 4));
-            phEntSize = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(42, 2));
-            phNum = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(44, 2));
-            info.ShEntSize = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(46, 2));
-            info.ShNum = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(48, 2));
-            info.ShStrNdx = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(50, 2));
-        }
-
-        for (int i = 0; i < phNum; i++)
-        {
-            ulong off = phOff + (ulong)i * phEntSize;
-            if (off + phEntSize > (ulong)data.Length) break;
-            int o = (int)off;
-            var ph = new ElfProgramHeader();
-            if (is64)
-            {
-                if (phEntSize < 56) break;
-                ph.Type = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o, 4));
-                ph.Flags = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 4, 4));
-                ph.Offset = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o + 8, 8));
-                ph.VAddr = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o + 16, 8));
-                ph.FileSz = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o + 32, 8));
-                ph.MemSz = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o + 40, 8));
-                ph.Align = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o + 48, 8));
-            }
-            else
-            {
-                if (phEntSize < 32) break;
-                ph.Type = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o, 4));
-                ph.Offset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 4, 4));
-                ph.VAddr = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 8, 4));
-                ph.FileSz = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 16, 4));
-                ph.MemSz = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 20, 4));
-                ph.Flags = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 24, 4));
-                ph.Align = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 28, 4));
-            }
-            info.ProgramHeaders.Add(ph);
-        }
-
-        ParseDynamicAndSymbols(data, info);
-        return info;
-    }
-
-    public static bool TryVAddrToFileOffset(ElfInfo info, ulong vaddr, out ulong fileOffset)
-    {
-        foreach (var ph in info.ProgramHeaders)
-        {
-            if (!ph.IsLoad) continue;
-            if (vaddr >= ph.VAddr && vaddr < ph.VAddr + ph.FileSz)
-            {
-                fileOffset = (vaddr - ph.VAddr) + ph.Offset;
-                return true;
-            }
-        }
-        fileOffset = 0;
-        return false;
     }
 
     public static ulong? ResolveSymbolRuntimeAddress(ElfInfo info, IReadOnlyList<ProcVma> maps, string libPathOrPrefix, string symbolName)
@@ -451,250 +343,222 @@ internal static class ElfInspector
         return null;
     }
 
-    private static void ParseDynamicAndSymbols(ReadOnlySpan<byte> data, ElfInfo info)
+    private static bool TryParseHexUInt64(ReadOnlySpan<byte> hex, out ulong value)
     {
-        bool parsedFromShdr = false;
-        if (info.ShOff != 0 && info.ShNum > 0 && info.ShEntSize >= (info.Is64Bit ? 64 : 40))
+        value = 0;
+        if (hex.IsEmpty || hex.Length > 16) return false;
+        ulong acc = 0;
+        for (int i = 0; i < hex.Length; i++)
         {
-            for (int i = 0; i < info.ShNum; i++)
-            {
-                ulong off = info.ShOff + (ulong)i * info.ShEntSize;
-                if (off + info.ShEntSize > (ulong)data.Length) break;
-                int o = (int)off;
-                uint shType = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 4, 4));
-                if (shType != SHT_DYNSYM) continue;
-
-                ulong symOff, symSize, symEntSize;
-                uint shLink;
-                if (info.Is64Bit)
-                {
-                    symOff = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o + 24, 8));
-                    symSize = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o + 32, 8));
-                    shLink = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 40, 4));
-                    symEntSize = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o + 56, 8));
-                }
-                else
-                {
-                    symOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 16, 4));
-                    symSize = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 20, 4));
-                    shLink = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 24, 4));
-                    symEntSize = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 36, 4));
-                }
-
-                if (shLink >= info.ShNum || symEntSize == 0) continue;
-                ulong strShOff = info.ShOff + (ulong)shLink * info.ShEntSize;
-                if (strShOff + info.ShEntSize > (ulong)data.Length) continue;
-                int so = (int)strShOff;
-                ulong strOff = info.Is64Bit
-                    ? BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(so + 24, 8))
-                    : BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(so + 16, 4));
-                ulong strSize = info.Is64Bit
-                    ? BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(so + 32, 8))
-                    : BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(so + 20, 4));
-
-                ReadSymtab(data, info, symOff, symSize / symEntSize, symEntSize, strOff, strSize);
-                parsedFromShdr = info.ExportedSymbols.Count > 0;
-                break;
-            }
+            byte b = hex[i];
+            uint d;
+            if (b >= (byte)'0' && b <= (byte)'9') d = (uint)(b - (byte)'0');
+            else if (b >= (byte)'a' && b <= (byte)'f') d = (uint)(b - (byte)'a' + 10);
+            else if (b >= (byte)'A' && b <= (byte)'F') d = (uint)(b - (byte)'A' + 10);
+            else return false;
+            acc = (acc << 4) | d;
         }
-
-        // Parse PT_DYNAMIC for DT_NEEDED and fallback DT_SYMTAB/DT_STRTAB when e_shoff == 0
-        var dynPh = info.ProgramHeaders.FirstOrDefault(p => p.IsDynamic);
-        if (dynPh == null || dynPh.Offset + dynPh.FileSz > (ulong)data.Length) return;
-
-        ulong dtSymtab = 0, dtStrtab = 0, dtStrsz = 0, dtSyment = info.Is64Bit ? 24UL : 16UL;
-        ulong dtHash = 0, dtGnuHash = 0;
-        var neededOffsets = new List<ulong>();
-
-        int entSize = info.Is64Bit ? 16 : 8;
-        ulong count = dynPh.FileSz / (ulong)entSize;
-        for (ulong i = 0; i < count; i++)
-        {
-            int o = (int)(dynPh.Offset + i * (ulong)entSize);
-            ulong tag = info.Is64Bit
-                ? BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o, 8))
-                : BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o, 4));
-            ulong val = info.Is64Bit
-                ? BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o + 8, 8))
-                : BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 4, 4));
-            if (tag == DT_NULL) break;
-            switch (tag)
-            {
-                case DT_NEEDED: neededOffsets.Add(val); break;
-                case DT_STRTAB: dtStrtab = val; break;
-                case DT_SYMTAB: dtSymtab = val; break;
-                case DT_STRSZ: dtStrsz = val; break;
-                case DT_SYMENT: if (val > 0) dtSyment = val; break;
-                case DT_HASH: dtHash = val; break;
-                case DT_GNU_HASH: dtGnuHash = val; break;
-            }
-        }
-
-        if (dtStrtab != 0 && dtStrsz > 0 && TryVAddrToFileOffset(info, dtStrtab, out ulong strFileOff))
-        {
-            foreach (ulong noff in neededOffsets)
-            {
-                string? lib = ReadCString(data, strFileOff + noff, strFileOff + dtStrsz);
-                if (!string.IsNullOrEmpty(lib)) info.NeededLibraries.Add(lib);
-            }
-
-            if (!parsedFromShdr && dtSymtab != 0 && TryVAddrToFileOffset(info, dtSymtab, out ulong symFileOff))
-            {
-                ulong symCount = 0;
-                if (dtHash != 0 && TryVAddrToFileOffset(info, dtHash, out ulong hashOff) && hashOff + 8 <= (ulong)data.Length)
-                {
-                    symCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)hashOff + 4, 4));
-                }
-                else if (dtGnuHash != 0 && TryVAddrToFileOffset(info, dtGnuHash, out ulong gnuOff) && gnuOff + 16 <= (ulong)data.Length)
-                {
-                    symCount = EstimateGnuHashSymCount(data, info.Is64Bit, gnuOff);
-                }
-                else if (strFileOff > symFileOff)
-                {
-                    symCount = (strFileOff - symFileOff) / dtSyment;
-                }
-
-                if (symCount > 0 && symCount < 200000)
-                {
-                    ReadSymtab(data, info, symFileOff, symCount, dtSyment, strFileOff, dtStrsz);
-                }
-            }
-        }
+        value = acc;
+        return true;
     }
 
-    private static ulong EstimateGnuHashSymCount(ReadOnlySpan<byte> data, bool is64, ulong gnuOff)
+    private static bool IsAsciiSpace(byte b) => b == (byte)' ' || b == (byte)'\t' || b == (byte)'\r';
+
+    private static ReadOnlySpan<byte> NextToken(ReadOnlySpan<byte> line, ref int idx)
     {
-        int o = (int)gnuOff;
-        uint nbuckets = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o, 4));
-        uint symoffset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 4, 4));
-        uint bloomSize = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 8, 4));
-        ulong bucketsOff = gnuOff + 16 + (ulong)bloomSize * (is64 ? 8UL : 4UL);
-        if (bucketsOff + (ulong)nbuckets * 4 > (ulong)data.Length) return 0;
-
-        uint maxSym = 0;
-        for (uint i = 0; i < nbuckets; i++)
-        {
-            uint b = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)(bucketsOff + i * 4), 4));
-            if (b > maxSym) maxSym = b;
-        }
-        if (maxSym < symoffset) return symoffset;
-
-        ulong chainsOff = bucketsOff + (ulong)nbuckets * 4;
-        uint idx = maxSym;
-        while (true)
-        {
-            ulong cOff = chainsOff + (ulong)(idx - symoffset) * 4;
-            if (cOff + 4 > (ulong)data.Length) break;
-            uint chain = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)cOff, 4));
-            idx++;
-            if ((chain & 1) != 0) break;
-            if (idx > 200000) break;
-        }
-        return idx;
+        int len = line.Length;
+        while (idx < len && IsAsciiSpace(line[idx])) idx++;
+        int start = idx;
+        while (idx < len && !IsAsciiSpace(line[idx])) idx++;
+        return line.Slice(start, idx - start);
     }
 
-    private static void ReadSymtab(ReadOnlySpan<byte> data, ElfInfo info, ulong symOff, ulong symCount, ulong symEntSize, ulong strOff, ulong strSize)
+    private static bool IsRwPrivatePerms(ReadOnlySpan<byte> perms) =>
+        perms.Length == 4 && perms[0] == (byte)'r' && perms[1] == (byte)'w' && perms[2] == (byte)'-' && perms[3] == (byte)'p';
+
+    private static string InternPerms(ReadOnlySpan<byte> perms)
     {
-        ulong strEnd = Math.Min((ulong)data.Length, strOff + strSize);
-        for (ulong i = 0; i < symCount; i++)
+        if (perms.Length == 4 && perms[3] == (byte)'p')
         {
-            ulong off = symOff + i * symEntSize;
-            if (off + symEntSize > (ulong)data.Length) break;
-            int o = (int)off;
+            byte p0 = perms[0], p1 = perms[1], p2 = perms[2];
+            if (p0 == (byte)'r' && p1 == (byte)'-' && p2 == (byte)'x') return "r-xp";
+            if (p0 == (byte)'r' && p1 == (byte)'-' && p2 == (byte)'-') return "r--p";
+            if (p0 == (byte)'r' && p1 == (byte)'w' && p2 == (byte)'-') return "rw-p";
+            if (p0 == (byte)'-' && p1 == (byte)'-' && p2 == (byte)'-') return "---p";
+            if (p0 == (byte)'r' && p1 == (byte)'w' && p2 == (byte)'x') return "rwxp";
+        }
+        return Encoding.ASCII.GetString(perms);
+    }
 
-            uint stName;
-            byte stInfo;
-            ushort stShndx;
-            ulong stValue;
+    private static void ParseProcMapLine(
+        ReadOnlySpan<byte> line,
+        ReadOnlySpan<byte> pathFilterUtf8,
+        ref ProcVma? prevNamedRw,
+        List<ProcVma> list)
+    {
+        int len = line.Length;
+        while (len > 0 && IsAsciiSpace(line[len - 1])) len--;
+        if (len == 0) { prevNamedRw = null; return; }
+        line = line.Slice(0, len);
 
-            if (info.Is64Bit)
+        int idx = 0;
+        var rangeTok = NextToken(line, ref idx);
+        var permsTok = NextToken(line, ref idx);
+        var offTok = NextToken(line, ref idx);
+        var devTok = NextToken(line, ref idx);
+        var inodeTok = NextToken(line, ref idx);
+        if (rangeTok.IsEmpty || permsTok.IsEmpty || offTok.IsEmpty || devTok.IsEmpty || inodeTok.IsEmpty)
+        {
+            prevNamedRw = null;
+            return;
+        }
+
+        while (idx < line.Length && IsAsciiSpace(line[idx])) idx++;
+        ReadOnlySpan<byte> pathTok = idx < line.Length ? line.Slice(idx) : ReadOnlySpan<byte>.Empty;
+        bool hasFilter = !pathFilterUtf8.IsEmpty;
+        bool isAnonRw = pathTok.IsEmpty && IsRwPrivatePerms(permsTok);
+
+        if (hasFilter)
+        {
+            if (isAnonRw)
             {
-                stName = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o, 4));
-                stInfo = data[o + 4];
-                stShndx = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(o + 6, 2));
-                stValue = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(o + 8, 8));
+                if (prevNamedRw != null)
+                {
+                    int d0 = rangeTok.IndexOf((byte)'-');
+                    if (d0 > 0 &&
+                        TryParseHexUInt64(rangeTok.Slice(0, d0), out ulong aStart) &&
+                        TryParseHexUInt64(rangeTok.Slice(d0 + 1), out ulong aEnd) &&
+                        aStart == prevNamedRw.EffectiveEnd)
+                    {
+                        prevNamedRw.CoalescedBssEnd = aEnd;
+                        return;
+                    }
+                }
+                prevNamedRw = null;
+                return;
+            }
+            if (pathTok.IsEmpty || pathTok.IndexOf(pathFilterUtf8) < 0)
+            {
+                prevNamedRw = null;
+                return;
+            }
+        }
+
+        int dash = rangeTok.IndexOf((byte)'-');
+        if (dash <= 0) { prevNamedRw = null; return; }
+        if (!TryParseHexUInt64(rangeTok.Slice(0, dash), out ulong start)) { prevNamedRw = null; return; }
+        if (!TryParseHexUInt64(rangeTok.Slice(dash + 1), out ulong end)) { prevNamedRw = null; return; }
+        if (!TryParseHexUInt64(offTok, out ulong fileOff)) { prevNamedRw = null; return; }
+
+        string perms = InternPerms(permsTok);
+        string path = pathTok.IsEmpty ? "" : Encoding.UTF8.GetString(pathTok);
+        var vma = new ProcVma
+        {
+            Start = start,
+            End = end,
+            Perms = perms,
+            FileOffset = fileOff,
+            Path = path,
+            CoalescedBssEnd = end
+        };
+
+        // #83: Coalesce immediately-following anonymous rw-p VMA (.bss tail pages)
+        if (path.Length == 0 && perms == "rw-p")
+        {
+            if (prevNamedRw != null && start == prevNamedRw.EffectiveEnd)
+            {
+                prevNamedRw.CoalescedBssEnd = end;
             }
             else
             {
-                stName = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o, 4));
-                stValue = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(o + 4, 4));
-                stInfo = data[o + 12];
-                stShndx = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(o + 14, 2));
-            }
-
-            if (stShndx == SHN_UNDEF || stValue == 0) continue;
-            byte stType = (byte)(stInfo & 0xf);
-            if (stType == STT_GNU_IFUNC) continue;
-
-            string? name = ReadCString(data, strOff + stName, strEnd);
-            if (!string.IsNullOrEmpty(name) && !info.ExportedSymbols.ContainsKey(name))
-            {
-                info.ExportedSymbols[name] = stValue;
+                prevNamedRw = null;
             }
         }
-    }
-
-    private static string? ReadCString(ReadOnlySpan<byte> data, ulong offset, ulong limit)
-    {
-        if (offset >= limit || offset >= (ulong)data.Length) return null;
-        int start = (int)offset;
-        int max = (int)Math.Min(limit, (ulong)data.Length);
-        int end = start;
-        while (end < max && data[end] != 0) end++;
-        if (end == start) return null;
-        return Encoding.ASCII.GetString(data.Slice(start, end - start));
-    }
-
-    public static List<ProcVma> ParseProcMaps(string mapsText)
-    {
-        var list = new List<ProcVma>();
-        if (string.IsNullOrEmpty(mapsText)) return list;
-
-        using var sr = new StringReader(mapsText);
-        string? line;
-        while ((line = sr.ReadLine()) != null)
+        else if (path.Length > 0 && perms == "rw-p")
         {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            var parts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 5) continue;
-            int dash = parts[0].IndexOf('-');
-            if (dash <= 0) continue;
-            if (!ulong.TryParse(parts[0].Substring(0, dash), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong start)) continue;
-            if (!ulong.TryParse(parts[0].Substring(dash + 1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong end)) continue;
-            if (!ulong.TryParse(parts[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong fileOff)) continue;
+            prevNamedRw = vma;
+        }
+        else
+        {
+            prevNamedRw = null;
+        }
 
-            string path = parts.Length >= 6 ? string.Join(" ", parts.Skip(5)) : "";
-            var vma = new ProcVma
-            {
-                Start = start,
-                End = end,
-                Perms = parts[1],
-                FileOffset = fileOff,
-                Path = path,
-                CoalescedBssEnd = end
-            };
+        list.Add(vma);
+    }
 
-            // #83: Coalesce immediately-following anonymous rw-p VMA (.bss tail pages)
-            if (list.Count > 0 && string.IsNullOrEmpty(path) && vma.Perms == "rw-p")
+    internal static List<ProcVma> ReadProcMapsFromStream(Stream stream, string? pathFilter = null, int initialBufferSize = 16384)
+    {
+        var list = new List<ProcVma>(string.IsNullOrEmpty(pathFilter) ? 64 : 8);
+        byte[] filterBytes = string.IsNullOrEmpty(pathFilter) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(pathFilter);
+        int bufCap = Math.Max(64, initialBufferSize);
+        byte[] buf = ArrayPool<byte>.Shared.Rent(bufCap);
+        ProcVma? prevNamedRw = null;
+        try
+        {
+            int carry = 0;
+            while (true)
             {
-                var prev = list[list.Count - 1];
-                if (!string.IsNullOrEmpty(prev.Path) && prev.Perms == "rw-p" && vma.Start == prev.EffectiveEnd)
+                if (carry == buf.Length)
                 {
-                    prev.CoalescedBssEnd = vma.End;
+                    if (buf.Length >= 1024 * 1024)
+                    {
+                        // Defensive cap against malformed stream with >1 MiB single line
+                        ParseProcMapLine(buf.AsSpan(0, carry), filterBytes, ref prevNamedRw, list);
+                        carry = 0;
+                    }
+                    else
+                    {
+                        byte[] bigger = ArrayPool<byte>.Shared.Rent(buf.Length * 2);
+                        Buffer.BlockCopy(buf, 0, bigger, 0, carry);
+                        ArrayPool<byte>.Shared.Return(buf);
+                        buf = bigger;
+                    }
+                }
+                int n = stream.Read(buf, carry, buf.Length - carry);
+                if (n <= 0) break;
+                int total = carry + n;
+                int lineStart = 0;
+                while (lineStart < total)
+                {
+                    int relNl = buf.AsSpan(lineStart, total - lineStart).IndexOf((byte)'\n');
+                    if (relNl < 0) break;
+                    ParseProcMapLine(buf.AsSpan(lineStart, relNl), filterBytes, ref prevNamedRw, list);
+                    lineStart += relNl + 1;
+                }
+                carry = total - lineStart;
+                if (carry > 0 && lineStart > 0)
+                {
+                    Buffer.BlockCopy(buf, lineStart, buf, 0, carry);
                 }
             }
-
-            list.Add(vma);
+            if (carry > 0)
+            {
+                ParseProcMapLine(buf.AsSpan(0, carry), filterBytes, ref prevNamedRw, list);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
         }
         return list;
     }
 
-    public static List<ProcVma> ReadProcMaps(int pid)
+    public static List<ProcVma> ParseProcMaps(string mapsText, string? pathFilter = null)
+    {
+        if (string.IsNullOrEmpty(mapsText)) return new List<ProcVma>();
+        byte[] bytes = Encoding.UTF8.GetBytes(mapsText);
+        using var ms = new MemoryStream(bytes, writable: false);
+        return ReadProcMapsFromStream(ms, pathFilter);
+    }
+
+    // [D1]: Zero-LOH streaming /proc/<pid>/maps parser via FileStream + ArrayPool<byte> with optional pathFilter
+    public static List<ProcVma> ReadProcMaps(int pid, string? pathFilter = null)
     {
         if (!Compat.IsLinux() || pid <= 0) return new List<ProcVma>();
         try
         {
-            return ParseProcMaps(File.ReadAllText($"/proc/{pid}/maps"));
+            using var fs = new FileStream($"/proc/{pid}/maps", FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096);
+            return ReadProcMapsFromStream(fs, pathFilter);
         }
         catch
         {

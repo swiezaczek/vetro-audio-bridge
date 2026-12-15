@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
@@ -354,30 +355,38 @@ public static unsafe class MusePatcher
         return SemanticPatcher.DiscoverCached(mmfPath, ffPath, mmpcmPath);
     }
 
-    public static (bool Ok, string Detail) VerifyFirmwareDiskBaselines(int musePid = 0)
+    public static (bool Ok, string Detail) VerifyFirmwareDiskBaselines(int musePid = 0) =>
+        VerifyFirmwareDiskBaselines(musePid, null);
+
+    internal static (bool Ok, string Detail) VerifyFirmwareDiskBaselines(int musePid, IReadOnlyList<ProcVma>? preParsedMaps)
     {
-        var plan = DiscoverFirmwareForProcess(musePid);
+        var plan = DiscoverFirmwareForProcess(musePid, preParsedMaps);
         if (!plan.Ok)
             return (false, plan.Error);
         return (true, $"{plan.FirmwareId}:{plan.DiscoveryMode}");
     }
 
-    public static (bool Ok, string Detail) VerifyMmpcmDiskBaseline(int musePid = 0)
+    public static (bool Ok, string Detail) VerifyMmpcmDiskBaseline(int musePid = 0) =>
+        VerifyMmpcmDiskBaseline(musePid, null);
+
+    internal static (bool Ok, string Detail) VerifyMmpcmDiskBaseline(int musePid, IReadOnlyList<ProcVma>? preParsedMaps)
     {
-        var plan = DiscoverFirmwareForProcess(musePid);
+        var plan = DiscoverFirmwareForProcess(musePid, preParsedMaps);
         if (!plan.Ok)
             return (false, plan.Error);
         return (true, $"{plan.FirmwareId}:{plan.DiscoveryMode}");
     }
 
-    private static bool ReadMem(int fd, uint addr, byte[] buf)
+    private static bool ReadMem(int fd, uint addr, byte[] buf) => ReadMemSlice(fd, addr, buf, buf.Length);
+
+    private static bool ReadMemSlice(int fd, uint addr, byte[] buf, int count)
     {
         int total = 0;
         fixed (byte* p = buf)
         {
-            while (total < buf.Length)
+            while (total < count)
             {
-                long n = pread64(fd, p + total, (IntPtr)(buf.Length - total), (long)addr + total).ToInt64();
+                long n = pread64(fd, p + total, (IntPtr)(count - total), (long)addr + total).ToInt64();
                 if (n < 0)
                 {
                     if (Marshal.GetLastWin32Error() == EINTR) continue;
@@ -504,24 +513,43 @@ public static unsafe class MusePatcher
         return unchecked(museMap.Start + offset);
     }
 
-    public static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null)
+    // [D1]: Cached per-PID live metadata under PatchLock so UpdateLiveHdr & ApplyMmpcmIfMapped avoid redundant /proc/maps & stat calls
+    private static int _cachedLivePid;
+    private static long _cachedLiveStartTime;
+    private static ResolvedFirmwarePlan? _cachedLiveFwPlan;
+    private static bool _cachedLiveSwChOk;
+    private static uint _cachedLiveSwChAddr;
+
+    private static void ClearLivePatchCacheLocked()
+    {
+        _cachedLivePid = 0;
+        _cachedLiveStartTime = -1;
+        _cachedLiveFwPlan = null;
+        _cachedLiveSwChOk = false;
+        _cachedLiveSwChAddr = 0u;
+    }
+
+    public static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null) =>
+        ApplyAll(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms, deviceCaps, null);
+
+    internal static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps, IReadOnlyList<ProcVma>? preParsedMaps)
     {
         lock (PatchLock)
         {
-            return ApplyAllUnlocked(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms, deviceCaps);
+            return ApplyAllUnlocked(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms, deviceCaps, preParsedMaps);
         }
     }
 
     private static RxpMapping? ToRxpMapping(ProcVma? vma) =>
         vma == null ? null : new RxpMapping((uint)vma.Start, (uint)vma.End, (uint)vma.FileOffset, vma.Path);
 
-    private static PatchApplyResult ApplyAllUnlocked(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null)
+    private static PatchApplyResult ApplyAllUnlocked(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null, IReadOnlyList<ProcVma>? preParsedMaps = null)
     {
         mmfBase = hdrMuseAddr = 0;
         syms = null;
 
         // Single-pass /proc/<musePid>/maps parse shared by core mapping lookup + semantic discovery + ELF symbol resolution
-        var allMaps = ElfInspector.ReadProcMaps(musePid);
+        var allMaps = preParsedMaps ?? ElfInspector.ReadProcMaps(musePid);
         var mmfMap   = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libmmfplayer.so")));
         var ffMap    = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstffmpeg.so")));
         var mmpcmMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so")));
@@ -876,6 +904,12 @@ public static unsafe class MusePatcher
                 return new PatchApplyResult(false, false, musePid, applied, false, false, $"write-fail:{failedLabel ?? "unknown"}");
             }
 
+            _cachedLivePid = musePid;
+            _cachedLiveStartTime = museStartTime;
+            _cachedLiveFwPlan = fwPlan;
+            _cachedLiveSwChOk = swChCellOk;
+            _cachedLiveSwChAddr = swChCellOk ? swChRuntimeAddr : 0u;
+
             bool mmpcmPatched = mmpcmMap != null;
             string statusMsg = alreadyAllPatched
                 ? (mmpcmPatched ? "reattached-and-refreshed" : "reattached-awaiting-mmpcm")
@@ -920,23 +954,27 @@ public static unsafe class MusePatcher
             if (musePid <= 1)
                 return new PatchMmpcmResult(false, false, false, 0, "muse-server-not-running");
 
-            var allMaps = ElfInspector.ReadProcMaps(musePid);
-            var mmpcmMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so")));
+            var mmpcmMaps = ElfInspector.ReadProcMaps(musePid, pathFilter: "libgstmmpcmsink.so");
+            var mmpcmMap = ToRxpMapping(mmpcmMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so")));
             if (mmpcmMap == null)
                 return new PatchMmpcmResult(true, false, false, 0, "mmpcm-not-mapped");
 
-            var fwPlan = DiscoverFirmwareForProcess(musePid, allMaps);
+            long curMuseStart = ReadProcessStartTime(musePid);
+            var fwPlan = (_cachedLivePid == musePid && _cachedLiveFwPlan != null && _cachedLiveFwPlan.Ok &&
+                (_cachedLiveStartTime <= 0 || curMuseStart <= 0 || _cachedLiveStartTime == curMuseStart))
+                ? _cachedLiveFwPlan
+                : DiscoverFirmwareForProcess(musePid);
             if (!fwPlan.Ok)
                 return new PatchMmpcmResult(false, true, true, 0, fwPlan.Error);
 
-            if (!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstmmpcmsink.so", fwPlan.MmpcmSegments, fwPlan.MmpcmCaveOffset, out uint mmpcmCaveAddr, (uint)fwPlan.MmpcmCaveBytes.Length))
+            if (!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(mmpcmMaps, "libgstmmpcmsink.so", fwPlan.MmpcmSegments, fwPlan.MmpcmCaveOffset, out uint mmpcmCaveAddr, (uint)fwPlan.MmpcmCaveBytes.Length))
                 return new PatchMmpcmResult(false, false, true, 0, "map-mmpcm-cave-failed");
 
             var mmpcmPatches = fwPlan.MmpcmPatches;
             uint[] patchAddrs = new uint[mmpcmPatches.Count];
             for (int i = 0; i < mmpcmPatches.Count; i++)
             {
-                if (!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstmmpcmsink.so", fwPlan.MmpcmSegments, mmpcmPatches[i].FileOffset, out uint addr, (uint)mmpcmPatches[i].Expected.Length))
+                if (!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(mmpcmMaps, "libgstmmpcmsink.so", fwPlan.MmpcmSegments, mmpcmPatches[i].FileOffset, out uint addr, (uint)mmpcmPatches[i].Expected.Length))
                     return new PatchMmpcmResult(false, false, true, 0, $"map-patch-failed:{mmpcmPatches[i].Label}");
                 patchAddrs[i] = addr;
             }
@@ -980,7 +1018,6 @@ public static unsafe class MusePatcher
                     return new PatchMmpcmResult(false, true, true, 0, "mmpcm-hook-without-cave");
 
                 // Update applied-plan.json with mmpcm cave + entries BEFORE writing to libgstmmpcmsink.so
-                long curMuseStart = ReadProcessStartTime(musePid);
                 var existingPlan = LoadAppliedPlan();
                 if (existingPlan != null && existingPlan.Pid == musePid &&
                     (existingPlan.StartTime <= 0 || curMuseStart <= 0 || existingPlan.StartTime == curMuseStart))
@@ -1110,30 +1147,78 @@ public static unsafe class MusePatcher
         return ok;
     }
 
-    public static bool UpdateLiveHdr(int musePid, uint mmfBase, uint hdrMuseAddr, MuseSymbols? syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady = true, DeviceCapabilities? deviceCaps = null)
+    public static bool UpdateLiveHdr(
+        int musePid,
+        uint mmfBase,
+        uint hdrMuseAddr,
+        MuseSymbols? syms,
+        DspConfig cfg,
+        EffectiveDspPlan plan,
+        bool mmpcmReady = true,
+        DeviceCapabilities? deviceCaps = null,
+        uint? knownSwChRuntimeAddr = null,
+        long knownMuseStartTime = -1)
     {
         if (musePid <= 1 || mmfBase == 0 || hdrMuseAddr == 0 || syms == null) return false;
         lock (PatchLock)
         {
-            var allMaps = ElfInspector.ReadProcMaps(musePid);
-            var fwPlan = DiscoverFirmwareForProcess(musePid, allMaps);
+            long museStart = knownMuseStartTime > 0 ? knownMuseStartTime : ReadProcessStartTime(musePid);
+            ResolvedFirmwarePlan? fwPlan = null;
             bool swChCellOk;
-            uint swChRuntimeAddr = 0u;
-            if (fwPlan.Ok)
+            uint swChRuntimeAddr;
+
+            if (_cachedLivePid == musePid && _cachedLiveFwPlan != null && _cachedLiveFwPlan.Ok &&
+                (_cachedLiveStartTime <= 0 || museStart <= 0 || _cachedLiveStartTime == museStart))
             {
-                swChCellOk = SemanticPatcher.TryMapRwVAddrToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.SwChannelsVaddr, 4u, out swChRuntimeAddr);
+                fwPlan = _cachedLiveFwPlan;
+                if (knownSwChRuntimeAddr.HasValue && knownSwChRuntimeAddr.Value != 0u)
+                {
+                    swChCellOk = true;
+                    swChRuntimeAddr = knownSwChRuntimeAddr.Value;
+                }
+                else
+                {
+                    swChCellOk = _cachedLiveSwChOk;
+                    swChRuntimeAddr = _cachedLiveSwChAddr;
+                }
             }
             else
             {
-                var mmfRwMap = FindRwMapping(musePid, "libmmfplayer.so");
-                swChRuntimeAddr = mmfBase + Trampoline.OFF_SW_CHANNELS_RW;
-                swChCellOk = mmfRwMap != null && swChRuntimeAddr >= mmfRwMap.Start && swChRuntimeAddr + 4u <= mmfRwMap.End;
+                var allMaps = ElfInspector.ReadProcMaps(musePid);
+                var discovered = DiscoverFirmwareForProcess(musePid, allMaps);
+                if (discovered.Ok)
+                {
+                    fwPlan = discovered;
+                    if (knownSwChRuntimeAddr.HasValue && knownSwChRuntimeAddr.Value != 0u)
+                    {
+                        swChCellOk = true;
+                        swChRuntimeAddr = knownSwChRuntimeAddr.Value;
+                    }
+                    else
+                    {
+                        swChCellOk = SemanticPatcher.TryMapRwVAddrToRuntimeAddr(allMaps, "libmmfplayer.so", discovered.MmfSegments, discovered.SwChannelsVaddr, 4u, out swChRuntimeAddr);
+                    }
+                    _cachedLivePid = musePid;
+                    _cachedLiveStartTime = museStart;
+                    _cachedLiveFwPlan = discovered;
+                    _cachedLiveSwChOk = swChCellOk;
+                    _cachedLiveSwChAddr = swChCellOk ? swChRuntimeAddr : 0u;
+                }
+                else
+                {
+                    var mmfRwVma = allMaps.FirstOrDefault(m => m.IsWrite && ElfInspector.MatchesLibPrefix(m.Path, "libmmfplayer.so"));
+                    swChRuntimeAddr = knownSwChRuntimeAddr.HasValue && knownSwChRuntimeAddr.Value != 0u
+                        ? knownSwChRuntimeAddr.Value
+                        : (mmfBase + Trampoline.OFF_SW_CHANNELS_RW);
+                    swChCellOk = mmfRwVma != null && swChRuntimeAddr >= mmfRwVma.Start && (ulong)swChRuntimeAddr + 4UL <= mmfRwVma.EffectiveEnd;
+                }
             }
+
             int fd = open($"/proc/{musePid}/mem", O_RDWR | O_CLOEXEC);
             if (fd < 0) return false;
             try
             {
-                return WriteHdrSeqlock(fd, musePid, ReadProcessStartTime(musePid), mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk, deviceCaps: deviceCaps, fwPlan: fwPlan.Ok ? fwPlan : null, swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null);
+                return WriteHdrSeqlock(fd, musePid, museStart, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null);
             }
             finally
             {
@@ -1152,6 +1237,7 @@ public static unsafe class MusePatcher
 
     private static PatchRestoreResult RestoreToStockUnlocked(int musePid)
     {
+        ClearLivePatchCacheLocked();
         if (musePid <= 1)
         {
             ClearAppliedPlan();
@@ -1408,12 +1494,133 @@ public static unsafe class MusePatcher
         return false;
     }
 
-    public static List<RxpVerifyEntry> VerifyStockRxp(int musePid)
+    private static int ReadExactStream(Stream s, byte[] buf, int count)
+    {
+        int total = 0;
+        while (total < count)
+        {
+            int n = s.Read(buf, total, count - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
+
+    // [D2]: Exact byte-level verification of a streamed chunk against on-disk bytes, allowing ONLY the 18-byte CodeProbeRetiredStub
+    // window [probeRel .. probeRel + retiredStub.Length), including when that window straddles a chunk boundary.
+    internal static bool ChunkMatchesWithOptionalRetiredStub(
+        ReadOnlySpan<byte> mem,
+        ReadOnlySpan<byte> disk,
+        int chunkOffset,
+        long probeRel,
+        ReadOnlySpan<byte> retiredStub)
+    {
+        if (mem.Length != disk.Length) return false;
+        long chunkStart = chunkOffset;
+        long chunkEnd = chunkStart + mem.Length;
+        long stubStart = probeRel;
+        long stubEnd = probeRel + retiredStub.Length;
+
+        if (chunkEnd <= stubStart || chunkStart >= stubEnd)
+            return mem.SequenceEqual(disk);
+
+        int preLen = (int)Math.Max(0L, stubStart - chunkStart);
+        if (preLen > 0 && !mem.Slice(0, preLen).SequenceEqual(disk.Slice(0, preLen)))
+            return false;
+
+        long ovStart = Math.Max(chunkStart, stubStart);
+        long ovEnd = Math.Min(chunkEnd, stubEnd);
+        int memOff = (int)(ovStart - chunkStart);
+        int stubOff = (int)(ovStart - stubStart);
+        int ovLen = (int)(ovEnd - ovStart);
+        if (ovLen > 0 && !mem.Slice(memOff, ovLen).SequenceEqual(retiredStub.Slice(stubOff, ovLen)))
+            return false;
+
+        int postStart = (int)(ovEnd - chunkStart);
+        int postLen = mem.Length - postStart;
+        if (postLen > 0 && !mem.Slice(postStart, postLen).SequenceEqual(disk.Slice(postStart, postLen)))
+            return false;
+
+        return true;
+    }
+
+    internal static bool VerifySegmentStreams(
+        Stream diskStream,
+        Func<int, byte[], int, bool> readMemChunk,
+        int len,
+        bool allowRetiredStub,
+        long probeRel,
+        ReadOnlySpan<byte> retiredStub,
+        out string diskSha256,
+        out string memSha256,
+        out bool exactMatch,
+        out bool retiredStubMatch,
+        int chunkSize = 65536)
+    {
+        diskSha256 = "";
+        memSha256 = "";
+        exactMatch = false;
+        retiredStubMatch = false;
+        if (len <= 0) return false;
+
+        int bufSize = Math.Min(Math.Max(64, chunkSize), 65536);
+        byte[] memChunk = ArrayPool<byte>.Shared.Rent(bufSize);
+        byte[] diskChunk = ArrayPool<byte>.Shared.Rent(bufSize);
+        try
+        {
+            using var diskHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using var memHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            bool canMatchStub = allowRetiredStub &&
+                retiredStub.Length > 0 &&
+                probeRel >= 0 &&
+                probeRel + retiredStub.Length <= len;
+            bool allMatchWithStub = canMatchStub;
+
+            int pos = 0;
+            while (pos < len)
+            {
+                int toRead = Math.Min(bufSize, len - pos);
+                if (!readMemChunk(pos, memChunk, toRead)) return false;
+                if (ReadExactStream(diskStream, diskChunk, toRead) != toRead) return false;
+
+                diskHash.AppendData(diskChunk, 0, toRead);
+                memHash.AppendData(memChunk, 0, toRead);
+
+                if (allMatchWithStub &&
+                    !ChunkMatchesWithOptionalRetiredStub(
+                        memChunk.AsSpan(0, toRead),
+                        diskChunk.AsSpan(0, toRead),
+                        pos,
+                        probeRel,
+                        retiredStub))
+                {
+                    allMatchWithStub = false;
+                }
+                pos += toRead;
+            }
+
+            diskSha256 = Compat.ToHexStringLower(diskHash.GetHashAndReset());
+            memSha256 = Compat.ToHexStringLower(memHash.GetHashAndReset());
+            exactMatch = diskSha256 == memSha256;
+            retiredStubMatch = !exactMatch && allMatchWithStub;
+            return true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(memChunk);
+            ArrayPool<byte>.Shared.Return(diskChunk);
+        }
+    }
+
+    public static List<RxpVerifyEntry> VerifyStockRxp(int musePid) => VerifyStockRxp(musePid, null);
+
+    internal static List<RxpVerifyEntry> VerifyStockRxp(int musePid, IReadOnlyList<ProcVma>? preParsedMaps)
     {
         var results = new List<RxpVerifyEntry>();
         // #56, #62, #66, #83: Drop libgstomx.so, match libmmfplayer.so by prefix, use map.Path, clamp to fileLen - FileOffset
+        // [D2]: Stream 64 KiB chunks via ArrayPool<byte> + IncrementalHash (0 LOH!) while preserving exact retired-probe-18B checks
         var prefixes = new[] { "libmmfplayer.so", "libgstffmpeg.so", "libgstmmpcmsink.so" };
-        var maps = ElfInspector.ReadProcMaps(musePid);
+        var maps = preParsedMaps ?? ElfInspector.ReadProcMaps(musePid);
         bool hasMmpcmMapped = maps.Any(m => ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so") && m.IsExec);
         uint probeFileOffset = Trampoline.OFF_PROBE_CODE;
         var discovered = DiscoverFirmwareForProcess(musePid, maps);
@@ -1441,29 +1648,37 @@ public static unsafe class MusePatcher
                     long avail = Math.Min((long)(map.End - map.Start), fileLen - (long)map.FileOffset);
                     if (avail <= 0 || avail > 64L * 1024 * 1024) continue;
                     int len = (int)avail;
-                    byte[] memBuf = new byte[len];
-                    byte[] diskBuf = ReadDiskBytes(map.Path, (uint)map.FileOffset, len) ?? Array.Empty<byte>();
-                    if (!ReadMem(fd, (uint)map.Start, memBuf) || diskBuf.Length != len) continue;
-                    string diskH = Compat.Sha256HexLower(diskBuf);
-                    string memH = Compat.Sha256HexLower(memBuf);
-                    bool isMatch = diskH == memH;
-                    string label = $"{map.Path}[{map.Perms}@0x{map.FileOffset:x}]";
-                    if (!isMatch && hasMmpcmMapped && prefix == "libmmfplayer.so" && map.IsExec)
+
+                    bool allowRetiredStub = hasMmpcmMapped && prefix == "libmmfplayer.so" && map.IsExec;
+                    long probeRel = (long)probeFileOffset - (long)map.FileOffset;
+                    ulong mapStart = map.Start;
+
+                    try
                     {
-                        long probeRel = (long)probeFileOffset - (long)map.FileOffset;
-                        if (probeRel >= 0 && probeRel + Trampoline.CodeProbeRetiredStub.Length <= len &&
-                            memBuf.AsSpan((int)probeRel, Trampoline.CodeProbeRetiredStub.Length).SequenceEqual(Trampoline.CodeProbeRetiredStub))
+                        using var diskFs = new FileStream(map.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096);
+                        diskFs.Seek((long)map.FileOffset, SeekOrigin.Begin);
+                        if (!VerifySegmentStreams(
+                            diskFs,
+                            (pos, buf, count) => ReadMemSlice(fd, unchecked((uint)(mapStart + (ulong)pos)), buf, count),
+                            len,
+                            allowRetiredStub,
+                            probeRel,
+                            Trampoline.CodeProbeRetiredStub,
+                            out string diskH,
+                            out string memH,
+                            out bool exactMatch,
+                            out bool retiredStubMatch))
                         {
-                            byte[] expectedWithStub = (byte[])diskBuf.Clone();
-                            Buffer.BlockCopy(Trampoline.CodeProbeRetiredStub, 0, expectedWithStub, (int)probeRel, Trampoline.CodeProbeRetiredStub.Length);
-                            if (memBuf.SequenceEqual(expectedWithStub))
-                            {
-                                isMatch = true;
-                                label += " (retired-probe-18B)";
-                            }
+                            continue;
                         }
+
+                        bool isMatch = exactMatch || retiredStubMatch;
+                        string label = $"{map.Path}[{map.Perms}@0x{map.FileOffset:x}]";
+                        if (retiredStubMatch)
+                            label += " (retired-probe-18B)";
+                        results.Add(new RxpVerifyEntry(label, len, diskH, memH, isMatch));
                     }
-                    results.Add(new RxpVerifyEntry(label, len, diskH, memH, isMatch));
+                    catch { }
                 }
             }
         }
@@ -1706,8 +1921,11 @@ public static unsafe class MusePatcher
     }
 
     // Check muse-server architecture & capabilities (fail-closed to tv-dsp-only on aarch64 or missing mmpcmsink)
-    public static DeviceCapabilities ProbeDeviceCapabilities(int musePid)
+    public static DeviceCapabilities ProbeDeviceCapabilities(int musePid) => ProbeDeviceCapabilities(musePid, out _);
+
+    internal static DeviceCapabilities ProbeDeviceCapabilities(int musePid, out List<ProcVma>? parsedMaps)
     {
+        parsedMaps = null;
         var caps = DeviceCapabilities.CreateDefault();
         caps.CgroupMemoryLimitBytes = DeviceCapabilities.ReadCgroupMemoryLimitBytes();
         caps.MemTotalBytes = DeviceCapabilities.ReadMemTotalBytes();
@@ -1724,6 +1942,7 @@ public static unsafe class MusePatcher
         };
 
         var maps = ElfInspector.ReadProcMaps(musePid);
+        parsedMaps = maps;
         var avc = ElfInspector.ProbeLibAvCodec(maps);
         caps.Codecs = new CodecCapabilities
         {

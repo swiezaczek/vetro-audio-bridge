@@ -76,25 +76,22 @@ function shellQuote(s) {
 // Bug Fix #4: f() and g() use $* (not $1..$4 / $1..$3) so 4-arg Get7bandEqualizer uu $b 1 and 5-arg Set7bandEqualizer iii $b $de 0 work cleanly.
 // Hard Safety Interlock: ALWAYS forces dnse 3d sound enable = off BEFORE restoring SoundMode / AI=1 (AI=1 + 3D=on cancels surrounds by -38..-50 dB!).
 // NEVER calls Reset7bandEqualizer (hardcodes save_type=1 -> flash write to .avoc.db!).
+// [H3]/[N7]: Runs amixer -c 0 controls ONCE into PID-scoped /tmp/vab.$$ (eliminates 2x redundant controls scans) and compacts shell syntax for >170 B headroom under 1,997 B CI limit.
 function buildRestoreTvDspSnippet() {
-    return 'm(){ amixer -c 0 $*;};' +
-        'c(){ s=$(m controls|grep -m1 $1);case $s in n*) m cset ${s%%,*} $2;;esac;};' +
-        'set -- x $(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null);case $5 in 0) ' +
-        'c dnse.3d.sound.enable.$ off;' +
+    return 'set -- x $(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null);case $5 in 0) ' +
+        'p=/tmp/vab.$$;m(){ amixer -c 0 $*;};m controls>$p;' +
+        'c(){ s=$(grep -m1 $1 $p);case $s in n*) m $2 ${s%%,*} $3;;esac;};' +
+        'c dnse.3d.sound.enable.$ cset off;' +
         'a=org.tizen.tv.avoc;f(){ busctl --timeout=1 call $a /org/tizen/tv/avoc $a.AvOutputControl $*;};' +
-        'g(){ set -- x $(f $*);[ x$4 = x0 ]&&echo $3||echo x;};' +
-        't=0;k=SoundMode;d=$(g Get$k u 1);l=$(g Get$k u 0);' +
-        'case $d in [0-9]|[0-9][0-9]) [ $d != $l ]&&{ f Set$k uu $d 0;t=1;};;esac;' +
-        '[ $t = 1 ]&&(sleep 0.35 2>/dev/null||sleep 1);' +
-        'k=AutoVolume;d=$(g Get$k u 1);l=$(g Get$k u 0);' +
-        'case $d in 0|1|2) [ $t$d != 0$l ]&&f Set$k uu $d 0;;esac;' +
-        'ai=$(g GetAiAudioSceneBased);' +
-        'case $ai in 0|1) s=$(m controls|grep -m1 dnse.scene.info.$);sc=x;' +
-        'case $s in n*) set -- x $(m cget ${s%%,*}|grep :.values=);sc=${3:-x};;esac;' +
-        'case $ai$t:$sc in 11:*|10:*=0*|10:x|01:*|00:*=[1-9]*) f SetAiAudioSceneBased ii $ai 0;;esac;;esac;' +
+        'g(){ set -- x $(f $*);[ x$4 = x0 ]&&echo $3;};' +
+        't=0;h(){ d=$(g Get$1 u 1);l=$(g Get$1 u 0);};' +
+        'h SoundMode;case x$d in x$l);;x[0-9]|x[0-9][0-9]) f SetSoundMode uu $d 0;t=1;sleep 0.35 2>/dev/null||sleep 1;;esac;' +
+        'h AutoVolume;case $t$d in 0$l);;?[012]) f SetAutoVolume uu $d 0;;esac;' +
+        'i=$(g GetAiAudioSceneBased);set -- x $(c dnse.scene.info.$ cget|grep :.values=);' +
+        'case $i$t:$3 in 01:*|11:*|10:*=0*|10:|00:*=[1-9]*) f SetAiAudioSceneBased ii $i 0;;esac;' +
         'for b in 0 1 2 3 4 5 6;do de=$(g Get7bandEqualizer uu $b 1);le=$(g Get7bandEqualizer uu $b 0);' +
-        'case $de in [0-9]|[0-9][0-9]|100) [ $de != $le ]&&f Set7bandEqualizer iii $b $de 0;;esac;done;' +
-        'c dnse.ai.sound.$ 0,0,0,0,0,0,0,0;;esac';
+        'case x$de in x$le);;x[0-9]|x[0-9][0-9]|x100) f Set7bandEqualizer iii $b $de 0;;esac;done;' +
+        'c dnse.ai.sound.$ cset 0,0,0,0,0,0,0,0;rm -f $p;;esac';
 }
 
 function createHelperManager(opts) {
@@ -216,12 +213,11 @@ function createHelperManager(opts) {
             // UEP-safe signed /bin/sh -c ExecStopPost safety net (zero unsigned .sh files!)
             // Unmounts pp-whitelist RAM bind-mount and runs --restore-only (with shell AVOC DB fallback) ONLY if the watcher did not exit cleanly via clean-stopped sentinel.
             var stopPostCmd = '/bin/sh -c "' + ppWhitelist.buildExecStopPostSnippet(startOpts.ppWhitelistPath) +
-                ';[ -f /tmp/vab.ok ]||{ d=' + DLL_PATH + ';([ -f $d ]&&' + DOTNET_BIN +
-                ' $d --restore-only)||{ ' + buildRestoreTvDspSnippet() + ';};};true"';
+                ';[ -f /tmp/vab.ok ]||{ d=' + DLL_PATH + ';[ -f $d ]&&' + DOTNET_BIN +
+                ' $d --restore-only||{ ' + buildRestoreTvDspSnippet() + ';};};true"';
             var args = [
                 'systemd-run',
                 '--unit=' + UNIT_NAME,
-                '-p', 'Restart=no',
                 '-p', 'TimeoutStopSec=8s',
                 '-p', 'Environment=DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0',
                 '-p', 'StandardOutput=null',
@@ -240,7 +236,7 @@ function createHelperManager(opts) {
                 var a = String(args[i]);
                 cmdParts.push(/^[A-Za-z0-9_./:=+-]+$/.test(a) ? a : shellQuote(a));
             }
-            var cmd = 'rm -f ' + STATUS_PATH + '; ' + cmdParts.join(' ');
+            var cmd = 'rm -f ' + STATUS_PATH + ';' + cmdParts.join(' ');
             return execChecked(cmd, 12000, 'startWatcher').then(function (r) {
                 log('watcher started: ' + UNIT_NAME + ' (parentGrace=' + graceSec + 's)');
                 return r;

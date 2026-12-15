@@ -100,8 +100,16 @@ module.exports = function (ctx) {
     var lastWrtStatus = { mounted: false, currentSha256: '', isStock: true };
     var lastSysStatusAt = 0;
     var SYS_STATUS_CACHE_TTL_MS = 30000;
+    var refreshInFlight = null;
+    var refreshGen = 0;
     var lastDiagnosticReport = '';
     var queue = Promise.resolve();
+
+    function invalidateStatusCache() {
+        lastSysStatusAt = 0;
+        refreshInFlight = null;
+        refreshGen++;
+    }
 
     function noop() {}
     function serial(fn) {
@@ -189,13 +197,21 @@ module.exports = function (ctx) {
         }
     }
 
-    function syncHttpRouting(enableRoute) {
+    function syncHttpRouting(enableRoute, opts) {
         if (typeof ctx.execute !== 'function') {
             return Promise.resolve(lastHttpStatus);
         }
         if (!enableRoute) {
-            return execChecked(ppWhitelist.buildUninstallCommand(lastHttpStatus.path), 8000, 'ppWhitelistUninstall').then(function (r) {
-                lastHttpStatus = ppWhitelist.parseStatusOutput(r && r.stdout);
+            var skipStatus = Boolean(opts && opts.skipStatus);
+            return execChecked(ppWhitelist.buildUninstallCommand(lastHttpStatus.path, { skipStatus: skipStatus }), 8000, 'ppWhitelistUninstall').then(function (r) {
+                var parsed = ppWhitelist.parseStatusOutput(r && r.stdout);
+                if (skipStatus && !parsed.mounted && parsed.ppAllowAllHttpApps === null && lastHttpStatus.available) {
+                    parsed.available = true;
+                    parsed.path = parsed.path || lastHttpStatus.path;
+                    parsed.isStock = true;
+                    parsed.reason = '';
+                }
+                lastHttpStatus = parsed;
                 log('http routing off: mounted=' + lastHttpStatus.mounted + ' allowHttp=' + lastHttpStatus.ppAllowAllHttpApps);
                 return lastHttpStatus;
             });
@@ -295,13 +311,19 @@ module.exports = function (ctx) {
         }).catch(rollbackHttp);
     }
 
-    function syncWrtProfile(enableWrt) {
+    function syncWrtProfile(enableWrt, opts) {
         if (typeof ctx.execute !== 'function') {
             return Promise.resolve(lastWrtStatus);
         }
         if (!enableWrt) {
-            return execChecked(wrtProfile.buildUninstallCommand(), 8000, 'wrtUninstall').then(function (r) {
-                lastWrtStatus = wrtProfile.parseStatusOutput(r && r.stdout);
+            var skipSha = Boolean(opts && opts.skipSha);
+            return execChecked(wrtProfile.buildUninstallCommand({ skipSha: skipSha }), 8000, 'wrtUninstall').then(function (r) {
+                var parsed = wrtProfile.parseStatusOutput(r && r.stdout);
+                if (skipSha && !parsed.mounted && !parsed.currentSha256 && lastWrtStatus.currentSha256) {
+                    parsed.currentSha256 = lastWrtStatus.currentSha256;
+                    parsed.isStock = parsed.currentSha256 === wrtProfile.STOCK_RUNTIME_SHA256;
+                }
+                lastWrtStatus = parsed;
                 log('wrt profile off: mounted=' + lastWrtStatus.mounted + ' stock=' + lastWrtStatus.isStock);
                 return lastWrtStatus;
             });
@@ -355,44 +377,71 @@ module.exports = function (ctx) {
         if (typeof ctx.execute !== 'function') {
             return Promise.resolve(buildLivePayload());
         }
-        // Fast zero-root-FIFO path: when unit is active and system mounts were checked recently (< 30 s),
-        // read fresh /tmp/vetro-audio-bridge/status.json directly in Node instead of spawning 3 root shells every 3 s.
-        if (!forceSystemCheck && lastSysStatusAt > 0 && (Date.now() - lastSysStatusAt) < SYS_STATUS_CACHE_TTL_MS &&
-            lastHelperStatus.unitState === 'active') {
-            var diskHelper = tryReadDiskHelper();
-            if (diskHelper) {
-                lastHelperStatus = {
-                    unitState: lastHelperStatus.unitState,
-                    nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
-                    nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
-                    helper: diskHelper
-                };
+        // [N2]: Zero-root-FIFO fast-path across ALL unitState values (active, inactive / Engine Off, failed, error)
+        // within SYS_STATUS_CACHE_TTL_MS, plus in-flight coalescing so concurrent UI polls never flood the root FIFO.
+        if (!forceSystemCheck && lastSysStatusAt > 0 && (Date.now() - lastSysStatusAt) < SYS_STATUS_CACHE_TTL_MS) {
+            if (lastHelperStatus.unitState === 'active') {
+                var diskHelper = tryReadDiskHelper();
+                if (diskHelper) {
+                    lastHelperStatus = {
+                        unitState: lastHelperStatus.unitState,
+                        nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
+                        nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
+                        helper: diskHelper
+                    };
+                    return Promise.resolve(buildLivePayload());
+                }
+            } else {
                 return Promise.resolve(buildLivePayload());
             }
         }
-        return helper.readStatus().catch(function () {
+        if (!forceSystemCheck && refreshInFlight) {
+            return refreshInFlight;
+        }
+        var myGen = refreshGen;
+        var cfg = getConfig();
+        var skipWrtSha = !cfg.wrtDeviceProfile && !lastWrtStatus.mounted && Boolean(lastWrtStatus.currentSha256);
+        var p = helper.readStatus().catch(function () {
             return lastHelperStatus;
         }).then(function (hs) {
+            if (myGen !== refreshGen) return null;
             lastHelperStatus = hs;
-            return ctx.execute(ppWhitelist.buildStatusCommand(), 4000).catch(function () {
+            return ctx.execute(ppWhitelist.buildStatusCommand(lastHttpStatus.path), 4000).catch(function () {
                 return null;
             });
         }).then(function (pr) {
+            if (myGen !== refreshGen) return null;
             if (pr && pr.stdout) lastHttpStatus = ppWhitelist.parseStatusOutput(pr.stdout);
-            return ctx.execute(wrtProfile.buildStatusCommand(), 4000).catch(function () {
+            return ctx.execute(wrtProfile.buildStatusCommand({ skipShaIfUnmounted: skipWrtSha }), 4000).catch(function () {
                 return null;
             });
         }).then(function (wr) {
-            if (wr && wr.stdout) lastWrtStatus = wrtProfile.parseStatusOutput(wr.stdout);
-            lastSysStatusAt = Date.now();
+            if (myGen === refreshGen) {
+                if (wr && wr.stdout) {
+                    var parsedWrt = wrtProfile.parseStatusOutput(wr.stdout);
+                    if (!parsedWrt.mounted && !parsedWrt.currentSha256 && lastWrtStatus.currentSha256) {
+                        parsedWrt.currentSha256 = lastWrtStatus.currentSha256;
+                        parsedWrt.isStock = parsedWrt.currentSha256 === wrtProfile.STOCK_RUNTIME_SHA256;
+                    }
+                    lastWrtStatus = parsedWrt;
+                }
+                lastSysStatusAt = Date.now();
+            }
+            if (refreshInFlight === p) refreshInFlight = null;
             return buildLivePayload();
+        }, function (err) {
+            if (refreshInFlight === p) refreshInFlight = null;
+            throw err;
         });
+        refreshInFlight = p;
+        return p;
     }
 
     function applyConfigChange(patch) {
         return serial(function () {
             var prev = getConfig();
             var next = saveConfig(patch);
+            invalidateStatusCache();
             lastError = null;
             var watcherRestarted = false;
             var p;
@@ -444,7 +493,7 @@ module.exports = function (ctx) {
             return p.then(function () {
                 log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
                 var expectedFp = expectedHelperFingerprint(next);
-                lastSysStatusAt = 0;
+                invalidateStatusCache();
                 function waitHelperSync(live, left) {
                     if (!next.enabled || !running || typeof ctx.execute !== 'function' || left <= 0) {
                         return live;
@@ -504,10 +553,10 @@ module.exports = function (ctx) {
             return null;
         }).then(function () {
             lastError = null;
-            lastSysStatusAt = 0;
+            invalidateStatusCache();
             return refreshLiveStatus(true);
         }, function (err) {
-            lastSysStatusAt = 0;
+            invalidateStatusCache();
             return refreshLiveStatus(true).catch(function () {}).then(function () {
                 throw err;
             });
@@ -537,7 +586,8 @@ module.exports = function (ctx) {
         if (!connected || !running) return;
         serial(function () {
             if (!running) return null;
-            return refreshLiveStatus().then(function (live) {
+            invalidateStatusCache();
+            return refreshLiveStatus(true).then(function (live) {
                 var cfg = getConfig();
                 var unitActive = live.unitState === 'active';
                 var needsWatcher = cfg.enabled ? !unitActive : unitActive;
@@ -568,7 +618,8 @@ module.exports = function (ctx) {
                 }
                 return step.then(function () {
                     lastError = null;
-                    return refreshLiveStatus();
+                    invalidateStatusCache();
+                    return refreshLiveStatus(true);
                 });
             }).catch(function (err) {
                 lastError = String(err && err.message || err);
@@ -579,23 +630,28 @@ module.exports = function (ctx) {
 
     function stop() {
         running = false;
+        invalidateStatusCache();
         var cleanup = serial(function () {
             log('stopping Lossless Audio Bridge — restoring stock (budget ' + STOP_BUDGET_MS + 'ms)...');
             lastDiagnosticReport = '';
-            return syncWrtProfile(false).catch(function (e) {
-                log('wrt unmount error: ' + (e && e.message || e));
-            }).then(function () {
-                return syncHttpRouting(false).catch(function (e) {
-                    log('http routing unmount error: ' + (e && e.message || e));
+            // [N1]: Stop watcher unit FIRST so watcher runs clean teardown (and ExecStopPost handles pp-whitelist if watcher crashed),
+            // remove redundant diagnostics cleanup (rm -rf WORK_DIR already removes bundle), skip WRT sha256sum, and only respawn idle wrt-loader if actually unmounted.
+            return helper.stopAndCleanup().then(function (rr) {
+                return syncWrtProfile(false, { skipSha: true }).catch(function (e) {
+                    log('wrt unmount error: ' + (e && e.message || e));
+                }).then(function () {
+                    if (lastHttpStatus.mounted || lastHttpStatus.available !== false) {
+                        return syncHttpRouting(false, { skipStatus: true }).catch(function (e) {
+                            log('http routing unmount error: ' + (e && e.message || e));
+                        });
+                    }
+                    return null;
+                }).then(function () {
+                    return rr;
                 });
-            }).then(function () {
-                if (typeof ctx.execute === 'function') {
-                    return ctx.execute(diagnostics.buildCleanupCommand(), 1500).catch(function () {});
-                }
-            }).then(function () {
-                return helper.stopAndCleanup();
             }).then(function (rr) {
                 lastHelperStatus = { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: { state: 'restored-stock' } };
+                invalidateStatusCache();
                 var stopSummary = rr && typeof rr === 'object' ? {
                     ok: rr.ok,
                     message: rr.message,
@@ -914,6 +970,7 @@ module.exports = function (ctx) {
         if (method === 'POST' && cleanSub === 'restore') {
             serial(function () {
                 lastDiagnosticReport = '';
+                invalidateStatusCache();
                 saveConfig({ enabled: false, wrtDeviceProfile: false });
                 // Stop watcher FIRST so --restore-only never races with the running watcher on /proc/<pid>/mem!
                 return helper.stopUnitOnly().catch(function () {}).then(function () {
@@ -933,6 +990,7 @@ module.exports = function (ctx) {
                         nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
                         helper: { state: 'restored-stock' }
                     };
+                    invalidateStatusCache();
                     return rr;
                 });
             }).then(function (r) {

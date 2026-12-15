@@ -95,25 +95,6 @@ internal static class Compat
         return ToHexStringLower(Sha256Hash(data));
     }
 
-    [DllImport("libc", EntryPoint = "readlink", SetLastError = true)]
-    private static extern IntPtr ReadLinkNative([MarshalAs(UnmanagedType.LPStr)] string path, byte[] buf, IntPtr bufsiz);
-
-    public static string? ReadLinkTarget(string path)
-    {
-        if (!_isLinux) return null;
-        try
-        {
-            var buf = new byte[4096];
-            long n = ReadLinkNative(path, buf, (IntPtr)buf.Length).ToInt64();
-            if (n <= 0) return null;
-            return Encoding.UTF8.GetString(buf, 0, (int)n);
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
     public static string Invariant(FormattableString s)
     {
         return FormattableString.Invariant(s);

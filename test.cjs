@@ -2356,6 +2356,413 @@ function runAll() {
         });
     });
 
+    chain = chain.then(function () {
+        return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (including [D1]/[D2]/[D7]) & .vplugin compaction is ES5/CSP-safe and excludes helper-tests', function () {
+            var dotnet = pack.resolveDotnetExe();
+            var csproj = path.join(__dirname, 'helper-tests', 'AudioBridge.Tests.csproj');
+            var b = childProcess.spawnSync(dotnet, ['build', csproj, '-c', 'Release', '--nologo'], {
+                cwd: __dirname,
+                encoding: 'utf8'
+            });
+            assert.strictEqual(b.status, 0, 'helper-tests build failed:\n' + b.stdout + '\n' + b.stderr);
+            var testDll = path.join(__dirname, 'helper-tests', 'bin', 'Release', 'netcoreapp3.1', 'AudioBridge.Tests.dll');
+            var r = childProcess.spawnSync(dotnet, ['--roll-forward', 'Major', testDll], { encoding: 'utf8' });
+            assert.strictEqual(r.status, 0, 'helper-tests failed:\n' + r.stdout + '\n' + r.stderr);
+            var parsed = helperLib.parseJsonLine(r.stdout);
+            assert(parsed && parsed.ok === true && parsed.selfTest === 'PASS', 'unexpected helper-tests JSON: ' + r.stdout);
+            assert.strictEqual(parsed.patches, 37);
+
+            // Verify pack.PLUGIN_FILES excludes helper-tests & .vplugin has compacted LF-only ES5 JS
+            for (var pi = 0; pi < pack.PLUGIN_FILES.length; pi++) {
+                assert.strictEqual(pack.PLUGIN_FILES[pi].indexOf('helper-tests'), -1, 'pack must never include helper-tests');
+            }
+            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.2-beta.vplugin');
+            var bundleRaw = fs.readFileSync(bundlePath, 'utf8');
+            var bundleObj = JSON.parse(bundleRaw);
+            var bundledNames = Object.keys(bundleObj.files);
+            assert.strictEqual(bundledNames.some(function (n) { return n.indexOf('helper-tests') >= 0; }), false, 'bundle must not contain helper-tests');
+            assert(Buffer.byteLength(bundleRaw, 'utf8') < 360000, 'Wave 1 bundle should have large headroom (<360 KB), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
+            for (var bi = 0; bi < bundledNames.length; bi++) {
+                var bn = bundledNames[bi];
+                var btxt = bundleObj.files[bn];
+                assert.strictEqual(btxt.indexOf('\r'), -1, bn + ' inside .vplugin must be LF-normalized (no CR)');
+                if (/\.js$/i.test(bn)) {
+                    new vm.Script(btxt, { filename: 'bundled:' + bn });
+                }
+            }
+            // Verify compacted ui.js renders identical HTML as source ui.js
+            var uiMod = { exports: {} };
+            vm.runInNewContext('(function(module, exports, require){' + bundleObj.files['ui.js'] + '})', { Buffer: Buffer })(uiMod, uiMod.exports, require);
+            assert.strictEqual(uiMod.exports.renderPage('1.5.2-beta'), ui.renderPage('1.5.2-beta'), 'compacted ui.js must render byte-identical HTML');
+
+            // compactJsForBundle edge cases: strings with // and /* */, regex literals with \/ and /*, division, return /re/,
+            // regex after if (...), dot-property keyword division (obj.in / 2), multiline string preservation, block comment newlines
+            var edgeSrc = [
+                "'use strict';",
+                '  // top comment',
+                '  var url = "http://192.168.1.10:8099/api/*keep*/"; // trailing',
+                '  var re1 = /foo\\/bar\\/*baz/gi;',
+                '  var div = (10 / 2) / 5; /* inline comment */',
+                '  var obj = { "in": 12 };',
+                '  var dotDiv = obj.in / 2; var quoteStar = "/*"; // strip-dot-comment',
+                '  var mlStr = "a \\\n  b";',
+                '  function f(x) {',
+                '    if (x) return /a[//]b/.test(x) && /a[/*]b/.test("a*b");',
+                '    return false;',
+                '  }',
+                '  var ifRe = false; if (url) /a[//]b/.test("a/b") && (ifRe = true);',
+                '  var a = 1/*\n*/var b = 2;'
+            ].join('\r\n');
+            var compactedEdge = pack.compactJsForBundle(edgeSrc, 'edge.js');
+            assert.strictEqual(compactedEdge.indexOf('\r'), -1);
+            assert(compactedEdge.indexOf('http://192.168.1.10:8099/api/*keep*/') >= 0, 'string literal with // and /* must be preserved');
+            assert(compactedEdge.indexOf('/foo\\/bar\\/*baz/gi') >= 0, 'regex literal must be preserved');
+            assert.strictEqual(compactedEdge.indexOf('top comment'), -1, 'line comment must be stripped');
+            assert.strictEqual(compactedEdge.indexOf('strip-dot-comment'), -1, 'line comment after obj.in / 2 must be stripped');
+            var edgeSandbox = {};
+            vm.runInNewContext(compactedEdge + '\nthis.res = JSON.stringify([url, re1.test("foo/barbaz"), div, dotDiv, quoteStar, mlStr, f("a/b"), ifRe, a, b]);', edgeSandbox);
+            assert.deepStrictEqual(JSON.parse(edgeSandbox.res), ['http://192.168.1.10:8099/api/*keep*/', true, 1, 6, '/*', 'a   b', true, true, 1, 2]);
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Wave 1 [H3]: buildRestoreTvDspSnippet calls amixer controls ONCE, cleans temp file, handles failures, & gives >=170 B startWatcher headroom', function () {
+            var snip = helperLib.buildRestoreTvDspSnippet();
+            assert(Buffer.byteLength(snip, 'utf8') <= 1030, 'buildRestoreTvDspSnippet must be <= 1030 B, got ' + Buffer.byteLength(snip, 'utf8'));
+            var ppUnknown = ppWhitelist.buildExecStopPostSnippet('');
+            var ppKnown = ppWhitelist.buildExecStopPostSnippet('/usr/etc/plusplayer_whitelist_conf.ini');
+            assert(ppUnknown.indexOf('for i in 1 2 3 4 5') >= 0 && ppUnknown.indexOf('while grep') === -1, 'pp-whitelist ExecStopPost (unknown) must keep bounded 5-iteration loop');
+            assert(ppKnown.indexOf('for i in 1 2 3 4 5') >= 0 && ppKnown.indexOf('while grep') === -1, 'pp-whitelist ExecStopPost (known) must keep bounded 5-iteration loop');
+
+            var watchCmds = [];
+            var mgr = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    watchCmds.push(cmd);
+                    return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+            var cfg = configLib.normalize({});
+            return mgr.startWatcher(cfg, { parentGraceSec: 45 }).then(function () {
+                return mgr.startWatcher(cfg, { parentGraceSec: 90 });
+            }).then(function () {
+                var srCmds = watchCmds.filter(function (c) { return c.indexOf('systemd-run') >= 0; });
+                assert.strictEqual(srCmds.length, 2);
+                assert(srCmds[0].indexOf('--unit=' + helperLib.UNIT_NAME) >= 0 && srCmds[0].indexOf(' -u ') === -1, 'startWatcher(45) must use Tizen-verified --unit=' + helperLib.UNIT_NAME + ' (not -u)');
+                assert(srCmds[1].indexOf('--unit=' + helperLib.UNIT_NAME) >= 0 && srCmds[1].indexOf(' -u ') === -1, 'startWatcher(90) must use Tizen-verified --unit=' + helperLib.UNIT_NAME + ' (not -u)');
+                assert(Buffer.byteLength(srCmds[0], 'utf8') <= 1830, 'startWatcher(45,empty) must be <= 1830 B, got ' + Buffer.byteLength(srCmds[0], 'utf8'));
+                assert(Buffer.byteLength(srCmds[1], 'utf8') <= 1850, 'startWatcher(90,empty) must be <= 1850 B, got ' + Buffer.byteLength(srCmds[1], 'utf8'));
+
+                var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
+                if (fs.existsSync(shBin)) {
+                    var logFile = path.join(os.tmpdir(), 'vab_h3_' + process.pid + '_' + Date.now() + '.log').replace(/\\/g, '/');
+                    function runCounted(spkVal, failBusctl) {
+                        var shScript = [
+                            'vconftool(){ echo "file/private/sound/feature/SpeakerSelection, value = ' + spkVal + ' (int)"; }',
+                            'amixer(){ if [ "$3" = controls ]; then echo "CONTROLS_CALL" >> "' + logFile + '"; echo "numid=188,iface=MIXER,name=\'dnse 3d sound enable\'"; echo "numid=173,iface=MIXER,name=\'dnse scene info\'"; echo "numid=172,iface=MIXER,name=\'dnse ai sound\'"; elif [ "$3" = cset ]; then echo "CSET:$4:$5" >> "' + logFile + '"; else echo "  : values=0,0,0,0"; fi; }',
+                            failBusctl
+                                ? 'busctl(){ return 1; }'
+                                : 'busctl(){ shift 5; echo "CALL:$*" >> "' + logFile + '"; case "$1|$2|$3|$4" in "GetSoundMode|u|1|") echo "ui 5 0";; "GetSoundMode|u|0|") echo "ui 1 0";; "GetAutoVolume|u|1|") echo "ui 0 0";; "GetAutoVolume|u|0|") echo "ui 1 0";; "GetAiAudioSceneBased|||") echo "ii 1 0";; Get7bandEqualizer*) echo "ii 50 0";; *) echo "i 0";; esac; }',
+                            'sleep(){ echo "SLEEP:$1" >> "' + logFile + '"; }',
+                            'rm -f "' + logFile + '"',
+                            snip,
+                            'rc=$?',
+                            'ls /tmp/vab.$$ >/dev/null 2>&1 && echo "LEFTOVER_TMP" >> "' + logFile + '" || true',
+                            '[ -f "' + logFile + '" ] && cat "' + logFile + '" || true',
+                            'rm -f "' + logFile + '"',
+                            'exit $rc'
+                        ].join('\n');
+                        var r = childProcess.spawnSync(shBin, ['-c', shScript], { encoding: 'utf8' });
+                        assert.strictEqual(r.status, 0, 'H3 mock sh failed: ' + r.stderr);
+                        return String(r.stdout || '');
+                    }
+                    var tvOut = runCounted(0, false);
+                    var ctrlMatches = tvOut.match(/CONTROLS_CALL/g) || [];
+                    assert.strictEqual(ctrlMatches.length, 1, 'buildRestoreTvDspSnippet must call amixer controls EXACTLY once on TV speakers, got ' + ctrlMatches.length);
+                    assert.strictEqual(tvOut.indexOf('LEFTOVER_TMP'), -1, 'temp file /tmp/vab.$$ must be removed');
+                    assert(tvOut.indexOf('CSET:numid=188:off') >= 0 && tvOut.indexOf('CSET:numid=188:off') < tvOut.indexOf('CALL:SetSoundMode uu 5 0'), 'Hard Interlock 3D=off before SetSoundMode');
+
+                    var extOut = runCounted(2, false);
+                    assert.strictEqual((extOut.match(/CONTROLS_CALL/g) || []).length, 0, 'external speaker must make 0 amixer controls calls');
+
+                    // Failure path: busctl returns error 1 -> snippet must not crash with syntax error and must still clean temp file
+                    var errOut = runCounted(0, true);
+                    assert.strictEqual(errOut.indexOf('LEFTOVER_TMP'), -1, 'temp file must be cleaned even when busctl fails');
+                    assert(errOut.indexOf('CSET:numid=188:off') >= 0, 'Hard Interlock 3D=off must still run even when busctl fails');
+                }
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Wave 1 [N1]: stop() calls stopUnitOnly first, skips redundant diagnostics cleanup & WRT sha256sum, and wrtUninstall only respawns idle wrt-loader when unmounted', function () {
+            var uFull = wrtProfile.buildUninstallCommand();
+            var uFast = wrtProfile.buildUninstallCommand({ skipSha: true });
+            var ppFull = ppWhitelist.buildUninstallCommand(ppWhitelist.STOCK_WHITELIST_PATH);
+            var ppFastKnown = ppWhitelist.buildUninstallCommand(ppWhitelist.STOCK_WHITELIST_PATH, { skipStatus: true });
+            var ppFastUnknown = ppWhitelist.buildUninstallCommand('', { skipStatus: true });
+            assert.strictEqual(ppFull.indexOf('PP_JSON_BEGIN') >= 0, true, 'default ppWhitelist uninstall keeps full status JSON');
+            [ppFastKnown, ppFastUnknown].forEach(function (cmd) {
+                assert.strictEqual(cmd.indexOf('\\'), -1, 'ppUninstall(skipStatus) must have zero backslashes');
+                assert.strictEqual(cmd.indexOf('PP_JSON_BEGIN'), -1, 'ppUninstall(skipStatus) must skip cat/JSON status');
+                assert.strictEqual(cmd.indexOf('cat '), -1, 'ppUninstall(skipStatus) must not invoke cat');
+                assert(cmd.indexOf('PP_MOUNTED=') >= 0, 'ppUninstall(skipStatus) must still emit PP_MOUNTED=');
+            });
+            assert.strictEqual(uFull.indexOf('\\'), -1, 'wrtUninstall must have zero backslashes');
+            assert.strictEqual(uFast.indexOf('\\'), -1, 'wrtUninstall(skipSha) must have zero backslashes');
+            assert.strictEqual(uFast.indexOf('sha256sum'), -1, 'wrtUninstall(skipSha) must skip sha256sum');
+            assert(uFull.indexOf('pidof /usr/bin/wrt-loader') >= 0 && uFull.indexOf('pidof wrt-loader') >= 0, 'wrtUninstall must try full-path and basename pidof wrt-loader');
+            assert(uFull.indexOf('for _d in /proc/[0-9]*') >= 0, 'wrtUninstall must keep safe /proc/[0-9]* fallback when pidof unavailable or misses');
+            assert(uFull.indexOf('[ -r "/proc/$_p/cmdline" ] || return 0') >= 0, 'wrtUninstall must guard /proc/<pid>/cmdline readability');
+            assert(uFull.indexOf('pidof wrt-loader') < uFull.indexOf('fi; rm -f'), 'RESPAWN_IDLE_WRT_SNIPPET must live strictly inside if grep -q mountinfo branch');
+
+            var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
+            if (fs.existsSync(shBin)) {
+                assert.strictEqual(childProcess.spawnSync(shBin, ['-n', '-c', uFull], { encoding: 'utf8' }).status, 0, 'uFull sh -n failed');
+                assert.strictEqual(childProcess.spawnSync(shBin, ['-n', '-c', uFast], { encoding: 'utf8' }).status, 0, 'uFast sh -n failed');
+                assert.strictEqual(childProcess.spawnSync(shBin, ['-n', '-c', ppFastKnown], { encoding: 'utf8' }).status, 0, 'ppFastKnown sh -n failed');
+                assert.strictEqual(childProcess.spawnSync(shBin, ['-n', '-c', ppFastUnknown], { encoding: 'utf8' }).status, 0, 'ppFastUnknown sh -n failed');
+                // Simulate unmounted pp-whitelist with skipStatus -> zero nsenter calls & PP_MOUNTED=0
+                [ppFastKnown, ppFastUnknown].forEach(function (ppCmd) {
+                    var ppMock = [
+                        'grep(){ if [ "$1" = "-c" ]; then echo 0; fi; return 1; }',
+                        'nsenter(){ echo "PP_NSENTER_CALLED:$*"; }',
+                        ppCmd
+                    ].join('\n');
+                    var rPp = childProcess.spawnSync(shBin, ['-c', ppMock], { encoding: 'utf8' });
+                    assert.strictEqual(rPp.status, 0, 'ppFast mock failed: ' + rPp.stderr);
+                    assert.strictEqual(rPp.stdout.indexOf('PP_NSENTER_CALLED'), -1, 'unmounted ppUninstall(skipStatus) must invoke 0 nsenter calls');
+                    assert(rPp.stdout.indexOf('PP_MOUNTED=0') >= 0, 'unmounted ppUninstall(skipStatus) must output PP_MOUNTED=0, got: ' + rPp.stdout);
+                });
+                // Simulate unmounted /proc/1/mountinfo -> pidof & kill must NEVER be called!
+                var logF = path.join(os.tmpdir(), 'vab_n1_' + process.pid + '_' + Date.now() + '.log').replace(/\\/g, '/');
+                var mockScript = [
+                    'grep(){ return 1; }',
+                    'pidof(){ echo "PIDOF_CALLED" >> "' + logF + '"; echo 9999; }',
+                    'nsenter(){ echo "NSENTER_CALLED:$*" >> "' + logF + '"; }',
+                    'rm -f "' + logF + '"',
+                    uFast,
+                    '[ -f "' + logF + '" ] && cat "' + logF + '" || true',
+                    'rm -f "' + logF + '"'
+                ].join('\n');
+                var rMock = childProcess.spawnSync(shBin, ['-c', mockScript], { encoding: 'utf8' });
+                assert.strictEqual(rMock.status, 0, 'uFast mock failed: ' + rMock.stderr);
+                assert.strictEqual(rMock.stdout.indexOf('PIDOF_CALLED'), -1, 'unmounted WRT must NOT invoke pidof/respawn wrt-loader');
+                assert.strictEqual(rMock.stdout.indexOf('NSENTER_CALLED'), -1, 'unmounted WRT with skipSha must NOT invoke nsenter/sha256sum');
+            }
+
+            // Verify plugin.stop() ordering: stopUnitOnly BEFORE wrtUninstall/ppWhitelistUninstall, zero diagnostics cleanup, zero sha256sum
+            var stopCmds = [];
+            var saved = { enabled: true, routeHttpToMuse: true, wrtDeviceProfile: false };
+            var pl = pluginFactory({
+                id: 'audio-bridge',
+                dir: __dirname,
+                config: { get: function () { return saved; }, set: function (v) { saved = v; } },
+                execute: function (cmd) {
+                    stopCmds.push(cmd);
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                    if (cmd.indexOf('PP_MOUNTED=') >= 0) return Promise.resolve({ stdout: 'PP_PATH=\nPP_MOUNTED=0\nPP_JSON_BEGIN\nPP_JSON_END\n', exit_code: 0 });
+                    if (cmd.indexOf('MOUNTED=') >= 0) return Promise.resolve({ stdout: 'MOUNTED=0\n', exit_code: 0 });
+                    return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                }
+            });
+            return pl.start().then(function () {
+                stopCmds = [];
+                return pl.stop();
+            }).then(function () {
+                var idxStopUnit = -1, idxRmWork = -1, idxWrt = -1, idxDiagClean = -1;
+                for (var i = 0; i < stopCmds.length; i++) {
+                    if (idxStopUnit < 0 && stopCmds[i].indexOf('UNIT_STOPPED=') >= 0) idxStopUnit = i;
+                    if (idxRmWork < 0 && stopCmds[i].indexOf('rm -rf /tmp/vetro-audio-bridge') >= 0) idxRmWork = i;
+                    if (idxWrt < 0 && stopCmds[i].indexOf(wrtProfile.STOCK_RUNTIME_PATH) >= 0) idxWrt = i;
+                    if (stopCmds[i].indexOf('tizen-audio-bins.tar.gz') >= 0) idxDiagClean = i;
+                }
+                assert.strictEqual(idxStopUnit, 0, 'stop() must call stopUnitOnly FIRST (idx=0), got ' + idxStopUnit);
+                assert(idxRmWork > idxStopUnit, 'stop() must rm -rf WORK_DIR after stopUnitOnly');
+                assert.strictEqual(idxDiagClean, -1, 'stop() must NOT run redundant diagnostics.buildCleanupCommand() before rm -rf WORK_DIR');
+                assert(idxWrt > idxStopUnit, 'wrtUninstall must run after stopUnitOnly');
+                assert.strictEqual(stopCmds[idxWrt].indexOf('sha256sum'), -1, 'stop() wrtUninstall must skip sha256sum');
+                // Also verify stop() with active pp-whitelist passes skipStatus: true (zero cat/PP_JSON_BEGIN) and preserves available/isStock
+                var ppStopCmds = [];
+                var stockPp = JSON.stringify({ version: 'local5.5.01', pp_allow_all_HTTP_apps: true, pp_allow_all_HLS_apps: true });
+                var plPp = pluginFactory({
+                    id: 'audio-bridge',
+                    dir: __dirname,
+                    config: { get: function () { return { enabled: true, routeHttpToMuse: true, wrtDeviceProfile: false }; }, set: function () {} },
+                    execute: function (cmd) {
+                        ppStopCmds.push(cmd);
+                        if (cmd.indexOf('UNIT_STOPPED=') >= 0) return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                        if (cmd.indexOf('mount --bind') >= 0) return Promise.resolve({ stdout: 'PP_PATH=' + ppWhitelist.STOCK_WHITELIST_PATH + '\nPP_MOUNTED_OK=1\n', exit_code: 0 });
+                        if (cmd.indexOf('rm -f ' + ppWhitelist.STAGE_WHITELIST_PATH) >= 0 && cmd.indexOf('PP_MOUNTED=') >= 0) {
+                            return Promise.resolve({ stdout: 'PP_PATH=' + ppWhitelist.STOCK_WHITELIST_PATH + '\nPP_MOUNTED=0\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('PP_MOUNTED=') >= 0) {
+                            return Promise.resolve({ stdout: 'PP_PATH=' + ppWhitelist.STOCK_WHITELIST_PATH + '\nPP_MOUNTED=1\nPP_JSON_BEGIN\n{"pp_allow_all_HTTP_apps":false}\nPP_JSON_END\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('PP_JSON_BEGIN') >= 0) {
+                            return Promise.resolve({ stdout: 'PP_PATH=' + ppWhitelist.STOCK_WHITELIST_PATH + '\nPP_JSON_BEGIN\n' + stockPp + '\nPP_JSON_END\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('MOUNTED=') >= 0) return Promise.resolve({ stdout: 'MOUNTED=0\n', exit_code: 0 });
+                        return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                    }
+                });
+                return plPp.start().then(function () {
+                    ppStopCmds = [];
+                    return plPp.stop();
+                }).then(function () {
+                    var ppU = ppStopCmds.filter(function (c) { return c.indexOf('rm -f ' + ppWhitelist.STAGE_WHITELIST_PATH) >= 0; });
+                    assert.strictEqual(ppU.length, 1, 'stop() with mounted pp-whitelist must run ppWhitelistUninstall once');
+                    assert.strictEqual(ppU[0].indexOf('PP_JSON_BEGIN'), -1, 'stop() ppWhitelistUninstall must pass skipStatus:true (no PP_JSON_BEGIN/cat)');
+                    assert.strictEqual(ppU[0].indexOf('cat '), -1, 'stop() ppWhitelistUninstall must not call cat');
+                    var stAfter = plPp.status();
+                    assert.strictEqual(stAfter.httpRouting.mounted, false);
+                    assert.strictEqual(stAfter.httpRouting.available, true, 'stop() skipStatus must preserve httpRouting.available=true');
+                    assert.strictEqual(stAfter.httpRouting.isStock, true, 'stop() skipStatus must mark httpRouting.isStock=true when unmounted');
+                });
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Wave 1 [N2]: refreshLiveStatus caches Engine Off (inactive) across TTL, coalesces concurrent GET /status, skips WRT sha256sum when unmounted, & invalidates on mutations', function () {
+            var execCalls = [];
+            var saved = { enabled: false, routeHttpToMuse: true, wrtDeviceProfile: false };
+            var unitSt = 'inactive';
+            var pl = pluginFactory({
+                id: 'audio-bridge',
+                dir: __dirname,
+                config: { get: function () { return saved; }, set: function (v) { saved = v; } },
+                execute: function (cmd) {
+                    execCalls.push(cmd);
+                    return new Promise(function (resolve) {
+                        setTimeout(function () {
+                            if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                                unitSt = 'inactive';
+                                resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                            } else if (cmd.indexOf('systemd-run') >= 0) {
+                                unitSt = 'active';
+                                resolve({ stdout: 'OK\n', exit_code: 0 });
+                            } else if (cmd.indexOf('UNIT=') >= 0) {
+                                resolve({ stdout: 'UNIT=' + unitSt + '\nNATIVE=inactive\n', exit_code: 0 });
+                            } else if (cmd.indexOf('PP_MOUNTED=') >= 0) {
+                                resolve({ stdout: 'PP_PATH=\nPP_MOUNTED=0\nPP_JSON_BEGIN\nPP_JSON_END\n', exit_code: 0 });
+                            } else if (cmd.indexOf('MOUNTED=') >= 0) {
+                                var hasShaCmd = cmd.indexOf('if [ "${MOUNTED:-0}" -gt 0 ]') < 0;
+                                resolve({ stdout: 'MOUNTED=0\nSHA=' + (hasShaCmd ? wrtProfile.STOCK_RUNTIME_SHA256 : '') + '\n', exit_code: 0 });
+                            } else {
+                                resolve({ stdout: '{"ok":true}\n', exit_code: 0 });
+                            }
+                        }, 10);
+                    });
+                }
+            });
+
+            function callRoute(method, sub, bodyObj) {
+                return new Promise(function (resolve) {
+                    var req = new EventEmitter();
+                    req.method = method;
+                    var res = {
+                        statusCode: 0, body: '', writableEnded: false,
+                        writeHead: function (c) { res.statusCode = c; },
+                        end: function (b) { res.body = String(b || ''); res.writableEnded = true; resolve(res); }
+                    };
+                    pl.route(req, res, sub);
+                    if (bodyObj !== undefined) req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'));
+                    req.emit('end');
+                });
+            }
+
+            return pl.start().then(function () {
+                // 1. Engine Off (unitState=inactive): 5 sequential GET /status must trigger ZERO root FIFO calls!
+                execCalls = [];
+                return callRoute('GET', 'status')
+                    .then(function () { return callRoute('GET', 'status'); })
+                    .then(function () { return callRoute('GET', 'status'); })
+                    .then(function () { return callRoute('GET', 'status'); })
+                    .then(function () { return callRoute('GET', 'status'); });
+            }).then(function (r5) {
+                var body5 = JSON.parse(r5.body);
+                assert.strictEqual(body5.unitState, 'inactive');
+                assert.strictEqual(execCalls.length, 0, 'Engine Off GET /status within TTL must execute 0 root FIFO commands, got ' + execCalls.length);
+
+                // 2. Mutation (POST /restore) invalidates cache -> concurrent 4x GET /status must coalesce into a single 3-command refresh!
+                return callRoute('POST', 'restore');
+            }).then(function () {
+                execCalls = [];
+                return Promise.all([
+                    callRoute('GET', 'status'),
+                    callRoute('GET', 'status'),
+                    callRoute('GET', 'status'),
+                    callRoute('GET', 'status')
+                ]);
+            }).then(function (allRes) {
+                assert.strictEqual(allRes.length, 4);
+                var readStatusCalls = execCalls.filter(function (c) { return c.indexOf('UNIT=') >= 0; });
+                assert.strictEqual(readStatusCalls.length, 1, '4 concurrent GET /status must coalesce into 1 readStatus() FIFO, got ' + readStatusCalls.length);
+                assert.strictEqual(execCalls.length, 3, 'Coalesced refresh must issue 3 FIFO calls total (not 12), got ' + execCalls.length);
+                // Verify WRT status skipped unconditional sha256sum once stock SHA was already known
+                var wrtCmd = execCalls.filter(function (c) { return c.indexOf(wrtProfile.STOCK_RUNTIME_PATH) >= 0; })[0];
+                assert(wrtCmd && wrtCmd.indexOf('if [ "${MOUNTED:-0}" -gt 0 ]') >= 0, 'WRT periodic status must guard sha256sum on MOUNTED > 0 when unmounted');
+                var parsed = JSON.parse(allRes[0].body);
+                assert.strictEqual(parsed.wrt.isStock, true, 'cached stock SHA must be preserved when unmounted sha256sum is skipped');
+                return pl.stop();
+            }).then(function () {
+                // 3. Stale in-flight refresh race: slow GET /status started BEFORE POST /restore MUST NOT overwrite post-restore inactive/restored-stock state or fire extra FIFO!
+                var releaseSlowRead = null;
+                var extraFifoAfterRestore = 0;
+                var restoredDone = false;
+                var raceSaved = { enabled: true, routeHttpToMuse: true, wrtDeviceProfile: false };
+                var racePl = pluginFactory({
+                    id: 'audio-bridge',
+                    dir: __dirname,
+                    config: { get: function () { return raceSaved; }, set: function (v) { raceSaved = v; } },
+                    execute: function (cmd) {
+                        if (cmd.indexOf('UNIT=') >= 0) {
+                            return new Promise(function (resolve) {
+                                releaseSlowRead = function () {
+                                    resolve({ stdout: 'UNIT=active\nNATIVE=inactive\n{"state":"patched","musePid":999}\n', exit_code: 0 });
+                                };
+                            });
+                        }
+                        if (restoredDone) extraFifoAfterRestore++;
+                        if (cmd.indexOf('UNIT_STOPPED=') >= 0) return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive CLEAN_STOP=1\n', exit_code: 0 });
+                        if (cmd.indexOf('PP_MOUNTED=') >= 0) return Promise.resolve({ stdout: 'PP_PATH=\nPP_MOUNTED=0\nPP_JSON_BEGIN\nPP_JSON_END\n', exit_code: 0 });
+                        if (cmd.indexOf('MOUNTED=') >= 0) return Promise.resolve({ stdout: 'MOUNTED=0\nSHA=' + wrtProfile.STOCK_RUNTIME_SHA256 + '\n', exit_code: 0 });
+                        return Promise.resolve({ stdout: '{"ok":true}\n', exit_code: 0 });
+                    }
+                });
+                function callRace(method, sub) {
+                    return new Promise(function (resolve) {
+                        var req = new EventEmitter();
+                        req.method = method;
+                        var res = {
+                            statusCode: 0, body: '', writableEnded: false,
+                            writeHead: function (c) { res.statusCode = c; },
+                            end: function (b) { res.body = String(b || ''); res.writableEnded = true; resolve(res); }
+                        };
+                        racePl.route(req, res, sub);
+                        req.emit('end');
+                    });
+                }
+                var slowStatusPromise = callRace('GET', 'status');
+                return new Promise(function (r) { setTimeout(r, 15); }).then(function () {
+                    assert(typeof releaseSlowRead === 'function', 'expected slow GET /status readStatus to be in flight');
+                    return callRace('POST', 'restore');
+                }).then(function () {
+                    restoredDone = true;
+                    releaseSlowRead();
+                    return slowStatusPromise;
+                }).then(function (slowRes) {
+                    var payload = JSON.parse(slowRes.body);
+                    assert.strictEqual(payload.unitState, 'inactive', 'stale in-flight GET /status must NOT overwrite post-restore unitState=inactive, got ' + payload.unitState);
+                    assert.strictEqual(racePl.status().state, 'restored-stock', 'stale in-flight GET /status must NOT overwrite restored-stock state, got ' + racePl.status().state);
+                    assert.strictEqual(extraFifoAfterRestore, 0, 'stale invalidated refresh must short-circuit remaining FIFO calls, got ' + extraFifoAfterRestore);
+                });
+            });
+        });
+    });
+
     chain.then(function () {
         console.log('\nTEST SUMMARY: ' + passed + ' passed, ' + failed + ' failed');
         process.exit(failed > 0 ? 1 : 0);

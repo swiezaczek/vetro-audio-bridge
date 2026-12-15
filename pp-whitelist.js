@@ -196,9 +196,25 @@ function buildInstallFromFileCommand(stagedInputPath, targetPath) {
         'echo "PP_PATH=$P"; echo "PP_MOUNTED_OK=1"';
 }
 
-function buildUninstallCommand(targetPath) {
+function buildUninstallCommand(targetPath, opts) {
     var safe = sanitizeCandidatePath(targetPath);
     var list = safe ? [safe] : WHITELIST_CANDIDATE_PATHS;
+    var skipStatus = Boolean(opts && opts.skipStatus);
+    if (skipStatus) {
+        if (safe) {
+            return 'i=0; while [ $i -lt 5 ] && grep -q " ' + safe + ' " /proc/1/mountinfo 2>/dev/null; do ' +
+                'nsenter -t 1 -m -- umount "' + safe + '" >/dev/null 2>&1 || break; i=$((i+1)); done; ' +
+                'rm -f ' + STAGE_WHITELIST_PATH + ' ' + STAGE_WHITELIST_PATH + '.tmp; ' +
+                'MOUNTED=$(grep -c " ' + safe + ' " /proc/1/mountinfo 2>/dev/null || true); ' +
+                'echo "PP_PATH=' + safe + '"; echo "PP_MOUNTED=${MOUNTED:-0}"';
+        }
+        return 'M=0; for P in ' + list.join(' ') + '; do ' +
+            'i=0; while [ $i -lt 5 ] && grep -q " $P " /proc/1/mountinfo 2>/dev/null; do ' +
+            'nsenter -t 1 -m -- umount "$P" >/dev/null 2>&1 || break; i=$((i+1)); done; ' +
+            'if grep -q " $P " /proc/1/mountinfo 2>/dev/null; then M=1; fi; done; ' +
+            'rm -f ' + STAGE_WHITELIST_PATH + ' ' + STAGE_WHITELIST_PATH + '.tmp; ' +
+            'echo "PP_PATH="; echo "PP_MOUNTED=$M"';
+    }
     return 'for P in ' + list.join(' ') + '; do ' +
         'i=0; while [ $i -lt 5 ] && grep -q " $P " /proc/1/mountinfo 2>/dev/null; do ' +
         'nsenter -t 1 -m -- umount "$P" >/dev/null 2>&1 || break; i=$((i+1)); done; done; ' +
@@ -211,13 +227,13 @@ function buildUninstallCommand(targetPath) {
 function buildExecStopPostSnippet(targetPath) {
     var safe = sanitizeCandidatePath(targetPath);
     if (safe) {
-        var re = '[[:space:]]' + safe.replace(/\.ini$/, '[.]ini') + '[[:space:]]';
-        return 'for i in 1 2 3 4 5;do grep -q ' + re + ' /proc/1/mountinfo&&' +
+        var re = '$s' + safe.replace(/\.ini$/, '[.]ini') + '$s';
+        return 's=[[:space:]];for i in 1 2 3 4 5;do grep -q ' + re + ' /proc/1/mountinfo&&' +
             'nsenter -t 1 -m -- umount ' + safe + '||break;done;' +
             'rm -f ' + STAGE_WHITELIST_PATH + '*';
     }
-    return 'f=plusplayer_whitelist_conf;for d in ' + WHITELIST_CANDIDATE_DIRS.join(' ') + ';do ' +
-        'for i in 1 2 3 4 5;do grep -q [[:space:]]$d/$f[.]ini[[:space:]] /proc/1/mountinfo&&' +
+    return 's=[[:space:]];f=plusplayer_whitelist_conf;for d in ' + WHITELIST_CANDIDATE_DIRS.join(' ') + ';do ' +
+        'for i in 1 2 3 4 5;do grep -q $s$d/$f[.]ini$s /proc/1/mountinfo&&' +
         'nsenter -t 1 -m -- umount $d/$f.ini||break;done;done;' +
         'rm -f ' + STAGE_WHITELIST_PATH + '*';
 }

@@ -11,4 +11,9 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>AudioBridge.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
 </Project>

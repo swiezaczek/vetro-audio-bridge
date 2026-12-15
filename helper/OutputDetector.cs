@@ -171,7 +171,7 @@ public static unsafe class OutputDetector
     private const int DIRENT64_NAME_OFFSET = 19;
     private const int PRIO_PROCESS = 0;
     private const int SCHED_RR = 2;
-    public const int FastSpeakerSelectionCacheMs = 2000;
+    public const int FastSpeakerSelectionCacheMs = 3500;
     public const int HttpThreadNice = -10;
     public const int HttpThreadRtPrio = 36;
 
@@ -180,7 +180,66 @@ public static unsafe class OutputDetector
     private static DateTime _cachedFastSpkUtc = DateTime.MinValue;
     private static bool _vconfUnavailable;
     private static bool _capiUnavailable;
+    internal static bool DisableCapiFallback;
     internal static Func<bool, int?>? FastSpeakerSelectionOverride;
+
+    internal static int? TryReadSpeakerSelectionCore(
+        Func<int?> vconfReader,
+        Func<int?> capiReader,
+        ref bool vconfUnavailable,
+        ref bool capiUnavailable,
+        bool disableCapiFallback)
+    {
+        int? fresh = null;
+        // Prefer direct libvconf.so.0 P/Invoke (57 KB, 0 threads) so libcapi-media-sound-manager-tv.so.0
+        // and its 71 transitive deps + 3 GLib/GDBus threads (gmain/gkdbus/pool-spawner) are never loaded!
+        if (!Volatile.Read(ref vconfUnavailable))
+        {
+            try
+            {
+                fresh = vconfReader();
+            }
+            catch (DllNotFoundException)
+            {
+                Volatile.Write(ref vconfUnavailable, true);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                Volatile.Write(ref vconfUnavailable, true);
+            }
+            catch
+            {
+                fresh = null;
+            }
+        }
+        // Hard invariant [D7]: NEVER fall back to libcapi-media-sound-manager-tv.so.0 on a transient vconf failure,
+        // and NEVER load libcapi in --watch mode (disableCapiFallback == true) even if libvconf is unavailable.
+        if (!fresh.HasValue &&
+            Volatile.Read(ref vconfUnavailable) &&
+            !disableCapiFallback &&
+            !Volatile.Read(ref capiUnavailable))
+        {
+            try
+            {
+                fresh = capiReader();
+            }
+            catch (DllNotFoundException)
+            {
+                Volatile.Write(ref capiUnavailable, true);
+                fresh = null;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                Volatile.Write(ref capiUnavailable, true);
+                fresh = null;
+            }
+            catch
+            {
+                fresh = null;
+            }
+        }
+        return fresh;
+    }
 
     public static int? TryGetFastSpeakerSelection(bool forceRefresh = false)
     {
@@ -198,50 +257,12 @@ public static unsafe class OutputDetector
                 }
             }
         }
-        int? fresh = null;
-        // Prefer direct libvconf.so.0 P/Invoke (57 KB, 0 threads) so libcapi-media-sound-manager-tv.so.0
-        // and its 71 transitive deps + 3 GLib/GDBus threads (gmain/gkdbus/pool-spawner) are never loaded!
-        if (!Volatile.Read(ref _vconfUnavailable))
-        {
-            try
-            {
-                if (NativeVconfGetInt(SpeakerSelectionVconfKey, out int vconfSel) == 0)
-                    fresh = vconfSel;
-            }
-            catch (DllNotFoundException)
-            {
-                Volatile.Write(ref _vconfUnavailable, true);
-            }
-            catch (EntryPointNotFoundException)
-            {
-                Volatile.Write(ref _vconfUnavailable, true);
-            }
-            catch
-            {
-                fresh = null;
-            }
-        }
-        if (!fresh.HasValue && !Volatile.Read(ref _capiUnavailable))
-        {
-            try
-            {
-                fresh = NativeGetSpeakerSelection(out int sel) == 0 ? sel : null;
-            }
-            catch (DllNotFoundException)
-            {
-                Volatile.Write(ref _capiUnavailable, true);
-                fresh = null;
-            }
-            catch (EntryPointNotFoundException)
-            {
-                Volatile.Write(ref _capiUnavailable, true);
-                fresh = null;
-            }
-            catch
-            {
-                fresh = null;
-            }
-        }
+        int? fresh = TryReadSpeakerSelectionCore(
+            static () => NativeVconfGetInt(SpeakerSelectionVconfKey, out int vconfSel) == 0 ? vconfSel : (int?)null,
+            static () => NativeGetSpeakerSelection(out int sel) == 0 ? sel : (int?)null,
+            ref _vconfUnavailable,
+            ref _capiUnavailable,
+            Volatile.Read(ref DisableCapiFallback));
         lock (_fastSpkLock)
         {
             _cachedFastSpk = fresh;
@@ -774,32 +795,6 @@ public static unsafe class OutputDetector
     {
         if (string.IsNullOrEmpty(path)) return false;
         return Regex.IsMatch(path, @"^/dev/snd/(?:comprC\d+D\d+|pcmC\d+D\d+p)$");
-    }
-
-    // #79: Fallback PlusPlayer/system playback activity check via /proc/asound/card*/pcm*p/sub*/status
-    public static bool HasActiveAlsaPcmRunning()
-    {
-        if (!Compat.IsLinux()) return false;
-        try
-        {
-            if (!Directory.Exists("/proc/asound")) return false;
-            foreach (var cardDir in Directory.GetDirectories("/proc/asound", "card*"))
-            {
-                foreach (var pcmDir in Directory.GetDirectories(cardDir, "pcm*p"))
-                {
-                    foreach (var subDir in Directory.GetDirectories(pcmDir, "sub*"))
-                    {
-                        string statusPath = Path.Combine(subDir, "status");
-                        if (!File.Exists(statusPath)) continue;
-                        string txt = File.ReadAllText(statusPath);
-                        if (txt.IndexOf("state: RUNNING", StringComparison.Ordinal) >= 0)
-                            return true;
-                    }
-                }
-            }
-        }
-        catch { }
-        return false;
     }
 
     private static bool? ParseAlsaBool(string? s)
