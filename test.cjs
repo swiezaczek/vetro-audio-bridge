@@ -2763,6 +2763,321 @@ function runAll() {
         });
     });
 
+    chain = chain.then(function () {
+        return test('SIGABRT disable fix & systemd reset-failed recovery ([SG1]/[SG2]/[SG3]): WatchShutdownScope, atomic show state machine, shared join deadline & <2010B budget', function () {
+            // 1. Verify Program.cs eliminates ALC.Default.Unloading ObjectDisposedException (SIGABRT) & uses shared [SG2] 1500ms join deadline
+            var progSrc = fs.readFileSync(path.join(__dirname, 'helper', 'Program.cs'), 'utf8');
+            assert(progSrc.indexOf('internal sealed class WatchShutdownScope') >= 0, 'Program.cs must encapsulate signal/exit lifecycle in WatchShutdownScope');
+            assert(progSrc.indexOf('AssemblyLoadContext.Default.Unloading -= _unloadingHandler') >= 0, 'WatchShutdownScope must unsubscribe AssemblyLoadContext.Default.Unloading');
+            assert(progSrc.indexOf('catch (ObjectDisposedException)') >= 0, 'WatchShutdownScope must guard teardownDone.Wait against ObjectDisposedException');
+            assert(progSrc.indexOf('if (alsaJoined)') >= 0 && progSrc.indexOf('if (mmpcmJoined)') >= 0, 'RunWatch teardown must only dispose native monitors when background threads joined');
+            assert(progSrc.indexOf('joinDeadlineUtc') >= 0, '[SG2] RunWatch.finally must share a single 1500 ms join deadline across alsaThread/mmpcmThread/probeTask');
+            assert(progSrc.indexOf('AssemblyLoadContext.Default.Unloading += _ =>') === -1, 'Program.cs must NOT leave anonymous un-unsubscribable ALC.Unloading lambdas');
+
+            // 2. Verify [SG1] buildStopUnitCommand() & buildStopCleanupCommand() syntax, length, backslash-freedom, and real POSIX sh execution against mock systemctl
+            var stopCmd = helperLib.buildStopUnitCommand();
+            var cleanupCmd = helperLib.buildStopCleanupCommand();
+            assert(Buffer.byteLength(stopCmd, 'utf8') < 1200, 'stopUnitOnly command unexpectedly long: ' + stopCmd.length);
+            assert.strictEqual(stopCmd.indexOf('\\'), -1, 'stopUnitOnly command must contain ZERO backslashes');
+            assert.strictEqual(cleanupCmd.indexOf('\\'), -1, 'stopCleanup command must contain ZERO backslashes');
+            assert(stopCmd.indexOf('systemctl reset-failed') >= 0, 'stopUnitOnly must invoke systemctl reset-failed');
+            assert(stopCmd.indexOf('systemctl show -p ActiveState -p LoadState') >= 0, '[SG1] stopUnitOnly must use atomic systemctl show -p ActiveState -p LoadState');
+            assert(stopCmd.indexOf('-ge 3') >= 0, '[SG1] sticky GC cap must be <= 3 ticks');
+            assert(stopCmd.indexOf('-lt 30') >= 0, 'stopUnitOnly loop must stay bounded at <= 30 ticks');
+
+            var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
+            if (fs.existsSync(shBin)) {
+                var rSyn = childProcess.spawnSync(shBin, ['-n', '-c', stopCmd], { encoding: 'utf8' });
+                assert.strictEqual(rSyn.status, 0, 'stopUnitOnly failed POSIX sh -n check: ' + rSyn.stderr);
+                var rCleanSyn = childProcess.spawnSync(shBin, ['-n', '-c', cleanupCmd], { encoding: 'utf8' });
+                assert.strictEqual(rCleanSyn.status, 0, 'stopCleanup failed POSIX sh -n check: ' + rCleanSyn.stderr);
+
+                var shDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-stopunit-'));
+                try {
+                    var shDirPosix = shDir.replace(/\\/g, '/');
+                    function runStopMock(name, opts) {
+                        var stateFile = shDirPosix + '/' + name + '.state';
+                        var loadFile = shDirPosix + '/' + name + '.load';
+                        var stepFile = shDirPosix + '/' + name + '.step';
+                        var logFile = shDirPosix + '/' + name + '.log';
+                        var okFile = shDirPosix + '/' + name + '.ok';
+                        fs.writeFileSync(path.join(shDir, name + '.state'), opts.initialState + '\n', 'utf8');
+                        fs.writeFileSync(path.join(shDir, name + '.load'), opts.initialLoad + '\n', 'utf8');
+                        fs.writeFileSync(path.join(shDir, name + '.step'), '0\n', 'utf8');
+                        if (opts.hasOkSentinel) fs.writeFileSync(path.join(shDir, name + '.ok'), 'ok\n', 'utf8');
+
+                        var testCmd = stopCmd.split('/tmp/vab.ok').join(okFile);
+                        var script = [
+                            'STATE_F="' + stateFile + '"',
+                            'LOAD_F="' + loadFile + '"',
+                            'STEP_F="' + stepFile + '"',
+                            'LOG_F="' + logFile + '"',
+                            'sleep(){ :; }',
+                            'systemctl(){',
+                            '  echo "SC:$*" >> "$LOG_F"',
+                            '  case "$1" in',
+                            '    reset-failed)',
+                            '      cur=$(cat "$STATE_F")',
+                            '      if [ "$cur" = "failed" ]; then',
+                            '        echo inactive > "$STATE_F"',
+                            '        echo "' + (opts.loadAfterReset || 'LoadState=not-found') + '" > "$LOAD_F"',
+                            '        return 0',
+                            '      elif [ "$cur" = "inactive" ] && [ "$(cat "$LOAD_F")" = "LoadState=loaded" ]; then',
+                            '        s=$(cat "$STEP_F"); s=$((s+1)); echo "$s" > "$STEP_F"',
+                            '        if [ "$s" -ge ' + (opts.gcTicks || 1) + ' ]; then echo "LoadState=not-found" > "$LOAD_F"; fi',
+                            '        return 0',
+                            '      fi',
+                            '      return 1 ;;',
+                            '    stop)',
+                            '      cur=$(cat "$STATE_F")',
+                            '      if [ "$cur" = "active" ]; then',
+                            '        echo "' + (opts.stateAfterStop || 'inactive') + '" > "$STATE_F"',
+                            '        echo "' + (opts.loadAfterStop || 'LoadState=not-found') + '" > "$LOAD_F"',
+                            '      fi',
+                            '      return 0 ;;',
+                            '    show)',
+                            '      cur=$(cat "$STATE_F")',
+                            '      if [ "$cur" = "deactivating" ] && [ -n "' + (opts.deactivatingTo || '') + '" ]; then',
+                            '        s=$(cat "$STEP_F"); s=$((s+1)); echo "$s" > "$STEP_F"',
+                            '        if [ "$s" -ge ' + (opts.deactivatingTicks || 2) + ' ]; then',
+                            '          cur="' + (opts.deactivatingTo || '') + '"',
+                            '          echo "$cur" > "$STATE_F"',
+                            '        fi',
+                            '      fi',
+                            '      echo "ActiveState=$cur"',
+                            '      cat "$LOAD_F"',
+                            '      return 0 ;;',
+                            '  esac',
+                            '}',
+                            testCmd
+                        ].join('\n');
+                        var r = childProcess.spawnSync(shBin, ['-c', script], { encoding: 'utf8' });
+                        assert.strictEqual(r.status, 0, 'mock stopUnitOnly (' + name + ') failed: ' + r.stderr);
+                        return {
+                            stdout: String(r.stdout || ''),
+                            log: fs.existsSync(path.join(shDir, name + '.log')) ? fs.readFileSync(path.join(shDir, name + '.log'), 'utf8') : '',
+                            okExists: fs.existsSync(path.join(shDir, name + '.ok'))
+                        };
+                    }
+
+                    // 0 [SG1]: Already-stopped unit (inactive + not-found) MUST exit in 1 single systemctl fork!
+                    var rAlready = runStopMock('already', { initialState: 'inactive', initialLoad: 'LoadState=not-found', hasOkSentinel: true });
+                    assert(rAlready.stdout.indexOf('UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=1') >= 0, 'already-stopped unit must report inactive+not-found+CLEAN_STOP=1: ' + rAlready.stdout);
+                    var alreadyCalls = rAlready.log.split('\n').filter(Boolean);
+                    assert.strictEqual(alreadyCalls.length, 1, '[SG1] already-stopped unit must invoke exactly 1 systemctl call, got ' + alreadyCalls.length + ': ' + rAlready.log);
+                    assert.strictEqual(rAlready.okExists, false, 'already-stopped unit must consume /tmp/vab.ok');
+
+                    // A: Already-failed transient unit is reset-failed and cleared to inactive + not-found
+                    var rFailed = runStopMock('failed', { initialState: 'failed', initialLoad: 'LoadState=loaded', hasOkSentinel: false });
+                    assert(rFailed.stdout.indexOf('UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0') >= 0, 'failed unit must clear to inactive+not-found: ' + rFailed.stdout);
+                    assert(rFailed.log.indexOf('SC:reset-failed vetro-audio-bridge.service') >= 0, 'must invoke reset-failed');
+
+                    // B: Deactivating -> failed (signal crash during stop) -> loop calls reset-failed -> inactive + not-found
+                    var rDeactFail = runStopMock('deact_fail', {
+                        initialState: 'deactivating',
+                        initialLoad: 'LoadState=loaded',
+                        deactivatingTicks: 2,
+                        deactivatingTo: 'failed',
+                        hasOkSentinel: true
+                    });
+                    assert(rDeactFail.stdout.indexOf('UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=1') >= 0, 'deactivating->failed must reset-failed to inactive+not-found: ' + rDeactFail.stdout);
+                    assert.strictEqual(rDeactFail.okExists, false, 'terminal stopped state must consume /tmp/vab.ok');
+
+                    // C: Inactive with LoadState=loaded GC lag -> waits and resets until LoadState=not-found
+                    var rGcLag = runStopMock('gclag', {
+                        initialState: 'inactive',
+                        initialLoad: 'LoadState=loaded',
+                        gcTicks: 2,
+                        hasOkSentinel: false
+                    });
+                    assert(rGcLag.stdout.indexOf('UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0') >= 0, 'GC lag must clear cleanly: ' + rGcLag.stdout);
+                    var showCalls = rGcLag.log.split('\n').filter(function (l) { return l.indexOf('SC:show -p ActiveState -p LoadState') >= 0; }).length;
+                    assert(showCalls >= 2, 'must re-poll ActiveState+LoadState while loaded, got ' + showCalls);
+
+                    // D: Stuck deactivating -> reports UNIT_STOPPED=deactivating LOAD_STATE=loaded CLEAN_STOP=0 and preserves /tmp/vab.ok for ExecStopPost
+                    var rStuck = runStopMock('stuck', {
+                        initialState: 'deactivating',
+                        initialLoad: 'LoadState=loaded',
+                        deactivatingTo: '',
+                        hasOkSentinel: true
+                    });
+                    assert(rStuck.stdout.indexOf('UNIT_STOPPED=deactivating LOAD_STATE=loaded CLEAN_STOP=0') >= 0, 'stuck deactivating must report deactivating+loaded: ' + rStuck.stdout);
+                    assert.strictEqual(rStuck.okExists, true, 'must NOT delete /tmp/vab.ok while unit is still deactivating');
+
+                    // E [SG1]: Inactive with persistent LoadState=loaded -> caps at gc<=3 ticks (<=0.6s) and reports LOAD_STATE=loaded
+                    var rPinned = runStopMock('pinned', {
+                        initialState: 'inactive',
+                        initialLoad: 'LoadState=loaded',
+                        gcTicks: 99,
+                        hasOkSentinel: false
+                    });
+                    assert(rPinned.stdout.indexOf('UNIT_STOPPED=inactive LOAD_STATE=loaded CLEAN_STOP=0') >= 0, 'pinned unit must report LOAD_STATE=loaded: ' + rPinned.stdout);
+                    var pinnedResetCalls = rPinned.log.split('\n').filter(function (l) { return l.indexOf('SC:reset-failed') >= 0; }).length;
+                    assert(pinnedResetCalls <= 5, '[SG1] pinned GC must cap at gc<=3 (<=5 total reset-failed calls), got ' + pinnedResetCalls);
+
+                    // F: buildStopCleanupCommand() preserves WORK_DIR when unit is active/activating/deactivating, deletes when inactive/failed
+                    ['active', 'activating', 'deactivating', 'inactive', 'failed'].forEach(function (stName) {
+                        var wDir = path.join(shDir, 'work-' + stName);
+                        var okP = path.join(shDir, 'ok-' + stName);
+                        var vP = path.join(shDir, 'verify-' + stName + '.json');
+                        fs.mkdirSync(wDir, { recursive: true });
+                        fs.writeFileSync(path.join(wDir, 'audio-bridge.dll'), 'bin', 'utf8');
+                        fs.writeFileSync(okP, 'ok\n', 'utf8');
+                        fs.writeFileSync(vP, '{"ok":true}\n', 'utf8');
+                        var cCmd = cleanupCmd
+                            .split(helperLib.LAST_VERIFY_PATH).join(vP.replace(/\\/g, '/'))
+                            .split(helperLib.WORK_DIR).join(wDir.replace(/\\/g, '/'))
+                            .split('/tmp/vab.ok').join(okP.replace(/\\/g, '/'));
+                        var cScript = 'systemctl(){ echo "' + stName + '"; return 0; }\n' + cCmd;
+                        var rc = childProcess.spawnSync(shBin, ['-c', cScript], { encoding: 'utf8' });
+                        assert.strictEqual(rc.status, 0, 'cleanupCmd mock (' + stName + ') failed: ' + rc.stderr);
+                        assert(String(rc.stdout || '').indexOf('{"ok":true}') >= 0, 'cleanupCmd must still print verify receipt for ' + stName);
+                        var shouldPreserve = stName === 'active' || stName === 'activating' || stName === 'deactivating';
+                        assert.strictEqual(fs.existsSync(wDir), shouldPreserve, 'WORK_DIR preservation mismatch for unitState=' + stName);
+                        assert.strictEqual(fs.existsSync(okP), shouldPreserve, 'vab.ok preservation mismatch for unitState=' + stName);
+                    });
+                } finally {
+                    try { fs.rmSync(shDir, { recursive: true, force: true }); } catch (e) {}
+                }
+            }
+
+            // 3. Verify [SG1] startWatcher recovery: (a) second stop pass on deactivating + timeout <= 7500 ms, (b) NO redundant second stopUnitOnly on inactive+loaded, (c) second pass on stopUnitOnly timeout, (d) retry once on 'already exists', (e) no retry on unrelated error, (f) < 2010 B budget
+            var stopPassesA = 0;
+            var stopTimeoutsA = [];
+            var srCallsA = 0;
+            var allCmdsA = [];
+            var mgrDeact = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd, timeoutMs) {
+                    allCmdsA.push(cmd);
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        stopPassesA++;
+                        stopTimeoutsA.push(timeoutMs);
+                        return Promise.resolve({
+                            stdout: stopPassesA === 1 ? 'UNIT_STOPPED=deactivating LOAD_STATE=loaded CLEAN_STOP=0\n' : 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0\n',
+                            exit_code: 0
+                        });
+                    }
+                    if (cmd.indexOf('systemd-run') >= 0) {
+                        srCallsA++;
+                        return Promise.resolve({ stdout: 'Running as unit: vetro-audio-bridge.service\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: 'EXTRACTED_BYTES=100000\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+
+            var stopPassesLoaded = 0;
+            var srCallsLoaded = 0;
+            var mgrLoaded = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        stopPassesLoaded++;
+                        return Promise.resolve({
+                            stdout: 'UNIT_STOPPED=inactive LOAD_STATE=loaded CLEAN_STOP=0\n',
+                            exit_code: 0
+                        });
+                    }
+                    if (cmd.indexOf('systemd-run') >= 0) {
+                        srCallsLoaded++;
+                        return Promise.resolve({ stdout: 'Running as unit: vetro-audio-bridge.service\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: 'EXTRACTED_BYTES=100000\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+
+            var stopPassesTo = 0;
+            var srCallsTo = 0;
+            var mgrTimeout = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        stopPassesTo++;
+                        if (stopPassesTo === 1) return Promise.resolve({ timed_out: true, stdout: '', stderr: '' });
+                        return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('systemd-run') >= 0) {
+                        srCallsTo++;
+                        return Promise.resolve({ stdout: 'Running as unit: vetro-audio-bridge.service\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: 'EXTRACTED_BYTES=100000\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+
+            var stopPassesB = 0;
+            var srCallsB = 0;
+            var retryLogsB = [];
+            var mgrRetry = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        stopPassesB++;
+                        return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('systemd-run') >= 0) {
+                        srCallsB++;
+                        if (srCallsB === 1) {
+                            return Promise.resolve({
+                                stdout: '',
+                                stderr: 'Failed to start transient service unit: Unit vetro-audio-bridge.service already exists.\n',
+                                exit_code: 1
+                            });
+                        }
+                        return Promise.resolve({ stdout: 'Running as unit: vetro-audio-bridge.service\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: 'EXTRACTED_BYTES=100000\n', exit_code: 0 });
+                },
+                log: function (m) { retryLogsB.push(m); }
+            });
+
+            var srCallsC = 0;
+            var mgrOtherErr = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0\n', exit_code: 0 });
+                    if (cmd.indexOf('systemd-run') >= 0) {
+                        srCallsC++;
+                        return Promise.resolve({ stdout: '', stderr: 'Permission denied\n', exit_code: 1 });
+                    }
+                    return Promise.resolve({ stdout: 'EXTRACTED_BYTES=100000\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+
+            var cfg = configLib.normalize({});
+            return mgrDeact.startWatcher(cfg, { parentGraceSec: 90 }).then(function () {
+                assert.strictEqual(stopPassesA, 2, 'startWatcher must run a second stop/reset-failed pass when first pass returns deactivating');
+                assert(stopTimeoutsA.every(function (t) { return t > 0 && t <= 7500; }), '[SG1] stopUnitOnly timeout must stay <= 7500 ms (inside STOP_BUDGET_MS=9000), got ' + stopTimeoutsA.join(','));
+                assert.strictEqual(srCallsA, 1, 'systemd-run should succeed on first call after recovery stop pass');
+                var srCmd = allCmdsA.filter(function (c) { return c.indexOf('systemd-run') >= 0; })[0];
+                assert(Buffer.byteLength(srCmd, 'utf8') + 12 < 2010, 'startWatcher command must stay below 2010 B with +12 B headroom, got ' + Buffer.byteLength(srCmd, 'utf8'));
+                assert.strictEqual(srCmd.indexOf('\\'), -1, 'startWatcher must contain zero backslashes');
+                return mgrLoaded.startWatcher(cfg, { parentGraceSec: 45 });
+            }).then(function () {
+                assert.strictEqual(stopPassesLoaded, 1, '[SG1] startWatcher must NOT run a redundant second stopUnitOnly when unit is already inactive (sticky LoadState=loaded)');
+                assert.strictEqual(srCallsLoaded, 1);
+                return mgrTimeout.startWatcher(cfg, { parentGraceSec: 45 });
+            }).then(function () {
+                assert.strictEqual(stopPassesTo, 2, 'startWatcher must recover with second pass when first stopUnitOnly times out');
+                assert.strictEqual(srCallsTo, 1);
+                return mgrRetry.startWatcher(cfg, { parentGraceSec: 45 });
+            }).then(function () {
+                assert.strictEqual(stopPassesB, 2, 'startWatcher must run stopUnitOnly (reset-failed) again before retrying already-exists');
+                assert.strictEqual(srCallsB, 2, 'startWatcher must retry systemd-run once on already exists');
+                assert(retryLogsB.some(function (l) { return l.indexOf('reset-failed & retrying once') >= 0; }), 'must log reset-failed retry');
+                return mgrOtherErr.startWatcher(cfg, { parentGraceSec: 45 }).then(function () {
+                    assert.fail('unrelated startWatcher error must reject');
+                }, function (err) {
+                    assert(String(err.message).indexOf('Permission denied') >= 0);
+                    assert.strictEqual(srCallsC, 1, 'unrelated error must NOT trigger retry');
+                });
+            });
+        });
+    });
+
     chain.then(function () {
         console.log('\nTEST SUMMARY: ' + passed + ' passed, ' + failed + ' failed');
         process.exit(failed > 0 ? 1 : 0);

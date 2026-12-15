@@ -1769,6 +1769,66 @@ public static class TestRunner
                 "[D7] non-watch fallback to capi should still work when libvconf is genuinely unavailable");
         }
 
+        // 15. [SG3] WatchShutdownScope (SIGABRT / ALC.Default.Unloading race fix) — moved out of prod Program.cs into helper-tests
+        {
+            string? capturedWhy = null;
+            Program.WatchShutdownScope liveScope;
+            using (liveScope = new Program.WatchShutdownScope(why => capturedWhy = why, registerProcessHooks: true))
+            {
+                if (Environment.Version.Major >= 6)
+                {
+                    Assert(liveScope.PosixRegistrationCount >= 1,
+                        $"Expected >= 1 PosixSignalRegistration on .NET 6+, got {liveScope.PosixRegistrationCount}");
+                }
+                liveScope.RequestStop("SIGTERM");
+                Assert(liveScope.IsCancellationRequested && capturedWhy == "SIGTERM", "WatchShutdownScope.RequestStop must cancel token");
+                liveScope.MarkTeardownComplete();
+            }
+            // Post-Dispose HandleProcessShutdown / RequestStop / IsCancellationRequested must NEVER throw ObjectDisposedException
+            Assert(liveScope.IsCancellationRequested, "IsCancellationRequested must remain true after Dispose without throwing");
+            liveScope.HandleProcessShutdown("ALCUnloading", waitTimeoutMs: 500);
+            liveScope.HandleProcessShutdown("ProcessExit", waitTimeoutMs: 500);
+            liveScope.RequestStop("SIGTERM-late");
+
+            // Exercise .NET Core 3.1 fallback barrier: HandleProcessShutdown cancels token and waits until MarkTeardownComplete unblocks it
+            using var barrierScope = new Program.WatchShutdownScope(registerProcessHooks: false);
+            using var shutdownEntered = new ManualResetEventSlim(false);
+            Exception? bgEx = null;
+            var bg = new Thread(() =>
+            {
+                try
+                {
+                    shutdownEntered.Set();
+                    barrierScope.HandleProcessShutdown("ALCUnloading", waitTimeoutMs: 3000);
+                }
+                catch (Exception ex) { bgEx = ex; }
+            }) { IsBackground = true };
+            bg.Start();
+            Assert(shutdownEntered.Wait(2000), "shutdown barrier thread did not start");
+            Assert(barrierScope.WaitHandle.WaitOne(2000), "HandleProcessShutdown must cancel WaitHandle");
+            barrierScope.MarkTeardownComplete();
+            Assert(bg.Join(2000), "HandleProcessShutdown must unblock promptly on MarkTeardownComplete");
+            Assert(bgEx == null, $"HandleProcessShutdown threw unexpectedly: {bgEx}");
+
+            // Stress concurrent HandleProcessShutdown vs MarkTeardownComplete + Dispose race (zero ObjectDisposedException / zero hang)
+            for (int iter = 0; iter < 25; iter++)
+            {
+                var raceScope = new Program.WatchShutdownScope(registerProcessHooks: false);
+                Exception? raceEx = null;
+                var tRace = new Thread(() =>
+                {
+                    try { raceScope.HandleProcessShutdown("ALCUnloading", waitTimeoutMs: 1000); }
+                    catch (Exception ex) { raceEx = ex; }
+                }) { IsBackground = true };
+                tRace.Start();
+                if ((iter & 1) == 0) Thread.Yield();
+                raceScope.MarkTeardownComplete();
+                raceScope.Dispose();
+                Assert(tRace.Join(2000), $"WatchShutdownScope race iter {iter} hung");
+                Assert(raceEx == null, $"WatchShutdownScope race iter {iter} threw: {raceEx}");
+            }
+        }
+
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             ok = true,

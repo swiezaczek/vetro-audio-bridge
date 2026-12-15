@@ -94,6 +94,62 @@ function buildRestoreTvDspSnippet() {
         'c dnse.ai.sound.$ cset 0,0,0,0,0,0,0,0;rm -f $p;;esac';
 }
 
+function parseStoppedUnitState(out) {
+    var m = /UNIT_STOPPED=([^\s\r\n]+)/.exec(String(out || ''));
+    return m ? m[1] : '';
+}
+
+function parseStoppedLoadState(out) {
+    var m = /LOAD_STATE=([^\s\r\n]*)/.exec(String(out || ''));
+    return m ? m[1] : '';
+}
+
+function isUnitStopped(unitState) {
+    return !unitState || unitState.indexOf('inactive') === 0 || unitState.indexOf('unknown') === 0;
+}
+
+function isUnitCleared(unitState, loadState) {
+    var stateOk = isUnitStopped(unitState);
+    var loadOk = !loadState || loadState.indexOf('loaded') !== 0;
+    return stateOk && loadOk;
+}
+
+// [SG1]: Atomic single-fork `systemctl show -p ActiveState -p LoadState` helper `q()`, instant 1-fork exit when
+// already inactive+not-found, gc<=3 (<=0.6s) sticky-GC cap, and zero trailing double-checks when already cleared.
+function buildStopUnitCommand() {
+    var unit = UNIT_NAME + '.service';
+    return 'u=' + unit + '; ' +
+        'q(){ st=inactive; ls=not-found; for kv in $(systemctl show -p ActiveState -p LoadState $u 2>/dev/null); do ' +
+        'case "$kv" in ActiveState=*) st=${kv#ActiveState=} ;; LoadState=*) ls=${kv#LoadState=} ;; esac; done; ' +
+        '[ -n "$st" ] || st=inactive; }; ' +
+        'q; ' +
+        'if [ "$st" != "inactive" ] || [ "$ls" != "not-found" ]; then ' +
+        'systemctl reset-failed $u >/dev/null 2>&1 || true; ' +
+        'case "$st" in active*|activating*|reloading*) systemctl stop --no-block $u >/dev/null 2>&1 || true ;; esac; ' +
+        'i=0; gc=0; while [ $i -lt 30 ]; do ' +
+        'q; ' +
+        'case "$st" in ' +
+        'failed*) gc=0; systemctl reset-failed $u >/dev/null 2>&1 || true ;; ' +
+        'inactive*|unknown*) ' +
+        'case "$ls" in not-found|\'\') break ;; esac; ' +
+        'systemctl reset-failed $u >/dev/null 2>&1 || true; ' +
+        'gc=$((gc+1)); [ $gc -ge 3 ] && break ;; ' +
+        '*) gc=0 ;; ' +
+        'esac; ' +
+        '(sleep 0.2 2>/dev/null || sleep 1); i=$((i+1)); done; ' +
+        'case "$st:$ls" in inactive:not-found|inactive:|unknown:not-found|unknown:) ;; ' +
+        '*) systemctl reset-failed $u >/dev/null 2>&1 || true; q ;; esac; ' +
+        'fi; ' +
+        'cs=0; case "$st" in inactive*|failed*|unknown*) if [ -f /tmp/vab.ok ]; then cs=1; rm -f /tmp/vab.ok; fi ;; esac; ' +
+        'echo "UNIT_STOPPED=$st LOAD_STATE=$ls CLEAN_STOP=$cs"';
+}
+
+function buildStopCleanupCommand() {
+    return 'st=$(systemctl is-active ' + UNIT_NAME + '.service 2>/dev/null); ' +
+        'case "$st" in active*|activating*|deactivating*) ;; *) rm -rf ' + WORK_DIR + ' /tmp/vab.ok ;; esac; ' +
+        'if [ -f ' + LAST_VERIFY_PATH + ' ]; then cat ' + LAST_VERIFY_PATH + '; fi';
+}
+
 function createHelperManager(opts) {
     opts = opts || {};
     var pluginDir = opts.pluginDir || __dirname;
@@ -184,18 +240,14 @@ function createHelperManager(opts) {
     }
 
     function stopUnitOnly() {
-        var cmd = 'systemctl stop --no-block ' + UNIT_NAME + '.service >/dev/null 2>&1 || true; ' +
-            'st=inactive; i=0; while [ $i -lt 45 ]; do ' +
-            'st=$(systemctl is-active ' + UNIT_NAME + '.service 2>/dev/null); ' +
-            '[ -n "$st" ] || st=inactive; ' +
-            'case "$st" in inactive*|failed*|unknown*) break ;; esac; ' +
-            '(sleep 0.2 2>/dev/null || sleep 1); i=$((i+1)); done; ' +
-            'systemctl reset-failed ' + UNIT_NAME + '.service >/dev/null 2>&1 || true; ' +
-            'cs=0; if [ -f /tmp/vab.ok ]; then cs=1; rm -f /tmp/vab.ok; fi; ' +
-            'echo "UNIT_STOPPED=$st CLEAN_STOP=$cs"';
-        return execChecked(cmd, 12000, 'stopUnitOnly').then(function (r) {
+        var cmd = buildStopUnitCommand();
+        // [SG1]: Cap timeout at 7500 ms so stopUnitOnly stays cleanly inside STOP_BUDGET_MS (9000 ms).
+        return execChecked(cmd, 7500, 'stopUnitOnly').then(function (r) {
             var out = String((r && r.stdout) || '');
             r.cleanStopped = /CLEAN_STOP=1/.test(out);
+            r.unitState = parseStoppedUnitState(out);
+            r.loadState = parseStoppedLoadState(out);
+            r.unitCleared = isUnitCleared(r.unitState, r.loadState);
             return r;
         });
     }
@@ -206,7 +258,21 @@ function createHelperManager(opts) {
         return extractBinary().then(function () {
             return writeHelperConfig(cfg);
         }).then(function () {
-            return stopUnitOnly();
+            return stopUnitOnly().catch(function (stopErr) {
+                var sm = String(stopErr && stopErr.message || stopErr);
+                if (!/timed out/i.test(sm)) throw stopErr;
+                log('startWatcher: first stopUnitOnly timed out — retrying stop/reset-failed');
+                return { unitState: 'timeout', loadState: '', unitCleared: false };
+            });
+        }).then(function (stopRes) {
+            // [SG1]: Retry stopUnitOnly immediately ONLY when unit is still running/deactivating/failed/timed-out.
+            // When unit is already inactive with sticky LoadState=loaded, try systemd-run directly and fall back to
+            // a single reset-failed retry only if systemd-run actually reports UnitExists.
+            if (stopRes && !isUnitStopped(stopRes.unitState)) {
+                log('startWatcher: unit still ' + stopRes.unitState + (stopRes.loadState ? ' (load=' + stopRes.loadState + ')' : '') + ' after stopUnitOnly — retrying stop/reset-failed');
+                return stopUnitOnly();
+            }
+            return stopRes;
         }).then(function () {
             var ppid = process.pid;
             var pstart = readParentStartTicks(ppid);
@@ -237,7 +303,14 @@ function createHelperManager(opts) {
                 cmdParts.push(/^[A-Za-z0-9_./:=+-]+$/.test(a) ? a : shellQuote(a));
             }
             var cmd = 'rm -f ' + STATUS_PATH + ';' + cmdParts.join(' ');
-            return execChecked(cmd, 12000, 'startWatcher').then(function (r) {
+            return execChecked(cmd, 12000, 'startWatcher').catch(function (err) {
+                var msg = String(err && err.message || err);
+                if (!/already exists|unitexists|file exists/i.test(msg)) throw err;
+                log('startWatcher: transient unit still exists — running reset-failed & retrying once');
+                return stopUnitOnly().then(function () {
+                    return execChecked(cmd, 12000, 'startWatcher');
+                });
+            }).then(function (r) {
                 log('watcher started: ' + UNIT_NAME + ' (parentGrace=' + graceSec + 's)');
                 return r;
             });
@@ -303,8 +376,7 @@ function createHelperManager(opts) {
             if (typeof execFn !== 'function') {
                 return restoreRes;
             }
-            var cleanCmd = 'rm -rf ' + WORK_DIR + ' /tmp/vab.ok; ' +
-                'if [ -f ' + LAST_VERIFY_PATH + ' ]; then cat ' + LAST_VERIFY_PATH + '; fi';
+            var cleanCmd = buildStopCleanupCommand();
             return execFn(cleanCmd, 4000).catch(function () { return null; }).then(function (cr) {
                 var parsedVerify = parseJsonLine(cr && cr.stdout);
                 if (parsedVerify && typeof parsedVerify.allRxpStock === 'boolean' &&
@@ -352,5 +424,7 @@ module.exports = {
     parseJsonLine: parseJsonLine,
     readParentStartTicks: readParentStartTicks,
     buildRestoreTvDspSnippet: buildRestoreTvDspSnippet,
+    buildStopUnitCommand: buildStopUnitCommand,
+    buildStopCleanupCommand: buildStopCleanupCommand,
     createHelperManager: createHelperManager
 };

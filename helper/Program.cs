@@ -417,21 +417,9 @@ public static class Program
         }
         DateTime? parentGoneSinceUtc = null;
 
-        using var stopCts = new CancellationTokenSource();
-        using var teardownDone = new ManualResetEventSlim(false);
-        void RequestStop(string why)
-        {
-            Console.WriteLine($"[audio-bridge] stop requested: {why}");
-            try { stopCts.Cancel(); } catch { }
-        }
-
-        // #67: Reflection-based PosixSignalRegistration on .NET 6/8/10+, plus ProcessExit + Unloading barrier for .NET Core 3.1
-        var posixRegs = RegisterPosixSignals(RequestStop);
-        ConsoleCancelEventHandler cancelHandler = (_, e) => { e.Cancel = true; RequestStop("SIGINT"); };
-        EventHandler exitHandler = (_, _) => { RequestStop("ProcessExit"); teardownDone.Wait(6000); };
-        Console.CancelKeyPress += cancelHandler;
-        AppDomain.CurrentDomain.ProcessExit += exitHandler;
-        System.Runtime.Loader.AssemblyLoadContext.Default.Unloading += _ => { RequestStop("ALCUnloading"); teardownDone.Wait(6000); };
+        // #67: Reflection-based PosixSignalRegistration on .NET 6/8/10+, plus ProcessExit + Unloading barrier for .NET Core 3.1.
+        // WatchShutdownScope cleanly unsubscribes ALC.Default.Unloading and guards Wait() against post-dispose ObjectDisposedException (SIGABRT).
+        using var stopScope = new WatchShutdownScope(why => Console.WriteLine($"[audio-bridge] stop requested: {why}"), registerProcessHooks: true);
 
         object stateLock = new();
         int patchedPid = 0;
@@ -579,34 +567,38 @@ public static class Program
 
         using var cfgWakeEvent = new AutoResetEvent(false);
         var alsaWakeEvent = new AutoResetEvent(false);
-        using var mmpcmWakeEvent = new AutoResetEvent(false);
-        WaitHandle[] mmpcmIdleHandles = { stopCts.Token.WaitHandle, mmpcmWakeEvent };
+        var mmpcmWakeEvent = new AutoResetEvent(false);
+        WaitHandle[] mmpcmIdleHandles = { stopScope.WaitHandle, mmpcmWakeEvent };
         var alsaMonitor = new NativeAlsa.AlsaEventMonitor();
         var alsaCoalescer = new AlsaWakeCoalescer();
         alsaCoalescer.NotifyProbeCompleted(lastOutputProbeUtc);
         int alsaWakeMask = 0;
         int cfgDirtyFlag = 1;
-        WaitHandle[] mainWaitHandles = { stopCts.Token.WaitHandle, cfgWakeEvent, alsaWakeEvent };
+        WaitHandle[] mainWaitHandles = { stopScope.WaitHandle, cfgWakeEvent, alsaWakeEvent };
         Thread? alsaThread = null;
         if (alsaMonitor.IsActive)
         {
             alsaThread = new Thread(() =>
             {
-                int alsaWaitTimeout = alsaMonitor.SupportsEventFdWake ? -1 : 500;
-                while (!stopCts.IsCancellationRequested)
+                try
                 {
-                    AlsaWakeKind evKind = alsaMonitor.WaitForEvents(alsaWaitTimeout);
-                    if (evKind != AlsaWakeKind.None)
+                    int alsaWaitTimeout = alsaMonitor.SupportsEventFdWake ? -1 : 500;
+                    while (!stopScope.IsCancellationRequested)
                     {
-                        Compat.InterlockedOr(ref alsaWakeMask, (int)evKind);
-                        // Wake the main loop immediately for Stream/Routing/Dsp events;
-                        // pure Telemetry (dnse scene info) rides the normal tick so bursts cannot spin the main thread.
-                        if ((evKind & ~AlsaWakeKind.Telemetry) != AlsaWakeKind.None)
+                        AlsaWakeKind evKind = alsaMonitor.WaitForEvents(alsaWaitTimeout);
+                        if (evKind != AlsaWakeKind.None)
                         {
-                            try { alsaWakeEvent.Set(); } catch { }
+                            Compat.InterlockedOr(ref alsaWakeMask, (int)evKind);
+                            // Wake the main loop immediately for Stream/Routing/Dsp events;
+                            // pure Telemetry (dnse scene info) rides the normal tick so bursts cannot spin the main thread.
+                            if ((evKind & ~AlsaWakeKind.Telemetry) != AlsaWakeKind.None)
+                            {
+                                try { alsaWakeEvent.Set(); } catch { }
+                            }
                         }
                     }
                 }
+                catch { }
             }) { IsBackground = true, Name = "alsa-events", Priority = ThreadPriority.AboveNormal };
             alsaThread.Start();
         }
@@ -636,108 +628,113 @@ public static class Program
             cfgWatcher = null;
         }
 
-        using var openMonitor = new MusePatcher.FileOpenMonitor(MusePatcher.ResolveLibraryPaths().MmpcmPath);
+        var openMonitor = new MusePatcher.FileOpenMonitor(MusePatcher.ResolveLibraryPaths().MmpcmPath);
         var mmpcmThread = new Thread(() =>
         {
-            int lastFallbackPid = 0;
-            DateTime lastFallbackScanUtc = DateTime.MinValue;
-            while (!stopCts.IsCancellationRequested)
+            try
             {
-                int targetPid;
-                bool shouldWatch;
-                uint curHdrAddr;
-                lock (stateLock)
+                int lastFallbackPid = 0;
+                DateTime lastFallbackScanUtc = DateTime.MinValue;
+                while (!stopScope.IsCancellationRequested)
                 {
-                    targetPid = patchedPid;
-                    curHdrAddr = hdrAddr;
-                    shouldWatch = targetPid > 1 && corePatched && cfg.Enabled && !mmpcmPatched && !otaBlocked;
-                }
-                if (!shouldWatch)
-                {
-                    // Zero-wakeup park once libgstmmpcmsink.so is patched (or engine idle/disabled);
-                    // main loop signals mmpcmWakeEvent on muse respawn / re-enable / stop.
-                    try { WaitHandle.WaitAny(mmpcmIdleHandles); } catch { }
-                    continue;
-                }
-
-                bool inotifyActive = openMonitor.IsActive;
-                int openWaitMs = inotifyActive ? (openMonitor.SupportsEventFdWake ? -1 : 500) : 100;
-                bool opened = openMonitor.WaitForOpen(openWaitMs);
-                if (stopCts.IsCancellationRequested) break;
-
-                if (!opened && inotifyActive)
-                {
-                    DateTime nowUtc = DateTime.UtcNow;
-                    if (targetPid == lastFallbackPid && (nowUtc - lastFallbackScanUtc).TotalMilliseconds < 5000)
-                        continue;
-                    lastFallbackPid = targetPid;
-                    lastFallbackScanUtc = nowUtc;
-                }
-
-                int tries = opened ? 40 : 1;
-                for (int t = 0; t < tries && !stopCts.IsCancellationRequested; t++)
-                {
+                    int targetPid;
+                    bool shouldWatch;
+                    uint curHdrAddr;
                     lock (stateLock)
                     {
-                        if (patchedPid != targetPid || !corePatched || !cfg.Enabled || mmpcmPatched || otaBlocked) break;
+                        targetPid = patchedPid;
                         curHdrAddr = hdrAddr;
+                        shouldWatch = targetPid > 1 && corePatched && cfg.Enabled && !mmpcmPatched && !otaBlocked;
                     }
-                    var mr = MusePatcher.ApplyMmpcmIfMapped(targetPid, curHdrAddr);
-                    if (mr.Mapped)
+                    if (!shouldWatch)
                     {
-                        bool needRollbackCore = false;
+                        // Zero-wakeup park once libgstmmpcmsink.so is patched (or engine idle/disabled);
+                        // main loop signals mmpcmWakeEvent on muse respawn / re-enable / stop.
+                        try { WaitHandle.WaitAny(mmpcmIdleHandles); } catch { }
+                        if (stopScope.IsCancellationRequested) break;
+                        continue;
+                    }
+
+                    bool inotifyActive = openMonitor.IsActive;
+                    int openWaitMs = inotifyActive ? (openMonitor.SupportsEventFdWake ? -1 : 500) : 100;
+                    bool opened = openMonitor.WaitForOpen(openWaitMs);
+                    if (stopScope.IsCancellationRequested) break;
+
+                    if (!opened && inotifyActive)
+                    {
+                        DateTime nowUtc = DateTime.UtcNow;
+                        if (targetPid == lastFallbackPid && (nowUtc - lastFallbackScanUtc).TotalMilliseconds < 5000)
+                            continue;
+                        lastFallbackPid = targetPid;
+                        lastFallbackScanUtc = nowUtc;
+                    }
+
+                    int tries = opened ? 40 : 1;
+                    for (int t = 0; t < tries && !stopScope.IsCancellationRequested; t++)
+                    {
                         lock (stateLock)
                         {
-                            if (patchedPid == targetPid && corePatched && cfg.Enabled && !mmpcmPatched && !otaBlocked)
+                            if (patchedPid != targetPid || !corePatched || !cfg.Enabled || mmpcmPatched || otaBlocked) break;
+                            curHdrAddr = hdrAddr;
+                        }
+                        var mr = MusePatcher.ApplyMmpcmIfMapped(targetPid, curHdrAddr);
+                        if (mr.Mapped)
+                        {
+                            bool needRollbackCore = false;
+                            lock (stateLock)
                             {
-                                if (mr.OtaBlocked)
+                                if (patchedPid == targetPid && corePatched && cfg.Enabled && !mmpcmPatched && !otaBlocked)
                                 {
-                                    otaBlocked = true;
-                                    corePatched = false;
-                                    mmpcmPatched = false;
-                                    mmfBase = 0;
-                                    hdrAddr = 0;
-                                    swChAddr = 0;
-                                    syms = null;
-                                    state = "tv-dsp-only";
-                                    if (deviceCaps != null)
+                                    if (mr.OtaBlocked)
                                     {
-                                        deviceCaps.PatchMode = "tv-dsp-only";
-                                        deviceCaps.FailClosedReason = mr.Message;
-                                        deviceCaps.CoreUnlock = false;
-                                        deviceCaps.LiveDspTier1 = false;
-                                        deviceCaps.MmpcmS24Align = false;
-                                        deviceCaps.TrackCap32 = false;
+                                        otaBlocked = true;
+                                        corePatched = false;
+                                        mmpcmPatched = false;
+                                        mmfBase = 0;
+                                        hdrAddr = 0;
+                                        swChAddr = 0;
+                                        syms = null;
+                                        state = "tv-dsp-only";
+                                        if (deviceCaps != null)
+                                        {
+                                            deviceCaps.PatchMode = "tv-dsp-only";
+                                            deviceCaps.FailClosedReason = mr.Message;
+                                            deviceCaps.CoreUnlock = false;
+                                            deviceCaps.LiveDspTier1 = false;
+                                            deviceCaps.MmpcmS24Align = false;
+                                            deviceCaps.TrackCap32 = false;
+                                        }
+                                        lastMsg = mr.Message;
+                                        needRollbackCore = true;
+                                        Console.Error.WriteLine($"[audio-bridge] mmpcm patch refused pid={targetPid}: {lastMsg} — rolling back core patches to tv-dsp-only");
                                     }
-                                    lastMsg = mr.Message;
-                                    needRollbackCore = true;
-                                    Console.Error.WriteLine($"[audio-bridge] mmpcm patch refused pid={targetPid}: {lastMsg} — rolling back core patches to tv-dsp-only");
-                                }
-                                else if (mr.Ok)
-                                {
-                                    mmpcmPatched = true;
-                                    var p = Trampoline.ComputeEffectiveDsp(cfg, output);
-                                    lastMsg = $"{mr.Message} (mmpcm={mr.AppliedCount}, dsp={p.Reason})";
-                                    Console.WriteLine($"[audio-bridge] lazy-patched libgstmmpcmsink.so pid={targetPid}: {lastMsg}");
-                                    WriteStatusUnlocked();
-                                }
-                                else
-                                {
-                                    lastMsg = mr.Message;
-                                    WriteStatusUnlocked();
+                                    else if (mr.Ok)
+                                    {
+                                        mmpcmPatched = true;
+                                        var p = Trampoline.ComputeEffectiveDsp(cfg, output);
+                                        lastMsg = $"{mr.Message} (mmpcm={mr.AppliedCount}, dsp={p.Reason})";
+                                        Console.WriteLine($"[audio-bridge] lazy-patched libgstmmpcmsink.so pid={targetPid}: {lastMsg}");
+                                        WriteStatusUnlocked();
+                                    }
+                                    else
+                                    {
+                                        lastMsg = mr.Message;
+                                        WriteStatusUnlocked();
+                                    }
                                 }
                             }
+                            if (needRollbackCore)
+                            {
+                                try { MusePatcher.RestoreToStock(targetPid); } catch { }
+                                WriteStatus();
+                            }
+                            break;
                         }
-                        if (needRollbackCore)
-                        {
-                            try { MusePatcher.RestoreToStock(targetPid); } catch { }
-                            WriteStatus();
-                        }
-                        break;
+                        if (t + 1 < tries) Thread.Sleep(1);
                     }
-                    if (t + 1 < tries) Thread.Sleep(1);
                 }
             }
+            catch { }
         }) { IsBackground = true, Name = "mmpcm-watch", Priority = ThreadPriority.AboveNormal };
         mmpcmThread.Start();
 
@@ -748,7 +745,7 @@ public static class Program
 
         try
         {
-            while (!stopCts.IsCancellationRequested)
+            while (!stopScope.IsCancellationRequested)
             {
                 // 1. Parent vetrotvapp.svc liveness check (every 250 ms) with >= 45 s Tizen 10 restart grace period
                 if (parentPid > 1)
@@ -788,7 +785,7 @@ public static class Program
                             parentGoneSinceUtc ??= DateTime.UtcNow;
                             if ((DateTime.UtcNow - parentGoneSinceUtc.Value).TotalSeconds >= parentGraceSec)
                             {
-                                RequestStop($"parent-exited(pid={parentPid},grace={parentGraceSec}s)");
+                                stopScope.RequestStop($"parent-exited(pid={parentPid},grace={parentGraceSec}s)");
                                 break;
                             }
                         }
@@ -1345,14 +1342,41 @@ public static class Program
         finally
         {
             try { cfgWatcher?.Dispose(); } catch { }
-            try { stopCts.Cancel(); } catch { }
+            try { stopScope.Cancel(); } catch { }
             try { alsaMonitor.SignalStop(); } catch { }
             try { openMonitor.SignalStop(); } catch { }
             try { mmpcmWakeEvent.Set(); } catch { }
-            try { alsaThread?.Join(1000); } catch { }
-            try { alsaMonitor.Dispose(); } catch { }
-            try { alsaWakeEvent.Dispose(); } catch { }
-            try { mmpcmThread.Join(500); } catch { }
+            // [SG2]: Shared 1500 ms deadline across parallel thread/task teardown (saves up to 1.8 s under TimeoutStopSec=8s).
+            DateTime joinDeadlineUtc = DateTime.UtcNow.AddMilliseconds(1500);
+            bool alsaJoined = true;
+            if (alsaThread != null)
+            {
+                int remMs = Math.Max(0, (int)(joinDeadlineUtc - DateTime.UtcNow).TotalMilliseconds);
+                try { alsaJoined = alsaThread.Join(remMs); } catch { alsaJoined = false; }
+            }
+            if (alsaJoined)
+            {
+                try { alsaMonitor.Dispose(); } catch { }
+                try { alsaWakeEvent.Dispose(); } catch { }
+            }
+            bool mmpcmJoined = true;
+            {
+                int remMs = Math.Max(0, (int)(joinDeadlineUtc - DateTime.UtcNow).TotalMilliseconds);
+                try { mmpcmJoined = mmpcmThread.Join(remMs); } catch { mmpcmJoined = false; }
+            }
+            if (mmpcmJoined)
+            {
+                try { openMonitor.Dispose(); } catch { }
+                try { mmpcmWakeEvent.Dispose(); } catch { }
+            }
+            if (probeTask != null && !probeTask.IsCompleted)
+            {
+                int remMs = Math.Min(300, Math.Max(0, (int)(joinDeadlineUtc - DateTime.UtcNow).TotalMilliseconds));
+                if (remMs > 0)
+                {
+                    try { probeTask.Wait(remMs); } catch { }
+                }
+            }
             int targetPid;
             bool shouldRestore;
             lock (stateLock)
@@ -1363,20 +1387,33 @@ public static class Program
             bool restoreOk = true;
             if (shouldRestore)
             {
-                var rr = MusePatcher.RestoreToStock(targetPid);
-                restoreOk = rr.Ok;
-                lock (stateLock)
+                try
                 {
-                    state = rr.Ok ? "restored-stock" : "restore-error";
-                    lastMsg = rr.Message;
-                    Console.WriteLine($"[audio-bridge] teardown restore pid={targetPid}: {rr.Message}");
+                    var rr = MusePatcher.RestoreToStock(targetPid);
+                    restoreOk = rr.Ok;
+                    lock (stateLock)
+                    {
+                        state = rr.Ok ? "restored-stock" : "restore-error";
+                        lastMsg = rr.Message;
+                        Console.WriteLine($"[audio-bridge] teardown restore pid={targetPid}: {rr.Message}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    restoreOk = false;
+                    lock (stateLock)
+                    {
+                        state = "restore-error";
+                        lastMsg = ex.Message;
+                    }
                 }
             }
             else
             {
                 lock (stateLock) { state = "stopped"; }
             }
-            bool dspRestored = TvDspGuard.RestoreUnconditional();
+            bool dspRestored = false;
+            try { dspRestored = TvDspGuard.RestoreUnconditional(); } catch { }
             VerifyStockReport? stopVerify = null;
             try
             {
@@ -1391,12 +1428,13 @@ public static class Program
             {
                 try { File.WriteAllText(CLEAN_STOP_SENTINEL, "ok\n"); } catch { }
             }
-            NativeAlsa.Close();
-            NativeAvoc.Close();
-            var finalGuard = TvDspGuard.GetSnapshot();
+            try { NativeAlsa.Close(); } catch { }
+            try { NativeAvoc.Close(); } catch { }
+            TvDspGuardSnapshot? finalGuard = null;
+            try { finalGuard = TvDspGuard.GetSnapshot(); } catch { }
             lock (stateLock)
             {
-                guardSnap = finalGuard;
+                if (finalGuard != null) guardSnap = finalGuard;
                 patchedPid = 0;
                 patchedMuseStart = -1;
                 mmfBase = 0;
@@ -1406,12 +1444,95 @@ public static class Program
                 mmpcmPatched = false;
                 WriteStatusUnlocked();
             }
-            try { Console.CancelKeyPress -= cancelHandler; } catch { }
-            try { AppDomain.CurrentDomain.ProcessExit -= exitHandler; } catch { }
-            foreach (var reg in posixRegs) { try { reg.Dispose(); } catch { } }
-            try { teardownDone.Set(); } catch { }
+            stopScope.MarkTeardownComplete();
         }
         return 0;
+    }
+
+    internal sealed class WatchShutdownScope : IDisposable
+    {
+        private readonly CancellationTokenSource _stopCts = new();
+        private readonly ManualResetEventSlim _teardownDone = new(false);
+        private readonly List<IDisposable> _posixRegs;
+        private readonly ConsoleCancelEventHandler _cancelHandler;
+        private readonly EventHandler _exitHandler;
+        private readonly Action<System.Runtime.Loader.AssemblyLoadContext> _unloadingHandler;
+        private readonly Action<string>? _onStopRequested;
+        private int _stopRequested;
+        private int _teardownCompleted;
+        private int _handlersDetached;
+        private int _disposed;
+
+        public bool IsCancellationRequested => Volatile.Read(ref _stopRequested) != 0;
+        public WaitHandle WaitHandle => _stopCts.Token.WaitHandle;
+        public int PosixRegistrationCount => _posixRegs.Count;
+
+        public WatchShutdownScope(Action<string>? onStopRequested = null, bool registerProcessHooks = true)
+        {
+            _onStopRequested = onStopRequested;
+            _cancelHandler = (_, e) => { e.Cancel = true; RequestStop("SIGINT"); };
+            _exitHandler = (_, _) => HandleProcessShutdown("ProcessExit");
+            _unloadingHandler = _ => HandleProcessShutdown("ALCUnloading");
+            if (registerProcessHooks)
+            {
+                _posixRegs = RegisterPosixSignals(RequestStop);
+                Console.CancelKeyPress += _cancelHandler;
+                AppDomain.CurrentDomain.ProcessExit += _exitHandler;
+                System.Runtime.Loader.AssemblyLoadContext.Default.Unloading += _unloadingHandler;
+            }
+            else
+            {
+                _posixRegs = new List<IDisposable>();
+            }
+        }
+
+        public void RequestStop(string why)
+        {
+            Volatile.Write(ref _stopRequested, 1);
+            if (Volatile.Read(ref _teardownCompleted) != 0 || Volatile.Read(ref _disposed) != 0) return;
+            try { _stopCts.Cancel(); } catch { }
+            try { _onStopRequested?.Invoke(why); } catch { }
+        }
+
+        public void Cancel()
+        {
+            Volatile.Write(ref _stopRequested, 1);
+            if (Volatile.Read(ref _disposed) != 0) return;
+            try { _stopCts.Cancel(); } catch { }
+        }
+
+        internal void HandleProcessShutdown(string why, int waitTimeoutMs = 6000)
+        {
+            if (Volatile.Read(ref _teardownCompleted) != 0 || Volatile.Read(ref _disposed) != 0) return;
+            RequestStop(why);
+            if (Volatile.Read(ref _teardownCompleted) != 0 || Volatile.Read(ref _disposed) != 0) return;
+            try { _teardownDone.Wait(waitTimeoutMs); } catch (ObjectDisposedException) { } catch { }
+        }
+
+        public void MarkTeardownComplete()
+        {
+            Volatile.Write(ref _stopRequested, 1);
+            Volatile.Write(ref _teardownCompleted, 1);
+            DetachHandlers();
+            try { _teardownDone.Set(); } catch { }
+        }
+
+        private void DetachHandlers()
+        {
+            if (Interlocked.Exchange(ref _handlersDetached, 1) != 0) return;
+            try { Console.CancelKeyPress -= _cancelHandler; } catch { }
+            try { AppDomain.CurrentDomain.ProcessExit -= _exitHandler; } catch { }
+            try { System.Runtime.Loader.AssemblyLoadContext.Default.Unloading -= _unloadingHandler; } catch { }
+            foreach (var reg in _posixRegs) { try { reg.Dispose(); } catch { } }
+        }
+
+        public void Dispose()
+        {
+            MarkTeardownComplete();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { _teardownDone.Dispose(); } catch { }
+            try { _stopCts.Dispose(); } catch { }
+        }
     }
 
     private sealed class PosixSignalBridge<TCtx>
@@ -1429,8 +1550,12 @@ public static class Program
 
         public void Handle(TCtx ctx)
         {
-            _setCancel(ctx, true);
-            _requestStop(_signalName);
+            try
+            {
+                _setCancel(ctx, true);
+                _requestStop(_signalName);
+            }
+            catch { }
         }
     }
 
