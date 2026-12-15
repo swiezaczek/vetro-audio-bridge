@@ -2,6 +2,18 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.1-beta] - 2026-12-15
+
+### Added
+- **Dynamic Semantic ARMv7 Thumb-2 Discovery Engine (`SemanticPatcher`)**: Replaced hardcoded S90C SHA-256 firmware checks with a pure-C# `.NET Core 3.1` ELF32 ARMv7 semantic patcher that dynamically locates and verifies all 37 Layer-0A sites (`libgstffmpeg.so`, `libmmfplayer.so.0.0.0`, `libgstmmpcmsink.so`), stack-frame offsets (triple-witness `mmf_ret_channels` `[sp, #imm]` discovery), single-page `r-xp` trampoline caves, `.bss` `swCh` cell, and relocatable Thumb-2 trampolines via `PT_LOAD` runtime mapping. Verified 100% byte-exact against both Samsung **S90C (2023 Tizen 9)** and **S95H / RoseM (`T-RSMFDEUC-0090`, 2026 Tizen 9)** retail binaries, while still failing closed into safe **`tv-dsp-only`** mode on any unrecognized or incompatible firmware.
+- **Tightened `76 B` `MmpcmCave` & Universal `gst_base_sink_set_max_lateness` Patching**: Shrunk `MmpcmCave` from `84 B` to `76 B` so it fits S95H's exact `76 B` `.eh_frame`-to-`PT_LOAD[1]` zero-cave (`0xbd78..0xbdc3`), and generalized `gst_base_sink_set_max_lateness@plt` scanning to neutralize all 4 callsites (including `gst_mmpcmsink_init`) on both S90C and S95H.
+- **Read-Only `mchPcmOutCh` Telemetry (2026 S95H eARC)**: Added strictly read-only monitoring of ALSA `'mch pcm output channel'` (cached `-ENOENT` on older TVs so zero hot-loop syscalls occur), surfaced in `status.json`, Web UI (`eARC / S/PDIF Format`), and Diagnostics — with zero ALSA writes.
+- **Offline `--discover-check` CLI Flag**: Added `--discover-check <libmmfplayer.so> <libgstffmpeg.so> <libgstmmpcmsink.so>` to the helper binary for offline firmware verification.
+
+### Fixed
+- **Multi-Path & Non-Fatal `plusplayer_whitelist_conf.ini` HTTP Routing**: Added multi-path candidate discovery across all 6 Samsung firmware paths (including S95H's `/etc/multimedia/models/plusplayer_whitelist_conf.ini`) in PID 1's mount namespace, updated `ExecStopPost` cleanup to cover all candidate paths within Vetro's command budget, and made missing or unsupported-schema whitelist files strictly non-fatal so they never block plugin boot, WRT hooks, or roll back `routeHttpToMuse`.
+- **Clean Fail-Closed `tv-dsp-only` Loop, Full-RELRO VMA Mapping & Restore-From-Plan**: Eliminated the 5-second `ota-blocked` retry loop when semantic discovery fails closed, added Full-RELRO split-VMA resolution for `SwChAddress` and `VerifyStockRxp` (skipping `ld.so`-relocated `PT_LOAD[PF_R|PF_W]` `r--p` `.got`/`.data.rel.ro` pages while preserving Tizen 10 `-z separate-code` `.rodata` verification), added a sub-millisecond `stat(2)` cache in `SemanticPatcher.DiscoverCached` so cold-boot `ApplyMmpcmIfMapped` completes well inside `CodeWaitMmpcm`'s `150 ms` window, skipped zombie processes in `FindMuseServerPid`, and persisted all discovered runtime addresses and stock bytes in `applied-plan.json` for deterministic 1:1 restore without re-scanning.
+
 ## [1.5.0-beta.3] - 2026-12-14
 
 ### Changed

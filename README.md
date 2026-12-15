@@ -1,6 +1,6 @@
 # Lossless Audio Bridge (`vetro-audio-bridge`)
 
-**System-wide lossless & cinema audio unlock, instant 0 ms live DSP, and 4K HDR10+ remux playback stability for Samsung Tizen TVs** — packaged as a 100% reversible, RAM-only [Vetro](https://github.com/andrearicci93/vetro) Shard (**`v1.5.0-beta.3`**).
+**System-wide lossless & cinema audio unlock, instant 0 ms live DSP, and 4K HDR10+ remux playback stability for Samsung Tizen TVs** — packaged as a 100% reversible, RAM-only [Vetro](https://github.com/andrearicci93/vetro) Shard (**`v1.5.1-beta`**).
 
 > *(Looking for the older standalone `v0.2.0-beta.2` engine? It is preserved on branches `legacy/dec1-0.2.0` and `beta`.)*
 
@@ -50,7 +50,7 @@ Additional live controls in the Web UI:
 - **External Audio (`eARC`, `ARC`, `Optical`, `Bluetooth`, `Q-Symphony`, `Wi-Fi`)**:
   - Automatically detects the active output and displays it in Control Center & Web UI.
   - **Standard Bitstream Pass-Through (`AC-3` / `E-AC-3` / `DD+ Atmos`)**: Preserved untouched — TV DSP Guard and software AC-3/E-AC-3 routing step aside automatically, and Control Center displays `Pass-Through · Bitstream`.
-  - **Lossless Audio over eARC (`TrueHD` / `DTS-HD MA` / `DTS:X` / `FLAC`)**: Delivered as lossless 24-bit 48 kHz **5.1 / 7.1 multichannel LPCM (`MCH PCM`)** with automatic **`eARC Bit-Exact`** (`0 dB`) bypass. Raw object-metadata bitstream passthrough (**TrueHD Atmos MAT 2.0 / DTS-HD HBR / DTS:X**) is **not** yet supported in `v1.5.0-beta.3`.
+  - **Lossless Audio over eARC (`TrueHD` / `DTS-HD MA` / `DTS:X` / `FLAC`)**: Delivered as lossless 24-bit 48 kHz **5.1 / 7.1 multichannel LPCM (`MCH PCM`)** with automatic **`eARC Bit-Exact`** (`0 dB`) bypass and read-only `MCH PCM` channel telemetry on 2026 S95H eARC firmware. Raw object-metadata bitstream passthrough (**TrueHD Atmos MAT 2.0 / DTS-HD HBR / DTS:X**) is **not** yet supported in `v1.5.1-beta`.
   - **Standard ARC (non-eARC) & Optical**: Hardware-limited to `2.0 PCM` — use **`Stereo 2.0 Downmix`** in the Web UI.
   - **`eARC DSP` Mode**: `Bit-Exact` *(default — bypasses TV calibration on soundbars/AVRs)*, `Keep DSP` *(keeps Dialog/Night without TV speaker gain)*, or `Off`.
 
@@ -64,13 +64,13 @@ Additional live controls in the Web UI:
 - **HTTP App Routing (`routeHttpToMuse`, default ON)**: Reversible RAM bind-mount that routes HTTP streaming apps through the native media engine (unmounted cleanly on stop).
 - **Optional WRT Device Profile (`wrtDeviceProfile`, default OFF)**: Optional reversible override for web apps that hide lossless tracks behind device capability checks.
 - **Single Cross-Tizen Binary (`Tizen 6.0–10.0+`)**: Targets `.NET Core 3.1` with automatic major-version roll-forward, running on `.NET Core 3.1`, `.NET 6`, and newer Tizen runtimes with near-zero idle CPU (`0.0%`).
-- **Fail-Safe & Atomic 1:1 Rollback**: Verifies exact on-disk SHA-256 checksums before patching, applies memory updates atomically with a persistent rollback manifest, and restores every patched byte 1:1 on stop, crash, or restart (`< 4 s` shutdown budget). On unrecognized firmware or `aarch64` TVs, it fails closed into safe **`TV DSP-Only`** mode so playback never crashes.
+- **Fail-Safe Dynamic Discovery & Atomic 1:1 Rollback**: Uses a semantic ARMv7 Thumb-2 discovery engine to verify every required instruction, stack offset, and zero-cave before patching, applies memory updates atomically with a persistent rollback manifest, and restores every patched byte 1:1 on stop, crash, or restart (`< 4 s` shutdown budget). On unrecognized or incompatible firmware or `aarch64` TVs, it fails closed into safe **`TV DSP-Only`** mode so playback never crashes.
 
 ---
 
 ## Installation & Quick Start
 
-1. Download **`audio-bridge-1.5.0-beta.3.vplugin`** from [Releases](https://github.com/swiezaczek/vetro-audio-bridge/releases/tag/v1.5.0-beta.3).
+1. Download **`audio-bridge-1.5.1-beta.vplugin`** from [Releases](https://github.com/swiezaczek/vetro-audio-bridge/releases/tag/v1.5.1-beta).
 2. Open **Vetro Dashboard** (`http://<TV-IP>:8099/`) → **Vetro Shards** → **Install from file** and select the `.vplugin` bundle.
 3. Enable **Lossless Audio Bridge**.
 4. Use the **Audio Bridge** card in Vetro **Control Center** for 1-click preset switching, or open the **Audio Bridge** tab in Vetro Dashboard for full controls, live telemetry, and diagnostics.
@@ -79,9 +79,9 @@ Additional live controls in the Web UI:
 
 ## Help Us Support Your TV! (Testing on Other Tizen Versions & Models)
 
-`v1.5.0-beta.3` is **verified end-to-end on Samsung `QE65S90CATXXH` (Tizen 9, `armv7l`)** and engineered to adapt across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
+`v1.5.1-beta` is **verified end-to-end on Samsung `QE65S90CATXXH` (Tizen 9, `armv7l`)**, verified offline against Samsung **S95H / RoseM (`T-RSMFDEUC-0090`, 2026 Tizen 9, `armv7l`)**, and engineered to adapt dynamically across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
 
-If you test `v1.5.0-beta.3` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
+If you test `v1.5.1-beta` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
 
 ### Step 1 (10 seconds — needed from EVERY tester)
 1. Open **Vetro Dashboard → Vetro Shards → Audio Bridge** and scroll to **Cross-Tizen Support & Diagnostics**.
@@ -108,7 +108,7 @@ cat /etc/tizen-release
 grep '^MemTotal:' /proc/meminfo 2>/dev/null
 systemctl cat muse-server.service 2>/dev/null | grep -iE 'ExecStart|Memory|User|Smack'
 MPID=$(pidof muse-server 2>/dev/null | awk '{print $1}'); [ -n "$MPID" ] && grep -E 'libmmfplayer|libgstffmpeg|libgstmmpcmsink|libavcodec|libgstreamer' /proc/$MPID/maps 2>/dev/null
-ls -la /usr/share/dotnet/shared/Microsoft.NETCore.App/ /etc/mmfw_player.ini /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini /etc/plusplayer_whitelist_conf.ini /usr/etc/plusplayer_whitelist_conf.ini /etc/multimedia/plusplayer_whitelist_conf.ini /hal/etc/multimedia/plusplayer_whitelist_conf.ini /usr/share/wrt/app/src/runtime.js 2>/dev/null
+ls -la /usr/share/dotnet/shared/Microsoft.NETCore.App/ /etc/mmfw_player.ini /hal/etc/multimedia/mmfw_player.ini /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini /etc/multimedia/models/plusplayer_whitelist_conf.ini /etc/plusplayer_whitelist_conf.ini /usr/etc/plusplayer_whitelist_conf.ini /etc/multimedia/plusplayer_whitelist_conf.ini /hal/etc/multimedia/plusplayer_whitelist_conf.ini /usr/share/wrt/app/src/runtime.js 2>/dev/null
 sha256sum /usr/lib*/libmmfplayer.so.0.* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so 2>/dev/null
 gst-inspect-1.0 2>/dev/null | grep -iE 'ffdec_(truehd|dca|ac3|eac3)|avdec_(truehd|dca|ac3|eac3)|mmpcm|mmpure|alsasink|rglimiter|audioconvert'
 cat /proc/asound/cards 2>/dev/null
@@ -138,7 +138,9 @@ for f in \
   /usr/lib*/gstreamer-1.0/libgstffmpeg.so \
   /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so \
   /etc/mmfw_player.ini \
+  /hal/etc/multimedia/mmfw_player.ini \
   /opt/usr/apps/multimedia/models/plusplayer_whitelist_conf.ini \
+  /etc/multimedia/models/plusplayer_whitelist_conf.ini \
   /etc/plusplayer_whitelist_conf.ini \
   /usr/etc/plusplayer_whitelist_conf.ini \
   /etc/multimedia/plusplayer_whitelist_conf.ini \
