@@ -3443,11 +3443,31 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 assert(qCmd.indexOf(expectedBuxton[bi]) >= 0, 'Q-Symphony probe missing Buxton/vconf key: ' + expectedBuxton[bi]);
             }
 
-            // POSIX sh -n syntax check on buildQsymphonyProbeCommand
+            // POSIX sh -n syntax check + mock execution proving Buxton2 layer dispatch (memory/* -> memory, db/* -> system)
             var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
             if (fs.existsSync(shBin)) {
                 var rSynQ = childProcess.spawnSync(shBin, ['-n', '-c', qCmd], { encoding: 'utf8' });
                 assert.strictEqual(rSynQ.status, 0, 'buildQsymphonyProbeCommand failed POSIX sh -n syntax check: ' + rSynQ.stderr);
+
+                var mockBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-qsym-bin-'));
+                try {
+                    fs.writeFileSync(path.join(mockBinDir, 'amixer'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+                    fs.writeFileSync(path.join(mockBinDir, 'buxton2ctl'), '#!/bin/sh\nif [ "$1" = "get" ]; then echo "[$2] $3 = OK"; exit 0; fi\nexit 1\n', { mode: 0o755 });
+                    fs.writeFileSync(path.join(mockBinDir, 'vconftool'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+                    var posixMockBin = mockBinDir.replace(/\\/g, '/').replace(/^([A-Za-z]):/, function (_, d) { return '/' + d.toLowerCase(); });
+                    var rExecQ = childProcess.spawnSync(shBin, ['-c', 'PATH="' + posixMockBin + ':$PATH"; ' + qCmd], { encoding: 'utf8' });
+                    assert.strictEqual(rExecQ.status, 0, 'buildQsymphonyProbeCommand mock execution failed: ' + rExecQ.stderr);
+                    assert(rExecQ.stdout.indexOf('db/acm-service/speakersystemmode=[system] db/acm-service/speakersystemmode = OK') >= 0,
+                        'db/* keys must query buxton2ctl get system');
+                    assert(rExecQ.stdout.indexOf('memory/acm-service/receiver_format_support=[memory] memory/acm-service/receiver_format_support = OK') >= 0,
+                        'memory/* keys must query buxton2ctl get memory, not system');
+                    assert(rExecQ.stdout.indexOf('memory/nam/wifi_qsymphony_info=[memory] memory/nam/wifi_qsymphony_info = OK') >= 0,
+                        'memory/nam/wifi_qsymphony_info must query buxton2ctl get memory');
+                    assert(rExecQ.stdout.indexOf('[system] memory/') === -1,
+                        'memory/* keys must NEVER be queried in Buxton2 system layer');
+                } finally {
+                    try { fs.rmSync(mockBinDir, { recursive: true, force: true }); } catch (e) {}
+                }
             }
 
             // Strictly enforce Phase 1 zero-writes invariant across ALL C# and JS files
@@ -3474,6 +3494,8 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             assert.strictEqual(configLib.isExternalOutput({ speakerSelection: 0, wifiSymphonyTv: true }), false);
             assert.strictEqual(configLib.isExternalOutput({ speakerSelection: 8 }), true);
             assert.strictEqual(configLib.isExternalOutput({ speakerSelection: 10 }), true);
+            assert.strictEqual(configLib.isExternalOutput({ speakerSelection: NaN }), false);
+            assert.strictEqual(configLib.isExternalOutput({ speakerSelection: NaN, wifiSymphonyTv: true }), true);
 
             // index.js status(), card(), and POST /diagnostics/report Q-Symphony coverage
             var tmpDirQ = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-qsym-'));

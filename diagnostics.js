@@ -77,7 +77,7 @@ function buildQsymphonyProbeCommand() {
         'echo "=== Q-SYMPHONY ==="',
         'for n in ' + alsaControls + '; do amixer -c 0 cget "name=$n" 2>/dev/null || true; done',
         'amixer -c 1 cget \'name=amp center speaker mode\' 2>/dev/null || true',
-        'for k in ' + buxtonKeys + '; do echo "$k=$(buxton2ctl get system "$k" 2>/dev/null || vconftool get "$k" 2>/dev/null || true)"; done'
+        'for k in ' + buxtonKeys + '; do case "$k" in memory/*) L=memory;; *) L=system;; esac; echo "$k=$(buxton2ctl get "$L" "$k" 2>/dev/null || vconftool get "$k" 2>/dev/null || true)"; done'
     ].join('; ');
 }
 
