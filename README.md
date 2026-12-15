@@ -52,7 +52,11 @@ Additional live controls in the Web UI:
   - **Standard Bitstream Pass-Through (`AC-3` / `E-AC-3` / `DD+ Atmos`)**: Preserved untouched — TV DSP Guard and software AC-3/E-AC-3 routing step aside automatically, and Control Center displays `Pass-Through · Bitstream`.
   - **Lossless Audio over eARC (`TrueHD` / `DTS-HD MA` / `DTS:X` / `FLAC`)**: Delivered as lossless 24-bit 48 kHz **5.1 / 7.1 multichannel LPCM (`MCH PCM`)** with automatic **`eARC Bit-Exact`** (`0 dB`) bypass and read-only `MCH PCM` channel telemetry on 2026 S95H eARC firmware. Raw object-metadata bitstream passthrough (**TrueHD Atmos MAT 2.0 / DTS-HD HBR / DTS:X**) is **not** yet supported in `v1.5.2-beta`.
   - **Standard ARC (non-eARC) & Optical**: Hardware-limited to `2.0 PCM` — use **`Stereo 2.0 Downmix`** in the Web UI.
-  - **`eARC DSP` Mode**: `Bit-Exact` *(default — bypasses TV calibration on soundbars/AVRs)*, `Keep DSP` *(keeps Dialog/Night without TV speaker gain)*, or `Off`.
+  - **Samsung Q-Symphony (`HDMI`, `Optical`, `Wi-Fi`)**:
+    - Automatically detects all three Q-Symphony transports (`symphony`, `optical-symphony`, `wifi-symphony`, including `wifi symphony tv enable`) and exposes strictly **read-only** Q-Symphony telemetry (mode, stereo mode, TV `main out delay` vs S/PDIF delay, DSP version, soundbar info) in `status.json`, `GET /plugins/audio-bridge`, and the Web UI (**Q-Symphony** row, hidden when inactive).
+    - **`Bit-Exact` vs `Keep DSP`**: `Bit-Exact` *(default)* keeps `0 dB` 24-bit bypass; switching **eARC / Q-Symphony / External DSP** to `Keep DSP` applies upstream discrete Center-channel Dialog Boost & Limiter inside `muse-server` **before** Samsung's Q-Symphony splitter — keeping TV speakers and soundbar 100% phase/time-aligned with zero `TvDspGuard` overrides and zero writes to Samsung Q-Symphony ALSA/AVOC controls.
+    - **AC-3 Dialog Boost Parity**: Wired eARC Q-Symphony (`symphony` with `earcOn`, excluding Soundframe `17`) supports opt-in software AC-3 Dialog Boost when `Keep DSP` is selected (matching plain `earc`), while `optical-symphony`, `wifi-symphony`, ARC-only, and Soundframe `17` keep AC-3 on stock HW so 5.1 Dolby Digital is never downgraded to 2.0 PCM.
+  - **`eARC / Q-Symphony / External DSP` Mode**: `Bit-Exact` *(default — bypasses TV calibration on soundbars/AVRs/Q-Symphony)*, `Keep DSP` *(keeps upstream Dialog/Limiter without TV speaker gain)*, or `Force SW DSP`.
 
 ### 4. Smooth High-Bitrate 4K HDR10+ Remux Playback
 - **Full 64 MB Forward HTTP Read-Ahead**: Raises internal streaming queue limits to `64 MB` forward read-ahead (auto-capped to `32 MB` on memory-constrained TVs), eliminating read-ahead stalls and TCP zero-window pauses on 90–130 Mbps 4K remuxes.
@@ -89,9 +93,9 @@ If you test `v1.5.2-beta` on **any other Tizen version, firmware build, or TV mo
 3. Open a [GitHub Issue](https://github.com/swiezaczek/vetro-audio-bridge/issues) with:
    - **Your Exported Fingerprint**
    - **TV Model & Year** (e.g., `QN90B 2022`, `S95D 2024`, `CU8000 2023`, `M8 Smart Monitor`)
-   - **Audio Setup** (TV speakers / eARC soundbar or AVR / standard ARC / Optical / Bluetooth)
+   - **Audio Setup** (TV speakers / eARC soundbar or AVR / Samsung Q-Symphony / standard ARC / Optical / Bluetooth)
    - **What happened**: Did `TrueHD` / `DTS-HD MA` / `DTS:X` play? Did live preset switching & Control Center work? Or did the Shard enter `tv-dsp-only` / `ota-blocked`?
-   - **If using an eARC soundbar / AVR**: Please also report whether lossless `5.1 / 7.1 MCH PCM` plays cleanly with Samsung TV's *Digital Output Audio Format* set to **`Pass-Through`** vs **`Auto`** (our test TV uses built-in speakers only, so physical eARC/AVR feedback is especially valuable!).
+   - **If using an eARC soundbar / AVR or Samsung Q-Symphony**: Please also report whether lossless `5.1 / 7.1 MCH PCM` plays cleanly with Samsung TV's *Digital Output Audio Format* set to **`Pass-Through`** vs **`Auto`**, and for Q-Symphony (`Issue #3`) click **`Collect Diagnostics`** in the Web UI so we receive the read-only `=== Q-SYMPHONY ===` ALSA + Buxton/vconf dump (our test TV uses built-in speakers only, so physical eARC/Q-Symphony feedback is especially valuable!).
 
 ### Step 2 (1-Click — ONLY if your TV enters `tv-dsp-only` or `ota-blocked`)
 If your TV runs an unrecognized firmware build, older Tizen (`6.0/6.5/7.0/8.0`), **Tizen 10**, or **`aarch64` (64-bit)**, the Shard intentionally stays in safe **`tv-dsp-only`** mode rather than guessing memory addresses (and highlights the **Cross-Tizen Support & Diagnostics** card in the Web UI).

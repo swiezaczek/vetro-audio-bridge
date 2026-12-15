@@ -510,13 +510,19 @@ public static class NativeAlsa
         return false;
     }
 
-    public static bool TryReadBool(string name, out bool value)
+    public static bool TryReadBool(string name, out bool value) =>
+        TryReadBoolInternal(name, cacheMissingEnoent: false, out value);
+
+    public static bool TryReadOptionalBool(string name, out bool value) =>
+        TryReadBoolInternal(name, cacheMissingEnoent: true, out value);
+
+    private static bool TryReadBoolInternal(string name, bool cacheMissingEnoent, out bool value)
     {
         value = false;
         if (!Compat.IsLinux()) return false;
         lock (_ctlLock)
         {
-            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0)
+            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val, cacheMissingEnoent) || meta.Count == 0)
                 return false;
             value = meta.Type switch
             {
@@ -529,13 +535,19 @@ public static class NativeAlsa
         }
     }
 
-    public static bool TryReadInt(string name, out int value)
+    public static bool TryReadInt(string name, out int value) =>
+        TryReadIntInternal(name, cacheMissingEnoent: false, out value);
+
+    public static bool TryReadOptionalInt(string name, out int value) =>
+        TryReadIntInternal(name, cacheMissingEnoent: true, out value);
+
+    private static bool TryReadIntInternal(string name, bool cacheMissingEnoent, out int value)
     {
         value = 0;
         if (!Compat.IsLinux()) return false;
         lock (_ctlLock)
         {
-            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0)
+            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val, cacheMissingEnoent) || meta.Count == 0)
                 return false;
             switch (meta.Type)
             {
@@ -597,13 +609,19 @@ public static class NativeAlsa
         }
     }
 
-    public static bool TryReadIntVector(string name, out string csv)
+    public static bool TryReadIntVector(string name, out string csv) =>
+        TryReadIntVectorInternal(name, cacheMissingEnoent: false, out csv);
+
+    public static bool TryReadOptionalIntVector(string name, out string csv) =>
+        TryReadIntVectorInternal(name, cacheMissingEnoent: true, out csv);
+
+    private static bool TryReadIntVectorInternal(string name, bool cacheMissingEnoent, out string csv)
     {
         csv = "";
         if (!Compat.IsLinux()) return false;
         lock (_ctlLock)
         {
-            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val) || meta.Count == 0 || meta.Type != SND_CTL_ELEM_TYPE_INTEGER)
+            if (!ResolveAndReadLocked(name, out CachedElem meta, out IntPtr val, cacheMissingEnoent) || meta.Count == 0 || meta.Type != SND_CTL_ELEM_TYPE_INTEGER)
                 return false;
             var sb = new StringBuilder((int)meta.Count * 4);
             for (uint i = 0; i < meta.Count; i++)
@@ -729,6 +747,7 @@ public static class NativeAlsa
             ["earc out enable"] = AlsaWakeKind.Routing,
             ["arc out enable"] = AlsaWakeKind.Routing,
             ["symphony sound enable"] = AlsaWakeKind.Routing,
+            ["wifi symphony tv enable"] = AlsaWakeKind.Routing,
             ["wifi speaker connected"] = AlsaWakeKind.Routing,
             ["bt kernel out buffer enable"] = AlsaWakeKind.Routing,
             ["pass through out"] = AlsaWakeKind.Routing,
@@ -742,7 +761,9 @@ public static class NativeAlsa
 
             // High-frequency / telemetry controls: gated/coalesced, never triggers full sink scan
             ["dnse scene info"] = AlsaWakeKind.Telemetry,
-            ["mch pcm output channel"] = AlsaWakeKind.Telemetry
+            ["mch pcm output channel"] = AlsaWakeKind.Telemetry,
+            ["symphony sound mode"] = AlsaWakeKind.Telemetry,
+            ["symphony stereo mode"] = AlsaWakeKind.Telemetry
         };
 
         public static AlsaWakeKind ClassifyControl(string? name) =>

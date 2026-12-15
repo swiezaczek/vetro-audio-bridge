@@ -59,6 +59,7 @@ function renderPage(version) {
         '    <div class="row"><span class="lbl">Detected Output</span><span id="stOut">-</span></div>\n' +
         '    <div class="row"><span class="lbl">Active Path &amp; Codec</span><span id="stPath">-</span></div>\n' +
         '    <div class="row"><span class="lbl">eARC / S/PDIF Format</span><span id="stSpdif">-</span></div>\n' +
+        '    <div id="rowSymphony" class="row" style="display:none"><span class="lbl">Q-Symphony</span><span id="stSymphony">-</span></div>\n' +
         '    <div class="row"><span class="lbl">TV DSP Guard &amp; 7-Band EQ</span><span id="stGuard" class="chip">-</span></div>\n' +
         '    <div class="row"><span class="lbl">Active Sound Processing</span><span id="stDsp">-</span></div>\n' +
         '    <div class="row"><span class="lbl">HTTP WebApp Routing</span><span id="stHttp">-</span></div>\n' +
@@ -89,10 +90,10 @@ function renderPage(version) {
         '    <div id="rowNightVolGuard" class="row"><div><div class="lbl">Night Volume Guard <span class="chip ok">Live</span></div><div class="hint">Automatically steps TV Master Volume downward (TV speakers only, works during pause/idle, never raises 0) right before exiting Night Deep (AV=1) so switching to Cinema, Dialog, or Original never blasts</div></div><input type="checkbox" id="cfgNightVolGuard"></div>\n' +
         '    <div class="sep">Advanced &amp; Layer 0A Engine</div>\n' +
         '    <div class="row"><div><div class="lbl">Enable Layer 0A Engine</div><div class="hint">Independent of Original mode · Disabling stops watcher &amp; restores stock (0 MB RAM)</div></div><input type="checkbox" id="cfgEnabled"></div>\n' +
-        '    <div class="row"><div><div class="lbl">Dolby Digital (AC-3) Dialog Boost <span class="chip warn">Next stream</span></div><div class="hint">Enabled by default on TV speakers (outside Original mode): decodes plain Dolby Digital (AC-3, zero Atmos metadata) via Audio Bridge for true discrete Center-channel boost (+6/+9 dB). Keeps Original (TV Stock) and eARC/Pass-Through on stock HW.</div></div><input type="checkbox" id="cfgAc3Boost"></div>\n' +
+        '    <div class="row"><div><div class="lbl">Dolby Digital (AC-3) Dialog Boost <span class="chip warn">Next stream</span></div><div class="hint">Enabled by default on TV speakers (outside Original mode) and opt-in on wired eARC / eARC Q-Symphony with Keep DSP: decodes plain Dolby Digital (AC-3, zero Atmos metadata) via Audio Bridge for true discrete Center-channel boost (+6/+9 dB). Keeps Original (TV Stock), Pass-Through, Optical, Wi-Fi Q-Symphony, ARC-only, and Soundframe on stock HW.</div></div><input type="checkbox" id="cfgAc3Boost"></div>\n' +
         '    <div class="row"><div><div class="lbl">Dolby Digital Plus (E-AC-3) Dialog Boost <span class="chip warn">Next stream</span></div><div class="hint">Opt-in (TV speakers only, default Off, never active in Original mode): decodes E-AC-3 / Atmos via ffdec_eac3 &rarr; mmpcmsink for discrete +6/+9 dB Center-channel boost (trades native Atmos JOC object rendering on TV speakers; never active on eARC/ARC/Optical/Pass-Through or DRM).</div></div><input type="checkbox" id="cfgEac3Boost"></div>\n' +
         '    <div id="rowGuard" class="row"><div><div class="lbl">TV DSP Guard (Spatial AI &amp; EQ) <span class="chip ok">Live</span></div><div class="hint">Full manages TV Sound Mode, AI Scene &amp; RAM-only vocal filter automatically: Spatial Amplify (AI=1) for Cinema, Clear Dialog &amp; SW 3.0–7.1 Dialog; Standard + 7-band EQ (AI=0) for Max Dialog HW/2.0/4.0, Warm Cinema &amp; Night</div></div><select id="cfgGuard"><option value="full">Auto TV Mode &amp; Spatial AI (Recommended)</option><option value="keep-tone">Keep Samsung Sound Mode</option><option value="off">Off — Leave Samsung TV Sound 100% untouched</option></select></div>\n' +
-        '    <div class="row"><div><div class="lbl">eARC / External DSP Mode <span class="chip ok">Live</span></div><div class="hint">Pass-Through is always Bypass; Keep-DSP allows SW Dialog/Limiter on PCM/BT</div></div><select id="cfgEarc"><option value="bit-exact">Bit-Exact Bypass</option><option value="keep-dsp">Keep Dialog/Limiter (PCM/BT)</option><option value="force-dsp">Force SW DSP (No TV Parity)</option></select></div>\n' +
+        '    <div class="row"><div><div class="lbl">eARC / Q-Symphony / External DSP <span class="chip ok">Live</span></div><div class="hint">Pass-Through is always Bypass; Bit-Exact keeps 0 dB bypass; Keep DSP applies upstream discrete Center-channel Dialog Boost &amp; Limiter before Samsung&rsquo;s Q-Symphony splitter (zero sync/phase interference, zero TV DSP Guard overrides)</div></div><select id="cfgEarc"><option value="bit-exact">Bit-Exact Bypass</option><option value="keep-dsp">Keep DSP (Dialog/Limiter — PCM / Q-Symphony / BT)</option><option value="force-dsp">Force SW DSP (No TV Parity)</option></select></div>\n' +
         '    <div class="row"><div><div class="lbl">SW TV Parity Gain (<span id="valGain">6</span> dB) <span class="chip ok">Live</span></div><div class="hint">Exclusively for SW mmpcmsink on TV speakers (never HW/PlusPlayer or external outputs)</div></div><input type="range" id="cfgGain" min="0" max="9" step="1"></div>\n' +
         '    <div class="row"><div><div class="lbl">SW Output Mode <span class="chip ok">Live</span></div><div class="hint">SW muse-server only: Auto Multi-Channel or 2x6/2x8 Stereo Downmix</div></div><select id="cfgOutputMode"><option value="auto-mch">Auto Multi-Channel (5.1/7.1)</option><option value="stereo-downmix">Stereo 2.0 Downmix</option></select></div>\n' +
         '    <div class="row"><div><div class="lbl">Route HTTP WebApps to muse-server</div><div class="hint">RAM bind-mount flips pp_allow_all_HTTP_apps to false (HLS/DASH/SS untouched)</div></div><input type="checkbox" id="cfgHttpRoute"></div>\n' +
@@ -147,7 +148,7 @@ function renderPage(version) {
         '  }\n' +
         '  function isDigitalPtOut(o){\n' +
         '    var s=String(o||"").toLowerCase();\n' +
-        '    return s==="earc"||s==="arc"||s==="hdmi"||s==="optical"||s==="symphony";\n' +
+        '    return s==="earc"||s==="arc"||s==="hdmi"||s==="optical"||s==="optical-symphony"||s==="symphony";\n' +
         '  }\n' +
         '  function computeActivePreset(c){\n' +
         '    if(!c||c.enabled===false)return "";\n' +
@@ -231,6 +232,19 @@ function renderPage(version) {
         '    var spTxt=spFmt==="-"&&pt==="-"?"-":(spFmt+" · Pass-Through: "+pt);\n' +
         '    if(mch){spTxt=(spTxt==="-"?"":(spTxt+" · "))+"MCH PCM: "+mch;}\n' +
         '    $("stSpdif").textContent=spTxt;\n' +
+        '    var rowSym=$("rowSymphony"),stSym=$("stSymphony");\n' +
+        '    var isQsym=(lastOutput==="symphony"||lastOutput==="wifi-symphony"||lastOutput==="optical-symphony");\n' +
+        '    if(rowSym&&rowSym.style){rowSym.style.display=isQsym?"":"none";}\n' +
+        '    if(stSym){\n' +
+        '      if(isQsym){\n' +
+        '        var sParts=[];\n' +
+        '        if(h.symphonyMode!=null){sParts.push("Mode "+h.symphonyMode);}\n' +
+        '        if(h.symphonyStereoMode!=null){sParts.push("Stereo "+h.symphonyStereoMode);}\n' +
+        '        if(h.mainOutDelayMs!=null||h.spdifOutDelayMs!=null){sParts.push("Delay TV "+(h.mainOutDelayMs!=null?(h.mainOutDelayMs+"ms"):"-")+" / SPDIF "+(h.spdifOutDelayMs!=null?(h.spdifOutDelayMs+"ms"):"-"));}\n' +
+        '        if(h.symphonyDspVersion!=null){sParts.push("DSP v"+h.symphonyDspVersion);}\n' +
+        '        stSym.textContent=sParts.length?sParts.join(" · "):"Active";\n' +
+        '      }else{stSym.textContent="-";}\n' +
+        '    }\n' +
         '    var gs=h.tvDspGuardState||(c.enabled===false?"off":(lastSoundMode==="original"?"bypass":(c.tvDspGuardMode==="off"?"off":"standby")));\n' +
         '    var gChip=$("stGuard");\n' +
         '    var gParts=[gs];\n' +
@@ -441,7 +455,7 @@ function renderPage(version) {
         '      if(!box)return;\n' +
         '      if(box.style.display==="none"||!box.style.display){\n' +
         '        var fp=lastFingerprint||"(no fingerprint yet)";\n' +
-        '        box.value=fp+"\\n\\n--- GitHub Issue Template ---\\nTV Model & Year: \\nAudio Setup: (TV speakers / eARC / ARC / Optical / BT)\\nResult: (DTS/TrueHD played / tv-dsp-only / ota-blocked)\\nFingerprint: "+fp;\n' +
+        '        box.value=fp+"\\n\\n--- GitHub Issue Template ---\\nTV Model & Year: \\nAudio Setup: (TV speakers / eARC / Q-Symphony / ARC / Optical / BT)\\nResult: (DTS/TrueHD played / tv-dsp-only / ota-blocked)\\nFingerprint: "+fp;\n' +
         '        box.style.display="block";\n' +
         '        if(cp)cp.style.display="inline-block";\n' +
         '      }else{\n' +

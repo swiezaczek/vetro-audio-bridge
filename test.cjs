@@ -3410,6 +3410,253 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
         });
     });
 
+    chain = chain.then(function () {
+        return test('Issue #3 Phase 1: Q-Symphony detection, read-only telemetry, diagnostics, UI #rowSymphony & zero blind writes', function () {
+            var diag = require('./diagnostics.js');
+            var qCmd = diag.buildQsymphonyProbeCommand();
+            assert(typeof qCmd === 'string' && qCmd.length > 0, 'buildQsymphonyProbeCommand must return non-empty command');
+            assert(Buffer.byteLength(qCmd, 'utf8') < 1500, 'Q-Symphony probe command must stay < 1500 B: ' + Buffer.byteLength(qCmd, 'utf8'));
+            assert.strictEqual(qCmd.indexOf('\\'), -1, 'Q-Symphony probe command must be backslash-free for SamsungTvRootAgent');
+            assert(qCmd.indexOf('=== Q-SYMPHONY ===') >= 0, 'Q-Symphony probe must emit === Q-SYMPHONY === header');
+            assert(!/\bcset\b/i.test(qCmd), 'Q-Symphony probe must NEVER use amixer cset');
+            assert(!/\b(?:buxton2ctl|vconftool)\s+set\b/i.test(qCmd), 'Q-Symphony probe must NEVER write buxton/vconf');
+            assert(qCmd.indexOf('SetSpeakerDelayOffset') === -1, 'Phase 1 must NEVER call SetSpeakerDelayOffset');
+
+            var expectedAlsa = [
+                'symphony sound enable', 'symphony sound mode', 'symphony soundbar info', 'symphony dsp version',
+                'symphony stereo mode', 'wifi symphony tv enable', 'wifi speaker connected', 'wifi speaker position',
+                'sound blend mode', 'sound object gain control', 'main out delay', 'speaker out delay',
+                'spdif out delay', 'speaker out gain', 'spdif out gain', 'amp center speaker mode'
+            ];
+            for (var ai = 0; ai < expectedAlsa.length; ai++) {
+                assert(qCmd.indexOf(expectedAlsa[ai]) >= 0, 'Q-Symphony probe missing ALSA control: ' + expectedAlsa[ai]);
+            }
+            var expectedBuxton = [
+                'db/acm-service/speakersystemmode', 'db/acm/ext_last_symphony_info', 'db/acm/ext_last_symphony_name',
+                'db/acm/qsymphonyConfigure', 'db/ssc/QSymphonyAvailable', 'db/ssc/last_connection_route',
+                'db/ssc/private_last_qsymphony_connection', 'db/ssc/show_symphony', 'db/hdmicec_service/ext_audio_vendor_id',
+                'db/sp-kpi/soundbar_status_code', 'memory/acm-service/receiver_format_support',
+                'memory/acm-service/receiver_atmos_support', 'memory/nam/wifi_qsymphony_info',
+                'memory/ssc/connected_external_model_info'
+            ];
+            for (var bi = 0; bi < expectedBuxton.length; bi++) {
+                assert(qCmd.indexOf(expectedBuxton[bi]) >= 0, 'Q-Symphony probe missing Buxton/vconf key: ' + expectedBuxton[bi]);
+            }
+
+            // POSIX sh -n syntax check on buildQsymphonyProbeCommand
+            var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
+            if (fs.existsSync(shBin)) {
+                var rSynQ = childProcess.spawnSync(shBin, ['-n', '-c', qCmd], { encoding: 'utf8' });
+                assert.strictEqual(rSynQ.status, 0, 'buildQsymphonyProbeCommand failed POSIX sh -n syntax check: ' + rSynQ.stderr);
+            }
+
+            // Strictly enforce Phase 1 zero-writes invariant across ALL C# and JS files
+            var qReadOnlyFiles = [
+                path.join(__dirname, 'helper', 'NativeAlsa.cs'),
+                path.join(__dirname, 'helper', 'OutputDetector.cs'),
+                path.join(__dirname, 'helper', 'TvDspGuard.cs'),
+                path.join(__dirname, 'helper', 'Program.cs'),
+                path.join(__dirname, 'helper', 'Trampoline.cs'),
+                path.join(__dirname, 'diagnostics.js'),
+                path.join(__dirname, 'helper-manager.js'),
+                path.join(__dirname, 'index.js')
+            ];
+            var forbiddenQWriteRe = /(?:cset|TryWrite(?:Bool|Int|IntVector)|(?:buxton2ctl|vconftool)\s+set)[^\r\n]*(?:symphony|sound\s+object\s+gain|main\s+out\s+delay|speaker\s+out\s+delay|spdif\s+out\s+delay|speaker\s+out\s+gain|spdif\s+out\s+gain|amp\s+center\s+speaker)/i;
+            for (var qfi = 0; qfi < qReadOnlyFiles.length; qfi++) {
+                var qTxt = fs.readFileSync(qReadOnlyFiles[qfi], 'utf8').replace(/\/\/[^\n]*/g, '');
+                assert(!forbiddenQWriteRe.test(qTxt), qReadOnlyFiles[qfi] + ' must NEVER write Q-Symphony/delay/gain ALSA or Buxton controls in Phase 1');
+                assert.strictEqual(qTxt.indexOf('SetSpeakerDelayOffset'), -1, qReadOnlyFiles[qfi] + ' must NEVER call SetSpeakerDelayOffset in Phase 1');
+            }
+
+            // config.js external output classification for optical-symphony, wifiSymphonyTv & numeric speakerSelection
+            assert.strictEqual(configLib.isExternalOutput('optical-symphony'), true);
+            assert.strictEqual(configLib.isExternalOutput({ wifiSymphonyTv: true }), true);
+            assert.strictEqual(configLib.isExternalOutput({ speakerSelection: 0, wifiSymphonyTv: true }), false);
+            assert.strictEqual(configLib.isExternalOutput({ speakerSelection: 8 }), true);
+            assert.strictEqual(configLib.isExternalOutput({ speakerSelection: 10 }), true);
+
+            // index.js status(), card(), and POST /diagnostics/report Q-Symphony coverage
+            var tmpDirQ = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-qsym-'));
+            var stPathQ = path.join(tmpDirQ, 'status.json');
+            var pluginQ = pluginFactory({
+                dir: __dirname,
+                statusPath: stPathQ,
+                config: { get: function () { return configLib.normalize({ enabled: true, soundMode: 'dialog', dialogBoostDb: 6, earcDspMode: 'keep-dsp' }); }, set: function () {} },
+                execute: function (cmd) {
+                    if (cmd.indexOf('=== Q-SYMPHONY ===') >= 0) {
+                        return Promise.resolve({ stdout: '=== Q-SYMPHONY ===\nsymphony dsp version: 25071717\nmain out delay: 113\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('ARCH & TIZEN') >= 0) {
+                        return Promise.resolve({ stdout: 'armv7l\nTizen 9.0\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('GSTREAMER') >= 0) {
+                        return Promise.resolve({ stdout: 'ffdec_truehd\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: '', exit_code: 0 });
+                }
+            });
+
+            // TV speakers -> symphony is null
+            fs.writeFileSync(stPathQ, JSON.stringify({ state: 'active', output: 'tv-speakers', wifiSymphonyTv: false }), 'utf8');
+            var stTv = pluginQ.status();
+            assert.strictEqual(stTv.symphony, null, 'symphony telemetry must be null on tv-speakers');
+            assert.strictEqual(stTv.wifiSymphonyTv, false);
+
+            // Wired HDMI Q-Symphony -> populated symphony object
+            fs.writeFileSync(stPathQ, JSON.stringify({
+                state: 'active', output: 'symphony', symphonyOn: true, wifiSymphonyTv: false,
+                symphonyMode: 2, symphonyStereoMode: 1, symphonyDspVersion: 25071717, symphonySoundbarInfo: 512,
+                mainOutDelayMs: 113, spdifOutDelayMs: 43, soundObjectGain: '10,20,30,40', passThrough: 'off'
+            }), 'utf8');
+            var stHdmiQ = pluginQ.status();
+            assert(stHdmiQ.symphony && stHdmiQ.symphony.transport === 'hdmi' && stHdmiQ.symphony.mode === 2 &&
+                stHdmiQ.symphony.stereoMode === 1 && stHdmiQ.symphony.dspVersion === 25071717 &&
+                stHdmiQ.symphony.mainOutDelayMs === 113 && stHdmiQ.symphony.spdifOutDelayMs === 43 &&
+                stHdmiQ.symphony.soundObjectGain === '10,20,30,40', 'HDMI Q-Symphony status() telemetry mismatch');
+
+            // Optical Q-Symphony -> label, card Pass-Through, and transport='optical'
+            fs.writeFileSync(stPathQ, JSON.stringify({
+                state: 'active', output: 'optical-symphony', symphonyOn: true, passThrough: 'off', activePath: 'idle'
+            }), 'utf8');
+            assert.strictEqual(pluginQ.status().symphony.transport, 'optical');
+            assert.strictEqual(pluginQ.card().note, 'Q-Symphony (Optical)');
+            fs.writeFileSync(stPathQ, JSON.stringify({
+                state: 'active', output: 'optical-symphony', symphonyOn: true, passThrough: 'on', activePath: 'hw-mmaudiosink'
+            }), 'utf8');
+            var cardOptPt = pluginQ.card();
+            assert.strictEqual(cardOptPt.choosable, false, 'optical-symphony + Pass-Through=on must be non-choosable Pass-Through');
+            assert.strictEqual(cardOptPt.note, 'Q-Sym · Pass-Through');
+
+            // Wi-Fi Q-Symphony -> transport='wifi', wifiSymphonyTv=true, NOT Pass-Through even with PT=on
+            fs.writeFileSync(stPathQ, JSON.stringify({
+                state: 'active', output: 'wifi-symphony', wifiSymphonyTv: true, passThrough: 'on', activePath: 'sw-mmpcmsink', dec0Codec: 'TRUEHD'
+            }), 'utf8');
+            var stWifiQ = pluginQ.status();
+            assert.strictEqual(stWifiQ.wifiSymphonyTv, true);
+            assert.strictEqual(stWifiQ.symphony.transport, 'wifi');
+            var cardWifiQ = pluginQ.card();
+            assert.strictEqual(cardWifiQ.choosable, true, 'wifi-symphony must NOT be blocked by HDMI Pass-Through flag');
+            assert.strictEqual(cardWifiQ.note, 'Q-Sym · TrueHD');
+
+            // POST /diagnostics/report embeds Q-Symphony probe section
+            var diagReportPromise = new Promise(function (resolve) {
+                var req = new EventEmitter();
+                req.method = 'POST';
+                var res = {
+                    statusCode: 0, body: '', writableEnded: false,
+                    writeHead: function (c) { res.statusCode = c; },
+                    end: function (b) { res.body = String(b || ''); res.writableEnded = true; resolve(res); }
+                };
+                assert.strictEqual(pluginQ.route(req, res, 'diagnostics/report'), true);
+            });
+
+            // ui.js mock-DOM checks for #rowSymphony across tv-speakers, symphony, wifi-symphony, optical-symphony+PT
+            var htmlQ = ui.renderPage('1.5.2-beta');
+            assert(htmlQ.indexOf('id="rowSymphony"') >= 0 && htmlQ.indexOf('id="stSymphony"') >= 0, 'UI must contain #rowSymphony and #stSymphony');
+            assert(htmlQ.indexOf('eARC / Q-Symphony / External DSP') >= 0, 'UI must clarify eARC / Q-Symphony / External DSP label');
+            var scriptMatchQ = htmlQ.match(/<script>([\s\S]*?)<\/script>/);
+            assert(scriptMatchQ, 'UI inline script missing');
+
+            function runUiWithPayload(payload) {
+                var elsQ = {};
+                function mkElQ(id) {
+                    if (!elsQ[id]) {
+                        elsQ[id] = { id: id, value: '', textContent: '', title: '', checked: false, disabled: false, className: '', style: { display: '' }, addEventListener: function () {} };
+                    }
+                    return elsQ[id];
+                }
+                var sbQ = {
+                    document: { getElementById: mkElQ, execCommand: function () { return true; } },
+                    window: { location: { href: 'http://tv.local:8099/plugins/audio-bridge/s/test/api/ui' } },
+                    fetch: function () {
+                        return Promise.resolve({
+                            ok: true, status: 200,
+                            text: function () { return Promise.resolve(JSON.stringify(payload)); }
+                        });
+                    },
+                    setInterval: null, clearInterval: null, Promise: Promise
+                };
+                vm.runInNewContext(scriptMatchQ[1], sbQ);
+                return new Promise(function (resolve) { setTimeout(function () { resolve(elsQ); }, 20); });
+            }
+
+            return diagReportPromise.then(function (rDiag) {
+                assert.strictEqual(rDiag.statusCode, 200);
+                var dj = JSON.parse(rDiag.body);
+                assert(dj.ok && dj.report.indexOf('--- Q-Symphony Probe ---') >= 0 && dj.report.indexOf('symphony dsp version: 25071717') >= 0 && dj.report.indexOf('main out delay: 113') >= 0,
+                    'POST /diagnostics/report must include Q-Symphony Probe section');
+
+                // Step-3 Q-Symphony probe timeout/failure must NOT discard System + Audio diagnostics
+                var pluginQFail = pluginFactory({
+                    dir: __dirname,
+                    statusPath: stPathQ,
+                    config: { get: function () { return configLib.normalize({ enabled: true }); }, set: function () {} },
+                    execute: function (cmd) {
+                        if (cmd.indexOf('=== Q-SYMPHONY ===') >= 0) {
+                            return Promise.resolve({ stdout: '', stderr: '', exit_code: 0, timed_out: true });
+                        }
+                        if (cmd.indexOf('ARCH & TIZEN') >= 0) {
+                            return Promise.resolve({ stdout: 'armv7l\nTizen 6.0\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('GSTREAMER') >= 0) {
+                            return Promise.resolve({ stdout: 'ffdec_truehd\n', exit_code: 0 });
+                        }
+                        return Promise.resolve({ stdout: '', exit_code: 0 });
+                    }
+                });
+                return new Promise(function (resolve) {
+                    var reqF = new EventEmitter();
+                    reqF.method = 'POST';
+                    var resF = {
+                        statusCode: 0, body: '', writableEnded: false,
+                        writeHead: function (c) { resF.statusCode = c; },
+                        end: function (b) { resF.body = String(b || ''); resF.writableEnded = true; resolve(resF); }
+                    };
+                    pluginQFail.route(reqF, resF, 'diagnostics/report');
+                });
+            }).then(function (rDiagFail) {
+                assert.strictEqual(rDiagFail.statusCode, 200, 'Step-3 Q-Symphony probe timeout must still return HTTP 200 with core diagnostics');
+                var djF = JSON.parse(rDiagFail.body);
+                assert(djF.ok && djF.report.indexOf('Tizen 6.0') >= 0 && djF.report.indexOf('ffdec_truehd') >= 0 &&
+                    djF.report.indexOf('(probe error:') >= 0 && djF.report.indexOf('timed out') >= 0,
+                    'Step-3 failure report must keep System/Audio probes and include Q-Symphony probe error note');
+                return runUiWithPayload({ helper: { state: 'active', output: 'tv-speakers' }, config: { enabled: true } });
+            }).then(function (elsTv) {
+                assert.strictEqual(elsTv.rowSymphony.style.display, 'none', '#rowSymphony must stay hidden on tv-speakers');
+                assert.strictEqual(elsTv.stSymphony.textContent, '-');
+                return runUiWithPayload({
+                    helper: {
+                        state: 'active', output: 'symphony', symphonyMode: 2, symphonyStereoMode: 1,
+                        mainOutDelayMs: 113, spdifOutDelayMs: 43, symphonyDspVersion: 25071717, passThrough: 'off'
+                    },
+                    config: { enabled: true, soundMode: 'dialog', dialogBoostDb: 6, earcDspMode: 'keep-dsp' }
+                });
+            }).then(function (elsSym) {
+                assert.strictEqual(elsSym.rowSymphony.style.display, '', '#rowSymphony must show on symphony');
+                assert.strictEqual(elsSym.stSymphony.textContent, 'Mode 2 · Stereo 1 · Delay TV 113ms / SPDIF 43ms · DSP v25071717');
+                assert.strictEqual(elsSym.cfgDialog.disabled, false, 'symphony without Pass-Through must keep DSP controls enabled');
+                return runUiWithPayload({
+                    helper: { state: 'active', output: 'wifi-symphony', wifiSymphonyTv: true, passThrough: 'on', symphonyDspVersion: 25071717 },
+                    config: { enabled: true, soundMode: 'dialog', dialogBoostDb: 6, earcDspMode: 'keep-dsp' }
+                });
+            }).then(function (elsWifi) {
+                assert.strictEqual(elsWifi.rowSymphony.style.display, '', '#rowSymphony must show on wifi-symphony');
+                assert.strictEqual(elsWifi.stSymphony.textContent, 'DSP v25071717');
+                assert.strictEqual(elsWifi.cfgDialog.disabled, false, 'wifi-symphony must NOT be disabled by lingering HDMI Pass-Through');
+                return runUiWithPayload({
+                    helper: { state: 'active', output: 'optical-symphony', symphonyOn: true, passThrough: 'on' },
+                    config: { enabled: true, soundMode: 'dialog', dialogBoostDb: 6, earcDspMode: 'keep-dsp' }
+                });
+            }).then(function (elsOptPt) {
+                assert.strictEqual(elsOptPt.rowSymphony.style.display, '', '#rowSymphony must show on optical-symphony');
+                assert.strictEqual(elsOptPt.stSymphony.textContent, 'Active');
+                assert.strictEqual(elsOptPt.cfgDialog.disabled, true, 'optical-symphony + Pass-Through=on must disable DSP controls');
+                assert(elsOptPt.modeHint.textContent.indexOf('Digital Pass-Through active') >= 0, 'optical-symphony + Pass-Through=on must show Pass-Through modeHint');
+                try { fs.rmSync(tmpDirQ, { recursive: true, force: true }); } catch (e) {}
+            });
+        });
+    });
+
     chain.then(function () {
         console.log('\nTEST SUMMARY: ' + passed + ' passed, ' + failed + ' failed');
         process.exit(failed > 0 ? 1 : 0);

@@ -38,10 +38,21 @@ public sealed record AudioOutputState(
     string? DnseAiSound = null,
     int? AlsaAutoVol = null,
     int? AlsaSoundMode = null,
-    string MchPcmOutCh = "n/a")
+    string MchPcmOutCh = "n/a",
+    bool WifiSymphonyTv = false,
+    int? SymphonyMode = null,
+    int? SymphonyStereoMode = null,
+    int? SymphonyDspVersion = null,
+    int? SymphonySoundbarInfo = null,
+    int? MainOutDelayMs = null,
+    int? SpdifOutDelayMs = null,
+    string? SoundObjectGain = null)
 {
     public static bool IsSymphonySelection(int? sel) =>
         sel is 8 or 12 or 17;
+
+    public static bool IsOpticalSymphonySelection(int? sel) =>
+        sel is 9 or 18;
 
     public static bool IsWifiSymphonySelection(int? sel) =>
         sel is 10 or 16;
@@ -49,12 +60,28 @@ public sealed record AudioOutputState(
     public static bool IsBluetoothSelection(int? sel) =>
         sel is 5 or 6;
 
+    public static bool IsQsymphonyRouting(int? spk, bool symphOn, bool wifiSymphOn)
+    {
+        if (spk == 0) return false;
+        if (IsOpticalSymphonySelection(spk)) return symphOn;
+        if (spk is 1 or 11) return false;
+        if (IsWifiSymphonySelection(spk)) return true;
+        if (IsSymphonySelection(spk)) return true;
+        if (IsBluetoothSelection(spk) || spk is 3 or 13 or 14 or 15 or 19) return false;
+        if (spk == 4) return wifiSymphOn;
+        if (spk == 2) return symphOn;
+        return wifiSymphOn || symphOn;
+    }
+
+    public bool IsQsymphonyOutput =>
+        Summary() is "symphony" or "wifi-symphony" or "optical-symphony";
+
     public bool IsPassThroughActive =>
         string.Equals(PassThrough, "on", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(PassThrough, "1", StringComparison.Ordinal);
 
     public bool IsDigitalPassThroughOutput =>
-        Summary() is "earc" or "arc" or "hdmi" or "optical" or "symphony";
+        Summary() is "earc" or "arc" or "hdmi" or "optical" or "optical-symphony" or "symphony";
 
     public bool IsEffectivePassThrough =>
         IsPassThroughActive && IsDigitalPassThroughOutput;
@@ -62,26 +89,35 @@ public sealed record AudioOutputState(
     public string Summary()
     {
         if (!Ok) return "unknown";
-        // #77: Explicit SpeakerSelection == 0 is authoritative tv-speakers (never let lingering symphonyOn/earcOn/arcOn/bt/wifi lock out TV Parity Gain or TvDspGuard)
+        // #77: Explicit SpeakerSelection == 0 is authoritative tv-speakers (never let lingering symphonyOn/wifiSymphonyTv/earcOn/arcOn/bt/wifi lock out TV Parity Gain or TvDspGuard)
         if (SpeakerSelection == 0) return ExternalSpeaker ? "external(spk=0)" : "tv-speakers";
-        // #77, #81: Optical combos (1=optical, 9=TV+optical, 11=optical centre, 18=TV+optical) are S/PDIF 2.0 PCM max
-        if (SpeakerSelection is 1 or 9 or 11 or 18) return "optical";
+        // Optical Q-Symphony (9 = DualExternalSpeaker, 18 = DualSoundframeExternalSpeaker) when symphony is active;
+        // plain optical (1, 11, or 9/18 without symphony) stays "optical" (S/PDIF 2.0 PCM max in both cases)
+        if (IsOpticalSymphonySelection(SpeakerSelection)) return SymphonyOn ? "optical-symphony" : "optical";
+        if (SpeakerSelection is 1 or 11) return "optical";
         if (IsWifiSymphonySelection(SpeakerSelection)) return "wifi-symphony";
-        if (IsSymphonySelection(SpeakerSelection) || SymphonyOn) return "symphony";
+        if (IsSymphonySelection(SpeakerSelection)) return "symphony";
         if (IsBluetoothSelection(SpeakerSelection)) return "bluetooth";
         if (SpeakerSelection.HasValue && SpeakerSelection.Value != 2)
         {
-            return SpeakerSelection.Value switch
+            if (SpeakerSelection.Value == 4)
+                return WifiSymphonyTv ? "wifi-symphony" : "wifi-speaker";
+            switch (SpeakerSelection.Value)
             {
-                3 => "sound-share",
-                4 => "wifi-speaker",
-                13 => "headphones",
-                14 => "line-out",
-                15 => "usb-headset",
-                19 => "auracast",
-                _ => $"external(spk={SpeakerSelection.Value})"
-            };
+                case 3: return "sound-share";
+                case 13: return "headphones";
+                case 14: return "line-out";
+                case 15: return "usb-headset";
+                case 19: return "auracast";
+            }
+            if (WifiSymphonyTv) return "wifi-symphony";
+            if (SymphonyOn) return "symphony";
+            return $"external(spk={SpeakerSelection.Value})";
         }
+        // SpeakerSelection == 2 (wired HDMI/ARC/eARC receiver) or null (vconf unavailable):
+        // never let a stale Wi-Fi Q-Symphony flag hijack explicit wired HDMI (2), while preserving WifiSymphonyTv fallback when spk is null.
+        if (!SpeakerSelection.HasValue && WifiSymphonyTv) return "wifi-symphony";
+        if (SymphonyOn) return "symphony";
         if (EarcOn) return "earc";
         if (ArcOn) return "arc";
         if (BtKernelOut) return "bluetooth";
@@ -95,10 +131,13 @@ public sealed record AudioOutputState(
 
     // Only output-routing changes that affect ComputeEffectiveDsp() should trigger UpdateLiveHdr()
     public string Fingerprint() =>
-        $"{Ok}|{SpeakerSelection}|{EarcOn}|{ArcOn}|{SymphonyOn}|{WifiConnected}|{BtKernelOut}|{ExternalSpeaker}|{IsEffectivePassThrough}";
+        $"{Ok}|{SpeakerSelection}|{EarcOn}|{ArcOn}|{SymphonyOn}|{WifiSymphonyTv}|{WifiConnected}|{BtKernelOut}|{ExternalSpeaker}|{IsEffectivePassThrough}";
 
     public string TelemetryFingerprint() =>
-        $"{Fingerprint()}|{SpdifFormat}|{PassThrough}|{MainOutSource}|{Dec0Locked}|{Dec0Codec}|{AtmosPresent}|{Dec0Channels}|{MainOutMuted}|{DnseScene}|{Dnse3dOn}|{DnseAiSound}|{AlsaAutoVol}|{AlsaSoundMode}|{MchPcmOutCh}";
+        $"{Fingerprint()}|{SpdifFormat}|{PassThrough}|{MainOutSource}|{Dec0Locked}|{Dec0Codec}|{AtmosPresent}|{Dec0Channels}|{MainOutMuted}|{DnseScene}|{Dnse3dOn}|{DnseAiSound}|{AlsaAutoVol}|{AlsaSoundMode}|{MchPcmOutCh}|{SymphonyMode}|{SymphonyStereoMode}|{SymphonyDspVersion}|{SymphonySoundbarInfo}|{MainOutDelayMs}|{SpdifOutDelayMs}|{SoundObjectGain}";
+
+    public string NonSceneTelemetryFingerprint() =>
+        $"{Fingerprint()}|{SpdifFormat}|{PassThrough}|{MainOutSource}|{Dec0Locked}|{Dec0Codec}|{AtmosPresent}|{Dec0Channels}|{MainOutMuted}|{Dnse3dOn}|{DnseAiSound}|{AlsaAutoVol}|{AlsaSoundMode}|{MchPcmOutCh}|{SymphonyMode}|{SymphonyStereoMode}|{SymphonyDspVersion}|{SymphonySoundbarInfo}|{MainOutDelayMs}|{SpdifOutDelayMs}|{SoundObjectGain}";
 }
 
 public static unsafe class OutputDetector
@@ -613,10 +652,13 @@ public static unsafe class OutputDetector
 
             bool earcOk = NativeAlsa.TryReadBool("earc out enable", out bool earcVal);
             bool arcOk = NativeAlsa.TryReadBool("arc out enable", out bool arcVal);
-            if (!spk.HasValue && !earcOk && !arcOk)
+            bool symphOk = NativeAlsa.TryReadBool("symphony sound enable", out bool symphVal);
+            bool wifiSymphOk = NativeAlsa.TryReadOptionalBool("wifi symphony tv enable", out bool wifiSymphVal);
+            if (!spk.HasValue && !earcOk && !arcOk && !symphOk && !wifiSymphOk)
                 return null;
 
-            bool symphOn = NativeAlsa.TryReadBool("symphony sound enable", out bool symphVal) && symphVal;
+            bool symphOn = symphOk && symphVal;
+            bool wifiSymphOn = wifiSymphOk && wifiSymphVal;
             bool wifiOn = NativeAlsa.TryReadInt("wifi speaker connected", out int wifiVal) && wifiVal != 0;
             bool btOn = NativeAlsa.TryReadBool("bt kernel out buffer enable", out bool btVal) && btVal;
             string spdifFmt = NativeAlsa.TryReadEnumName("spdif out format", out string spdifName, out _) ? spdifName : "unknown";
@@ -633,15 +675,38 @@ public static unsafe class OutputDetector
             int? alsaSoundMode = NativeAlsa.TryReadInt("sound mode", out int smVal) ? smVal : (int?)null;
             string mchPcmOutCh = NativeAlsa.TryReadOptionalEnumName("mch pcm output channel", out string mchOutName, out _) ? mchOutName : "n/a";
 
+            // Strictly read-only, active-only Q-Symphony ALSA telemetry (0 extra syscalls on TV speakers / non-Q-Symphony outputs)
+            bool qsymphActive = AudioOutputState.IsQsymphonyRouting(spk, symphOn, wifiSymphOn);
+            int? symphMode = null;
+            int? symphStereoMode = null;
+            int? symphDspVersion = null;
+            int? symphSoundbarInfo = null;
+            int? mainOutDelayMs = null;
+            int? spdifOutDelayMs = null;
+            string? soundObjectGain = null;
+            if (qsymphActive)
+            {
+                if (NativeAlsa.TryReadOptionalInt("symphony sound mode", out int smodeVal)) symphMode = smodeVal;
+                if (NativeAlsa.TryReadOptionalInt("symphony stereo mode", out int sstereoVal)) symphStereoMode = sstereoVal;
+                if (NativeAlsa.TryReadOptionalInt("symphony dsp version", out int sdspVal)) symphDspVersion = sdspVal;
+                if (NativeAlsa.TryReadOptionalInt("symphony soundbar info", out int sinfoVal)) symphSoundbarInfo = sinfoVal;
+                if (NativeAlsa.TryReadOptionalInt("main out delay", out int mdelayVal)) mainOutDelayMs = mdelayVal;
+                if (NativeAlsa.TryReadOptionalInt("spdif out delay", out int sdelayVal)) spdifOutDelayMs = sdelayVal;
+                if (NativeAlsa.TryReadOptionalIntVector("sound object gain control", out string sogVec)) soundObjectGain = sogVec;
+            }
+
             bool earcOn = earcOk && earcVal;
             bool arcOn = arcOk && arcVal;
-            bool externalSpk = spk.HasValue ? (spk.Value != 0) : (earcOn || arcOn || symphOn || wifiOn || btOn);
+            bool externalSpk = spk.HasValue ? (spk.Value != 0) : (earcOn || arcOn || symphOn || wifiSymphOn || wifiOn || btOn);
 
             return new AudioOutputState(
                 true, spk, earcOn, arcOn, symphOn, wifiOn, btOn, externalSpk,
                 spdifFmt, passThrough, mainOutSrc, dec0Locked, dec0Codec, atmosPresent,
                 Dec0Channels: null, MainOutMuted: mainOutMuted, DnseScene: dnseScene, Dnse3dOn: dnse3dOn, ProbedAtUtc: startedUtc,
-                DnseAiSound: dnseAiSound, AlsaAutoVol: alsaAutoVol, AlsaSoundMode: alsaSoundMode, MchPcmOutCh: mchPcmOutCh);
+                DnseAiSound: dnseAiSound, AlsaAutoVol: alsaAutoVol, AlsaSoundMode: alsaSoundMode, MchPcmOutCh: mchPcmOutCh,
+                WifiSymphonyTv: wifiSymphOn, SymphonyMode: symphMode, SymphonyStereoMode: symphStereoMode,
+                SymphonyDspVersion: symphDspVersion, SymphonySoundbarInfo: symphSoundbarInfo,
+                MainOutDelayMs: mainOutDelayMs, SpdifOutDelayMs: spdifOutDelayMs, SoundObjectGain: soundObjectGain);
         }
         catch
         {
@@ -662,10 +727,14 @@ public static unsafe class OutputDetector
                 : "echo \"DEC0CH|\"";
 
             string script =
-                "echo \"SPK|$(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null || buxton2ctl get-int32 system file/private/sound/feature/SpeakerSelection 2>/dev/null)\"; " +
+                "SPK_OUT=$(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null || buxton2ctl get-int32 system file/private/sound/feature/SpeakerSelection 2>/dev/null); " +
+                "echo \"SPK|$SPK_OUT\"; " +
                 "echo \"EARC|$(amixer -c 0 cget 'name=earc out enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"ARC|$(amixer -c 0 cget 'name=arc out enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
-                "echo \"SYMPH|$(amixer -c 0 cget 'name=symphony sound enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "SYMPH_OUT=$(amixer -c 0 cget 'name=symphony sound enable' 2>/dev/null | grep ': *values=' | tail -n 1); " +
+                "echo \"SYMPH|$SYMPH_OUT\"; " +
+                "WIFISYMPH_OUT=$(amixer -c 0 cget 'name=wifi symphony tv enable' 2>/dev/null | grep ': *values=' | tail -n 1); " +
+                "echo \"WIFISYMPH|$WIFISYMPH_OUT\"; " +
                 "echo \"WIFI|$(amixer -c 0 cget 'name=wifi speaker connected' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"BT|$(amixer -c 0 cget 'name=bt kernel out buffer enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"SPDIF|$(amixer -c 0 cget 'name=spdif out format' 2>/dev/null | grep -E 'Item #|: *values=' | tr '\\n' ';')\"; " +
@@ -681,6 +750,17 @@ public static unsafe class OutputDetector
                 "echo \"AVALSA|$(amixer -c 0 cget 'name=dnse auto vol' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"SMALSA|$(amixer -c 0 cget 'name=sound mode' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"MCHPCM|$(amixer -c 0 cget 'name=mch pcm output channel' 2>/dev/null | grep -E 'Item #|: *values=' | tr '\\n' ';')\"; " +
+                "SPK_NUM=$(printf '%s\\n' \"$SPK_OUT\" | awk '{if(match($0,/(value[ ]*=[ ]*|Int32:[ ]*)[0-9]+/)){s=substr($0,RSTART,RLENGTH); sub(/.*[:=][ ]*/,\"\",s); print s; exit} if($0~/^[ ]*[0-9]+[ ]*$/){gsub(/[ ]/,\"\"); print; exit}}'); " +
+                "case \"$SPK_NUM\" in 0|1|11|3|5|6|13|14|15|19) QSYM=0;; 8|10|12|16|17) QSYM=1;; 9|18|2) case \"$SYMPH_OUT\" in *=on*|*=1*) QSYM=1;; *) QSYM=0;; esac;; 4) case \"$WIFISYMPH_OUT\" in *=on*|*=1*) QSYM=1;; *) QSYM=0;; esac;; *) case \"$SYMPH_OUT|$WIFISYMPH_OUT\" in *=on*|*=1*) QSYM=1;; *) QSYM=0;; esac;; esac; " +
+                "if [ \"$QSYM\" = 1 ]; then " +
+                "echo \"SYMPHMODE|$(amixer -c 0 cget 'name=symphony sound mode' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"SYMPHSTEREO|$(amixer -c 0 cget 'name=symphony stereo mode' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"SYMPHDSP|$(amixer -c 0 cget 'name=symphony dsp version' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"SYMPHSB|$(amixer -c 0 cget 'name=symphony soundbar info' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"MAINDELAY|$(amixer -c 0 cget 'name=main out delay' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"SPDIFDELAY|$(amixer -c 0 cget 'name=spdif out delay' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"OBJGAIN|$(amixer -c 0 cget 'name=sound object gain control' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "fi; " +
                 dec0ChCmd;
 
             DateTime startedUtc = DateTime.UtcNow;
@@ -711,6 +791,7 @@ public static unsafe class OutputDetector
         bool? earc = ParseAlsaBool(map.GetValueOrDefault("EARC"));
         bool? arc = ParseAlsaBool(map.GetValueOrDefault("ARC"));
         bool? symph = ParseAlsaBool(map.GetValueOrDefault("SYMPH"));
+        bool? wifiSymph = ParseAlsaBool(map.GetValueOrDefault("WIFISYMPH"));
         int? wifi = ParseAlsaInt(map.GetValueOrDefault("WIFI"));
         bool? bt = ParseAlsaBool(map.GetValueOrDefault("BT"));
         string spdifFmt = ParseAlsaEnumOrValue(map.GetValueOrDefault("SPDIF"));
@@ -732,18 +813,29 @@ public static unsafe class OutputDetector
         int? alsaSoundMode = ParseAlsaInt(map.GetValueOrDefault("SMALSA"));
         string mchPcmOutCh = ParseAlsaEnumOrValue(map.GetValueOrDefault("MCHPCM"));
         if (mchPcmOutCh == "unknown") mchPcmOutCh = "n/a";
+        int? symphMode = ParseAlsaInt(map.GetValueOrDefault("SYMPHMODE"));
+        int? symphStereoMode = ParseAlsaInt(map.GetValueOrDefault("SYMPHSTEREO"));
+        int? symphDspVersion = ParseAlsaInt(map.GetValueOrDefault("SYMPHDSP"));
+        int? symphSoundbarInfo = ParseAlsaInt(map.GetValueOrDefault("SYMPHSB"));
+        int? mainOutDelayMs = ParseAlsaInt(map.GetValueOrDefault("MAINDELAY"));
+        int? spdifOutDelayMs = ParseAlsaInt(map.GetValueOrDefault("SPDIFDELAY"));
+        string? soundObjectGain = ParseAlsaVector(map.GetValueOrDefault("OBJGAIN"));
 
-        bool ok = spk.HasValue || earc.HasValue || arc.HasValue;
+        bool ok = spk.HasValue || earc.HasValue || arc.HasValue || symph.HasValue || wifiSymph.HasValue;
         bool earcOn = earc == true;
         bool arcOn = arc == true;
         bool symphOn = symph == true;
+        bool wifiSymphOn = wifiSymph == true;
         bool wifiOn = wifi.HasValue && wifi.Value != 0;
         bool btOn = bt == true;
-        bool externalSpk = spk.HasValue ? (spk.Value != 0) : (earcOn || arcOn || symphOn || wifiOn || btOn);
+        bool externalSpk = spk.HasValue ? (spk.Value != 0) : (earcOn || arcOn || symphOn || wifiSymphOn || wifiOn || btOn);
 
         return new AudioOutputState(
             ok, spk, earcOn, arcOn, symphOn, wifiOn, btOn, externalSpk,
-            spdifFmt, passThrough, mainOutSrc, dec0Locked, dec0Codec, atmosPresent, dec0Channels, mainOutMuted, dnseScene, dnse3dOn, probedAtUtc, dnseAiSound, alsaAutoVol, alsaSoundMode, mchPcmOutCh);
+            spdifFmt, passThrough, mainOutSrc, dec0Locked, dec0Codec, atmosPresent, dec0Channels, mainOutMuted, dnseScene, dnse3dOn, probedAtUtc, dnseAiSound, alsaAutoVol, alsaSoundMode, mchPcmOutCh,
+            WifiSymphonyTv: wifiSymphOn, SymphonyMode: symphMode, SymphonyStereoMode: symphStereoMode,
+            SymphonyDspVersion: symphDspVersion, SymphonySoundbarInfo: symphSoundbarInfo,
+            MainOutDelayMs: mainOutDelayMs, SpdifOutDelayMs: spdifOutDelayMs, SoundObjectGain: soundObjectGain);
     }
 
     private static string ParseAlsaRawValue(string? s)

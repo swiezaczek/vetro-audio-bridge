@@ -470,9 +470,6 @@ public static class Program
         string cachedPlanOutFp = "";
         EffectiveDspPlan? cachedPlan = null;
 
-        static string NonSceneTelemetryFingerprint(AudioOutputState o) =>
-            $"{o.Fingerprint()}|{o.SpdifFormat}|{o.PassThrough}|{o.MainOutSource}|{o.Dec0Locked}|{o.Dec0Codec}|{o.AtmosPresent}|{o.Dec0Channels}|{o.MainOutMuted}|{o.Dnse3dOn}|{o.DnseAiSound}|{o.AlsaAutoVol}|{o.AlsaSoundMode}|{o.MchPcmOutCh}";
-
         EffectiveDspPlan GetCachedPlan(DspConfig c, AudioOutputState o)
         {
             string cfp = c.Fingerprint();
@@ -501,10 +498,19 @@ public static class Program
                     output = output.Summary(),
                     earcOn = output.EarcOn,
                     arcOn = output.ArcOn,
+                    symphonyOn = output.SymphonyOn,
+                    wifiSymphonyTv = output.WifiSymphonyTv,
                     speakerSelection = output.SpeakerSelection,
                     spdifFormat = output.SpdifFormat,
                     passThrough = output.PassThrough,
                     mchPcmOutCh = output.MchPcmOutCh,
+                    symphonyMode = output.SymphonyMode,
+                    symphonyStereoMode = output.SymphonyStereoMode,
+                    symphonyDspVersion = output.SymphonyDspVersion,
+                    symphonySoundbarInfo = output.SymphonySoundbarInfo,
+                    mainOutDelayMs = output.MainOutDelayMs,
+                    spdifOutDelayMs = output.SpdifOutDelayMs,
+                    soundObjectGain = output.SoundObjectGain,
                     mainOutSource = output.MainOutSource,
                     dec0Locked = output.Dec0Locked,
                     dec0Codec = output.Dec0Codec,
@@ -841,7 +847,7 @@ public static class Program
                                 if (ofp != lastOutFp) { outChanged = true; lastOutFp = ofp; }
                                 string tfp = output.TelemetryFingerprint();
                                 if (tfp != lastTelFp) { telChanged = true; lastTelFp = tfp; }
-                                string nsfp = NonSceneTelemetryFingerprint(output);
+                                string nsfp = output.NonSceneTelemetryFingerprint();
                                 if (nsfp != lastNonSceneTelFp) { nonSceneTelChanged = true; lastNonSceneTelFp = nsfp; }
                             }
                         }
@@ -970,7 +976,7 @@ public static class Program
                             if (ofp != lastOutFp) { outChanged = true; lastOutFp = ofp; }
                             string tfp = output.TelemetryFingerprint();
                             if (tfp != lastTelFp) { telChanged = true; lastTelFp = tfp; }
-                            string nsfp = NonSceneTelemetryFingerprint(output);
+                            string nsfp = output.NonSceneTelemetryFingerprint();
                             if (nsfp != lastNonSceneTelFp) { nonSceneTelChanged = true; lastNonSceneTelFp = nsfp; }
                         }
                         plan = GetCachedPlan(cfgSnap, outSnap);
@@ -1194,6 +1200,7 @@ public static class Program
                                 lastCfgFp = cfgSnap.Fingerprint();
                                 lastOutFp = outSnap.Fingerprint();
                                 lastTelFp = outSnap.TelemetryFingerprint();
+                                lastNonSceneTelFp = outSnap.NonSceneTelemetryFingerprint();
                                 Console.WriteLine($"[audio-bridge] fail-closed tv-dsp-only pid={curMusePid}: {lastMsg}");
                                 WriteStatusUnlocked();
                             }
@@ -1222,7 +1229,7 @@ public static class Program
                             lastCfgFp = cfgSnap.Fingerprint();
                             lastOutFp = outSnap.Fingerprint();
                             lastTelFp = outSnap.TelemetryFingerprint();
-                            lastNonSceneTelFp = NonSceneTelemetryFingerprint(outSnap);
+                            lastNonSceneTelFp = outSnap.NonSceneTelemetryFingerprint();
                             Console.WriteLine($"[audio-bridge] patched muse-server pid={curMusePid}: {lastMsg}");
                             WriteStatusUnlocked();
                         }
@@ -1279,7 +1286,7 @@ public static class Program
                                 lastCfgFp = cfgSnap.Fingerprint();
                                 lastOutFp = outSnap.Fingerprint();
                                 lastTelFp = outSnap.TelemetryFingerprint();
-                                lastNonSceneTelFp = NonSceneTelemetryFingerprint(outSnap);
+                                lastNonSceneTelFp = outSnap.NonSceneTelemetryFingerprint();
                             }
                             else
                             {

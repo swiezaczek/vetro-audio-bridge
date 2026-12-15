@@ -368,7 +368,13 @@ public static class Trampoline
         if (cfg.SoundMode == "original") return false;
         if (output.IsEffectivePassThrough) return false;
         if (output.IsStandaloneTvSpeakers) return true;
-        if (output.Summary() == "earc" && cfg.EarcDspMode != "bit-exact") return true;
+        string summary = output.Summary();
+        // Wired eARC Q-Symphony (excluding Soundframe 17, which avocd downgrades to ARC_PCM 2.0) gets parity with plain eARC
+        // when the user opts out of bit-exact; optical-symphony, wifi-symphony, and ARC-only stay excluded to preserve 5.1 DD.
+        if ((summary == "earc" ||
+             (summary == "symphony" && output.EarcOn && output.SpeakerSelection != 17)) &&
+            cfg.EarcDspMode != "bit-exact")
+            return true;
         return false;
     }
 
@@ -421,10 +427,14 @@ public static class Trampoline
         if (isExternal)
         {
             if (output.IsEffectivePassThrough)
-                return new EffectiveDspPlan(false, 0.0, 0.0, false, outMode, "earc-passthrough-bypass", forceSwAc3, forceSwEac3);
+                return new EffectiveDspPlan(false, 0.0, 0.0, false, outMode,
+                    output.IsQsymphonyOutput ? "symphony-passthrough-bypass" : "earc-passthrough-bypass", forceSwAc3, forceSwEac3);
             if (cfg.EarcDspMode == "bit-exact")
                 return new EffectiveDspPlan(false, 0.0, 0.0, false, outMode,
-                    isUnknown ? "unknown-output-bit-exact" : (output.EarcOn ? "earc-bit-exact" : "external-bit-exact"), forceSwAc3, forceSwEac3);
+                    isUnknown ? "unknown-output-bit-exact"
+                        : (output.IsQsymphonyOutput ? $"{output.Summary()}-bit-exact"
+                            : (output.EarcOn ? "earc-bit-exact" : "external-bit-exact")),
+                    forceSwAc3, forceSwEac3);
             // TvParityGainDb is exclusively for SW mmpcmsink on standalone TV speakers — never external outputs
             baseGainDb = 0.0;
         }
@@ -435,7 +445,7 @@ public static class Trampoline
             return new EffectiveDspPlan(false, 0.0, 0.0, false, outMode, "identity-bit-exact", forceSwAc3, forceSwEac3);
 
         string reason = isExternal
-            ? $"external-{cfg.EarcDspMode}"
+            ? (output.IsQsymphonyOutput ? $"{output.Summary()}-{cfg.EarcDspMode}" : $"external-{cfg.EarcDspMode}")
             : cfg.SoundMode switch
             {
                 "night" => cfg.NightStyle switch

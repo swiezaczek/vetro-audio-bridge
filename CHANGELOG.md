@@ -2,6 +2,15 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Q-Symphony Phase 1 Detection, Read-Only Telemetry & Diagnostics (Issue #3)**:
+  - Completed Q-Symphony output detection across all three Samsung transports: wired HDMI/Soundframe (`8`/`12`/`17` → `symphony`), Optical/Soundframe Optical (`9`/`18` + `symphony sound enable` → `optical-symphony`), and Wi-Fi/Soundframe Wi-Fi (`10`/`16` or `'wifi symphony tv enable'` → `wifi-symphony`), watching `'wifi symphony tv enable'` (`Routing`) and `'symphony sound mode'`/`'symphony stereo mode'` (`Telemetry`) in `NativeAlsa.AlsaEventMonitor`.
+  - Added strictly read-only, active-only, `-ENOENT`-cached Q-Symphony ALSA telemetry (`wifiSymphonyTv`, `symphonyMode`, `symphonyStereoMode`, `symphonyDspVersion`, `symphonySoundbarInfo`, `mainOutDelayMs` from `'main out delay'`, `spdifOutDelayMs`, and `soundObjectGain`) in `status.json`, `GET /plugins/audio-bridge`, and a conditional **Q-Symphony** Web UI row (hidden when inactive; zero extra syscalls on standalone TV speakers, zero writes to Q-Symphony ALSA/AVOC controls).
+  - Brought wired eARC Q-Symphony (`symphony` with `earcOn` and `SpeakerSelection != 17`) to parity with plain `earc` for opt-in `ComputeForceSwAc3` when `earcDspMode != "bit-exact"` and `!IsEffectivePassThrough`, while keeping `optical-symphony`, `wifi-symphony`, ARC-only, and Soundframe `17` excluded from SW AC-3 hijack (preserving working 5.1 Dolby Digital alongside lossless unlock and upstream `Keep DSP` Dialog Boost / Limiter), and added explicit Q-Symphony DSP reason labels (`symphony-*`, `wifi-symphony-*`, `optical-symphony-*`, `symphony-passthrough-bypass`).
+  - Extended 1-click **Collect Diagnostics** (`diagnostics.js` `buildQsymphonyProbeCommand()`) with a read-only `=== Q-SYMPHONY ===` probe capturing all 15 Card 0 Q-Symphony/delay/gain ALSA controls, Card 1 `'amp center speaker mode'`, and 14 `ssc-service`/`acm-service`/`hdmicec-service` Buxton/vconf keys.
+
 ## [1.5.2-beta] - 2026-12-15
 
 ### Added

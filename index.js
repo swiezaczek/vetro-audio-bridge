@@ -803,6 +803,7 @@ module.exports = function (ctx) {
         if (s === 'optical') return 'Optical';
         if (s === 'bluetooth') return 'Bluetooth';
         if (s === 'symphony') return 'Q-Symphony';
+        if (s === 'optical-symphony') return 'Q-Symphony (Optical)';
         if (s === 'wifi-symphony') return 'Q-Symphony (Wi-Fi)';
         if (s === 'wifi-speaker') return 'Wi-Fi';
         if (s === 'sound-share') return 'SoundShare';
@@ -821,7 +822,7 @@ module.exports = function (ctx) {
         if (s === 'hdmi') return 'HDMI';
         if (s === 'optical') return 'Optical';
         if (s === 'bluetooth') return 'BT';
-        if (s === 'symphony' || s === 'wifi-symphony') return 'Q-Sym';
+        if (s === 'symphony' || s === 'optical-symphony' || s === 'wifi-symphony') return 'Q-Sym';
         if (s === 'wifi-speaker') return 'Wi-Fi';
         if (s === 'sound-share') return 'Share';
         if (s === 'headphones') return 'HP';
@@ -833,7 +834,7 @@ module.exports = function (ctx) {
 
     function isDigitalPassThroughOutput(outputName) {
         var s = String(outputName || '').toLowerCase();
-        return s === 'earc' || s === 'arc' || s === 'hdmi' || s === 'optical' || s === 'symphony';
+        return s === 'earc' || s === 'arc' || s === 'hdmi' || s === 'optical' || s === 'optical-symphony' || s === 'symphony';
     }
 
     function isAtmosCapableCodec(cUp) {
@@ -869,13 +870,29 @@ module.exports = function (ctx) {
     function status() {
         var cfg = getConfig();
         var h = readFreshHelper();
+        var outStr = h.output || 'unknown';
+        var isQsymph = outStr === 'symphony' || outStr === 'wifi-symphony' || outStr === 'optical-symphony';
+        var symphonyTelemetry = isQsymph ? {
+            transport: outStr === 'wifi-symphony' ? 'wifi' : (outStr === 'optical-symphony' ? 'optical' : 'hdmi'),
+            symphonyOn: Boolean(h.symphonyOn),
+            wifiSymphonyTv: Boolean(h.wifiSymphonyTv),
+            mode: h.symphonyMode != null ? h.symphonyMode : null,
+            stereoMode: h.symphonyStereoMode != null ? h.symphonyStereoMode : null,
+            dspVersion: h.symphonyDspVersion != null ? h.symphonyDspVersion : null,
+            soundbarInfo: h.symphonySoundbarInfo != null ? h.symphonySoundbarInfo : null,
+            mainOutDelayMs: h.mainOutDelayMs != null ? h.mainOutDelayMs : null,
+            spdifOutDelayMs: h.spdifOutDelayMs != null ? h.spdifOutDelayMs : null,
+            soundObjectGain: h.soundObjectGain != null ? h.soundObjectGain : null
+        } : null;
         return {
             version: VERSION,
             running: running,
             state: h.state || lastHelperStatus.unitState || (running ? 'starting' : 'stopped'),
             musePid: h.musePid || 0,
             mmpcmPatched: Boolean(h.mmpcmPatched),
-            output: h.output || 'unknown',
+            output: outStr,
+            wifiSymphonyTv: Boolean(h.wifiSymphonyTv),
+            symphony: symphonyTelemetry,
             activePath: h.activePath || (h.mmpcmActive ? 'sw-mmpcmsink' : 'idle'),
             dec0Locked: Boolean(h.dec0Locked),
             dec0Codec: h.dec0Codec || 'unknown',
@@ -1082,11 +1099,17 @@ module.exports = function (ctx) {
         if (method === 'POST' && cleanSub === 'diagnostics/report') {
             serial(function () {
                 var sysOut = '';
+                var audioOut = '';
                 return execChecked(diagnostics.buildSystemProbeCommand(), 12000, 'diagnostics system probe').then(function (r1) {
                     sysOut = String(r1 && r1.stdout || '');
                     return execChecked(diagnostics.buildAudioProbeCommand(), 12000, 'diagnostics audio probe');
                 }).then(function (r2) {
-                    var audioOut = String(r2 && r2.stdout || '');
+                    audioOut = String(r2 && r2.stdout || '');
+                    return execChecked(diagnostics.buildQsymphonyProbeCommand(), 12000, 'diagnostics q-symphony probe').catch(function (qErr) {
+                        return { stdout: '=== Q-SYMPHONY ===\n(probe error: ' + String(qErr && qErr.message || qErr) + ')\n' };
+                    });
+                }).then(function (r3) {
+                    var qsymphOut = String(r3 && r3.stdout || '');
                     var h = readFreshHelper();
                     var report = diagnostics.formatFullReport({
                         version: VERSION,
@@ -1096,7 +1119,8 @@ module.exports = function (ctx) {
                         output: h.output || 'unknown',
                         activePath: h.activePath || 'idle',
                         systemProbe: sysOut,
-                        audioProbe: audioOut
+                        audioProbe: audioOut,
+                        qsymphonyProbe: qsymphOut
                     });
                     lastDiagnosticReport = report;
                     log('diagnostics report collected (' + Buffer.byteLength(report, 'utf8') + ' B)');

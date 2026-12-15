@@ -39,6 +39,48 @@ function buildAudioProbeCommand() {
     ].join('; ');
 }
 
+function buildQsymphonyProbeCommand() {
+    var alsaControls = [
+        "'symphony sound enable'",
+        "'symphony sound mode'",
+        "'symphony soundbar info'",
+        "'symphony dsp version'",
+        "'symphony stereo mode'",
+        "'wifi symphony tv enable'",
+        "'wifi speaker connected'",
+        "'wifi speaker position'",
+        "'sound blend mode'",
+        "'sound object gain control'",
+        "'main out delay'",
+        "'speaker out delay'",
+        "'spdif out delay'",
+        "'speaker out gain'",
+        "'spdif out gain'"
+    ].join(' ');
+    var buxtonKeys = [
+        'db/acm-service/speakersystemmode',
+        'db/acm/ext_last_symphony_info',
+        'db/acm/ext_last_symphony_name',
+        'db/acm/qsymphonyConfigure',
+        'db/ssc/QSymphonyAvailable',
+        'db/ssc/last_connection_route',
+        'db/ssc/private_last_qsymphony_connection',
+        'db/ssc/show_symphony',
+        'db/hdmicec_service/ext_audio_vendor_id',
+        'db/sp-kpi/soundbar_status_code',
+        'memory/acm-service/receiver_format_support',
+        'memory/acm-service/receiver_atmos_support',
+        'memory/nam/wifi_qsymphony_info',
+        'memory/ssc/connected_external_model_info'
+    ].join(' ');
+    return [
+        'echo "=== Q-SYMPHONY ==="',
+        'for n in ' + alsaControls + '; do amixer -c 0 cget "name=$n" 2>/dev/null || true; done',
+        'amixer -c 1 cget \'name=amp center speaker mode\' 2>/dev/null || true',
+        'for k in ' + buxtonKeys + '; do echo "$k=$(buxton2ctl get system "$k" 2>/dev/null || vconftool get "$k" 2>/dev/null || true)"; done'
+    ].join('; ');
+}
+
 function buildArchiveCommand(opts) {
     var includeSdp = Boolean(opts && opts.includeSdpAlsa === true);
     var parts = [
@@ -97,7 +139,7 @@ function parseArchiveOutput(stdout) {
 
 function formatFullReport(info) {
     info = info || {};
-    var out = [
+    var lines = [
         '=== Lossless Audio Bridge Diagnostics ===',
         'Version: ' + String(info.version || 'unknown'),
         'Timestamp: ' + String(info.timestamp || new Date().toISOString()),
@@ -108,9 +150,15 @@ function formatFullReport(info) {
         String(info.systemProbe || '(empty)').replace(/\s+$/, ''),
         '',
         '--- Audio Probe ---',
-        String(info.audioProbe || '(empty)').replace(/\s+$/, ''),
-        ''
-    ].join('\n');
+        String(info.audioProbe || '(empty)').replace(/\s+$/, '')
+    ];
+    if (info.qsymphonyProbe !== undefined && info.qsymphonyProbe !== null && String(info.qsymphonyProbe).replace(/\s+$/, '')) {
+        lines.push('');
+        lines.push('--- Q-Symphony Probe ---');
+        lines.push(String(info.qsymphonyProbe).replace(/\s+$/, ''));
+    }
+    lines.push('');
+    var out = lines.join('\n');
     if (Buffer.byteLength(out, 'utf8') > MAX_REPORT_BYTES) {
         var suffix = '\n[... truncated to 256 KB ...]\n';
         var maxPrefixBytes = MAX_REPORT_BYTES - Buffer.byteLength(suffix, 'utf8');
@@ -128,6 +176,7 @@ module.exports = {
     MAX_REPORT_BYTES: MAX_REPORT_BYTES,
     buildSystemProbeCommand: buildSystemProbeCommand,
     buildAudioProbeCommand: buildAudioProbeCommand,
+    buildQsymphonyProbeCommand: buildQsymphonyProbeCommand,
     buildArchiveCommand: buildArchiveCommand,
     buildCleanupCommand: buildCleanupCommand,
     parseArchiveOutput: parseArchiveOutput,

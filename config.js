@@ -121,8 +121,8 @@ function isExternalOutput(output) {
         return Boolean(s && s !== 'tv-speakers' && s !== 'unknown');
     }
     if (typeof output === 'object') {
-        if (output.speakerSelection === 0) return false;
-        return Boolean(output.earcOn || output.arcOn || output.symphonyOn || output.wifiConnected || output.btKernelOut || output.externalSpeaker);
+        if (typeof output.speakerSelection === 'number') return output.speakerSelection !== 0;
+        return Boolean(output.earcOn || output.arcOn || output.symphonyOn || output.wifiSymphonyTv || output.wifiConnected || output.btKernelOut || output.externalSpeaker);
     }
     return false;
 }
