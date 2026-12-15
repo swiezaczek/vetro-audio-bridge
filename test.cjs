@@ -99,6 +99,9 @@ function runAll() {
             assert.strictEqual(m.version, '1.5.3-beta.1-hdmi');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
+            assert(ui.renderPage().indexOf('v' + m.version) >= 0, 'ui.js default fallback version must match manifest.json');
+            var pVer = pluginFactory({ id: 'audio-bridge', dir: __dirname, config: { get: function () { return {}; }, set: function () {} } });
+            assert.strictEqual(pVer.status().version, m.version, 'index.js VERSION must match manifest.json');
         });
     });
 
@@ -158,8 +161,10 @@ function runAll() {
                 encoding: 'utf8'
             });
             assert.strictEqual(r.status, 0, 'self-test failed: ' + r.stdout + '\n' + r.stderr);
+            var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             var parsed = helperLib.parseJsonLine(r.stdout);
             assert(parsed && parsed.ok === true && parsed.selfTest === 'PASS', 'unexpected self-test JSON: ' + r.stdout);
+            assert.strictEqual(parsed.version, m.version, 'helper --self-test version must match manifest.json');
             assert.strictEqual(parsed.patches, 37);
             assert.strictEqual(parsed.regionBytes, 2474);
             assert.strictEqual(parsed.hdrBytes, 1312);
@@ -186,8 +191,10 @@ function runAll() {
                 encoding: 'utf8'
             });
             assert.strictEqual(r.status, 0, 'helper-tests failed:\n' + r.stdout + '\n' + r.stderr);
+            var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             var parsed = helperLib.parseJsonLine(r.stdout);
             assert(parsed && parsed.ok === true && parsed.selfTest === 'PASS', 'unexpected host test JSON: ' + r.stdout);
+            assert.strictEqual(parsed.version, m.version, 'AudioBridge.Tests version must match manifest.json');
         });
     });
 

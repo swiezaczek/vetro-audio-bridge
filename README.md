@@ -80,7 +80,7 @@ Additional live controls in the Web UI:
 
 ## Help Us Support Your TV! (Testing on Other Tizen Versions & Models)
 
-`v1.5.3-beta.1-hdmi` is **verified live end-to-end on Samsung `QE65S90CATXXH` (2023 Tizen 9, `armv7l`) and Samsung S95H / RoseM (`T-RSMFDEUC-0090`, 2026 Tizen 9, `armv7l` + HW-Q995GH over eARC)**, with the opt-in HDMI-IN eARC passthrough engine additionally offline-verified on NA Samsung S90C (`T-PTMCAKUC-0090-REL-202603190200`), and engineered to adapt dynamically across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
+The core Layer-0A engine (`v1.5.2-beta` baseline) is **verified live end-to-end on Samsung `QE65S90CATXXH` (2023 Tizen 9, `armv7l`) and Samsung S95H / RoseM (`T-RSMFDEUC-0090`, 2026 Tizen 9, `armv7l` + HW-Q995GH over eARC)**; the opt-in HDMI-IN eARC passthrough engine in `v1.5.3-beta.1-hdmi` is **offline-verified (`VERDICT: PASS`) on both EU (`T-PTMCDEUC-0090`) and NA (`T-PTMCAKUC-0090-REL-202603190200`) Samsung S90C firmware dumps** (pending live eARC soundbar E2E testing), and engineered to adapt dynamically across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
 
 If you test `v1.5.3-beta.1-hdmi` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
 
