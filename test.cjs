@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.5.2-beta identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.5.3-beta.1-hdmi identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.5.2-beta');
+            assert.strictEqual(m.version, '1.5.3-beta.1-hdmi');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
         });
@@ -141,7 +141,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.5.2-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.5.3-beta.1-hdmi.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(528384 - res.bundleBytes > 90 * 1024, 'bundle headroom below 90 KB target: ' + (528384 - res.bundleBytes) + ' B');
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
@@ -2343,7 +2343,7 @@ function runAll() {
                     assert(Array.isArray(body.logs) && body.logs.some(function (l) { return l.indexOf('last stock verify (watcher-stop') >= 0 && l.indexOf('allRxpStock=true') >= 0; }), 'start() must log previous stock verify receipt in Recent Events');
 
                     // 4. UI renders Last Stock Verify chip from d.lastVerify
-                    var htmlV = ui.renderPage('1.5.2-beta');
+                    var htmlV = ui.renderPage('1.5.3-beta.1-hdmi');
                     assert(htmlV.indexOf('id="stVerify"') >= 0, 'UI must contain stVerify row');
                     var scriptMatchV = htmlV.match(/<script>([\s\S]*?)<\/script>/);
                     var elsV = {};
@@ -2422,7 +2422,7 @@ function runAll() {
                 assert(cfgCmd.length > 0, 'writeHelperConfig command missing');
 
                 // 4. UI rendering: Experimental section, status chips, sub-option disabled when main toggle OFF
-                var html = ui.renderPage('1.5.2-beta');
+                var html = ui.renderPage('1.5.3-beta.1-hdmi');
                 assert(html.indexOf('id="cfgHdmiPassthrough"') >= 0, 'UI must contain cfgHdmiPassthrough toggle');
                 assert(html.indexOf('id="cfgHdmiPassthroughEdid"') >= 0, 'UI must contain cfgHdmiPassthroughEdid sub-option');
                 assert(html.indexOf('id="stHdmiPt"') >= 0 && html.indexOf('id="stHdmiPtDetail"') >= 0, 'UI must contain HDMI passthrough status chips');
@@ -2436,7 +2436,7 @@ function runAll() {
                     return els[id];
                 }
                 var mockStatus = {
-                    version: '1.5.2-beta',
+                    version: '1.5.3-beta.1-hdmi',
                     running: true,
                     config: configLib.normalize({ hdmiPassthrough: true, hdmiPassthroughEdid: true }),
                     unitState: 'active',

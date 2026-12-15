@@ -2,6 +2,19 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.3-beta.1-hdmi] - 2026-12-15
+
+### Added
+- **Opt-In Experimental HDMI-IN → eARC Bitstream Passthrough (Default OFF, Issue #2)**: Adds an isolated, 100% RAM-only, fail-closed external HDMI 1–4 → eARC passthrough engine for **DTS**, **DTS-HD MA**, **DTS:X**, and **Dolby TrueHD / Atmos** while keeping default users strictly userspace-only:
+  - **Cross-Region Dynamic On-Device Discovery (`KoElfParser` + `HdmiKernelDiscovery`)**: Dynamically inspects the TV's own stock `cmac.ko`, `sdp_hdmi.ko`, and `tztv_hdmi_switch_api.ko` (zero hardcoded offsets or EU-only `vermagic`), supporting direct-SoC ARMv7 topologies (**PontusM**, **RheaL**, **RheaM**) and failing closed safely on One Connect Box models (`is_ocl` / `one-connect-unsupported`), `aarch64`, or unrecognized kernels.
+  - **Universal HDMI 2.0 (`0x733F`) + HDMI 2.1 (`2.1FS` / `0x7340`) CTA-861 EDID Injection (`KoHollower`)**: Builds a resident rollback-capable `vab_edid.ko` in RAM that injects DTS 6ch, DTS-HD MA, and DTS:X SADs into both HDMI 2.0 and HDMI 2.1 (`2.1FS`, preserving 4K120/VRR/DTDs) EDIDs without colliding with `EdidSelfTest`. Optional sub-toggle allows disabling EDID injection for external EDID spoofers (e.g., HDfury).
+  - **Synchronized Loopback, Auto-HPD & Power-State Safety (`HdmiPassthroughController`)**: Synchronizes `vab_lp.ko` with `down_interruptible`/`up(&state_machine_thread_sem)` for race-free HMON/CLKMUX/DMAC switching, enforces a ring-0 `earc_port_on_board` (`-EACCES`) guard in `vab_hpd.ko` so the eARC soundbar port is never HPD-toggled, settles `EdidTask` (`600 ms`) inside `try/finally sdp-hdmi/get..put` with `pmState == 1` standby guards and `10 s` wake settle, coordinates automatically with internal TV apps, and rolls back 1:1 on disable, stop, or `ExecStopPost` (`rmmod vab_edid`).
+  - **Web UI Controls & Diagnostics Dump Support**: Adds *Experimental — HDMI-IN eARC Passthrough* toggles and live status chips to the Audio Bridge Web UI, plus an opt-in *Include HDMI kernel modules & EDIDs* checkbox in the 1-click diagnostics bundler.
+- **Offline Community Dump Verifier (`scripts/verify_hdmi_dump.py`)**: 1-command offline verification tool combining `--hdmi-discover-check --emit-dir`, `pyelftools` + Capstone ARMv7 machine-code auditing of all 4 generated modules, and direct ARMv7 A32 simulation of CTA-861 EDID rewriting across all HDMI 2.0 & `2.1FS` templates. Offline-verified `VERDICT: PASS` against NA Samsung S90C (`T-PTMCAKUC-0090-REL-202603190200`) and EU S90C (`T-PTMCDEUC-0090`) firmware dumps.
+
+### Changed
+- **Slimmer `.vplugin` Bundle via Dedicated Host Test Project (`helper-tests/AudioBridge.Tests`)**: Moved heavy host C# unit/mock tests out of the on-TV helper binary into `helper-tests/AudioBridge.Tests`, cutting `.vplugin` bundle size by ~28 KB (~100 KB headroom under Vetro's `528,384 B` cap) while preserving fast on-TV `--self-test`.
+
 ## [1.5.2-beta] - 2026-12-15
 
 ### Added

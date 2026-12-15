@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '1.5.2-beta').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '1.5.3-beta.1-hdmi').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
