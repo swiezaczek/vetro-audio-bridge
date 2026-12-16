@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '1.5.4-beta').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '1.5.5-beta').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -316,6 +316,9 @@ function renderPage(version) {
         '    }else if(hpState==="standby-wait"){\n' +
         '      hpText="standby-wait"+(hp&&hp.reason?(" ("+hp.reason+")"):"")+" · "+hpEdidTag;\n' +
         '      hpCls="chip warn";\n' +
+        '    }else if(hpState==="restoring"){\n' +
+        '      hpText="restoring · "+hpEdidTag;\n' +
+        '      hpCls="chip warn";\n' +
         '    }else if(c.hdmiPassthrough){\n' +
         '      hpText=hpState+" · "+hpEdidTag;\n' +
         '      hpCls="chip warn";\n' +
@@ -328,9 +331,20 @@ function renderPage(version) {
         '      if(lv&&typeof lv.allRxpStock==="boolean"){\n' +
         '        var vSrc=lv.source?String(lv.source):"verify";\n' +
         '        var vPid=lv.musePid?(" · pid "+lv.musePid):"";\n' +
-        '        vEl.textContent=(lv.ok?"OK":"FAIL")+" · "+vSrc+vPid;\n' +
-        '        vEl.className="chip "+(lv.ok?"ok":"err");\n' +
-        '        vEl.title=(lv.timestamp?String(lv.timestamp):"")+(lv.firmwareDetail?(" · "+lv.firmwareDetail):"");\n' +
+        '        var vEdid=lv.hdmiEdidHookLoaded===true;\n' +
+        '        var vActivePatched=!lv.ok&&c.enabled!==false&&lv.firmwareDiskOk!==false&&!vEdid&&lv.allRxpStock===false;\n' +
+        '        if(lv.ok){\n' +
+        '          vEl.textContent="OK · "+vSrc+vPid;\n' +
+        '          vEl.className="chip ok";\n' +
+        '        }else if(vActivePatched){\n' +
+        '          vEl.textContent="ACTIVE (patched) · edid=stock"+vPid;\n' +
+        '          vEl.className="chip ok";\n' +
+        '        }else{\n' +
+        '          var vWhy=vEdid?"vab_edid loaded":(lv.firmwareDiskOk===false?"disk-fw":(lv.failReason?String(lv.failReason):"rxp-modified"));\n' +
+        '          vEl.textContent="FAIL ("+vWhy+") · "+vSrc+vPid;\n' +
+        '          vEl.className="chip err";\n' +
+        '        }\n' +
+        '        vEl.title=(lv.timestamp?String(lv.timestamp):"")+(lv.failReason?(" · "+lv.failReason):"")+(lv.firmwareDetail?(" · "+lv.firmwareDetail):"");\n' +
         '      }else{\n' +
         '        vEl.textContent="-";\n' +
         '        vEl.className="chip";\n' +
@@ -465,7 +479,7 @@ function renderPage(version) {
         '  });\n' +
         '  $("btnVerify").addEventListener("click",function(){\n' +
         '    setMsg("Verifying disk & r-xp integrity...");\n' +
-        '    req("verify",{method:"POST"}).then(function(r){setMsg(r.message?("Verify: "+r.message):("Verify: ok="+r.ok+" diskFw="+r.firmwareDiskOk+" allRxpStock="+r.allRxpStock));return refresh(true,false);}).catch(function(e){setMsg("Verify error: "+e.message);});\n' +
+        '    req("verify",{method:"POST"}).then(function(r){setMsg(r.message?("Verify: "+r.message):("Verify: ok="+r.ok+(r.failReason?(" ("+r.failReason+")"):"")+" diskFw="+r.firmwareDiskOk+" allRxpStock="+r.allRxpStock+" edidHook="+Boolean(r.hdmiEdidHookLoaded)));return refresh(true,false);}).catch(function(e){setMsg("Verify error: "+e.message);});\n' +
         '  });\n' +
         '  $("btnRestore").addEventListener("click",function(){\n' +
         '    setMsg("Restoring stock...");\n' +

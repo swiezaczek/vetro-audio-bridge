@@ -10,7 +10,7 @@ var wrtProfile = require('./wrt-profile.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '1.5.4-beta';
+var VERSION = '1.5.5-beta';
 var MAX_BODY = 16384;
 var STOP_BUDGET_MS = 9000;
 var PARENT_GRACE_SEC = 45;
@@ -572,6 +572,7 @@ module.exports = function (ctx) {
             var needsHttpMount = nextWantHttp && !httpKnownUnavailable && !lastHttpStatus.mounted && lastHttpStatus.ppAllowAllHttpApps !== false;
             var httpChangeNeeded = prevWantHttp !== nextWantHttp || needsHttpMount || (!nextWantHttp && lastHttpStatus.mounted);
             var wrtChangeNeeded = prev.wrtDeviceProfile !== next.wrtDeviceProfile;
+            var hdmiChangeNeeded = prev.hdmiPassthrough !== next.hdmiPassthrough || prev.hdmiPassthroughEdid !== next.hdmiPassthroughEdid;
             // [N3]: Fast path for pure live DSP/preset/HDMI changes when watcher is already active and no mount toggles changed.
             // Cuts 5 root FIFOs down to 1 (writeHelperConfig) + 0-FIFO RAM disk status.json fingerprint sync.
             var isFastDspPath = Boolean(
@@ -631,11 +632,22 @@ module.exports = function (ctx) {
             return p.then(function () {
                 log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' nightStyle=' + next.nightStyle + ' nightVolGuard=' + next.nightVolumeGuard + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' hdmiPt=' + next.hdmiPassthrough + ' hdmiEdid=' + next.hdmiPassthroughEdid + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
                 var expectedFp = expectedHelperFingerprint(next);
+                var syncBudget = hdmiChangeNeeded ? 35 : 12;
+                function isHdmiSettled(live) {
+                    if (!hdmiChangeNeeded) return true;
+                    var hp = live && live.helper && live.helper.hdmiPassthrough;
+                    if (!hp || typeof hp.state !== 'string') return true;
+                    if (!next.hdmiPassthrough) return hp.state === 'disabled';
+                    return hp.state !== 'restoring';
+                }
                 function waitHelperSync(live, left) {
                     if (!nextNeedsHelper || !running || typeof ctx.execute !== 'function' || left <= 0) {
                         return live;
                     }
-                    if (live.unitState !== 'active' || !live.helper || typeof live.helper.configFingerprint !== 'string' || live.helper.configFingerprint === expectedFp) {
+                    if (live.unitState !== 'active' || !live.helper || typeof live.helper.configFingerprint !== 'string') {
+                        return live;
+                    }
+                    if (live.helper.configFingerprint === expectedFp && isHdmiSettled(live)) {
                         return live;
                     }
                     return delayMs(100).then(function () {
@@ -669,9 +681,9 @@ module.exports = function (ctx) {
                             helper: diskNow
                         };
                     }
-                    return Promise.resolve(waitHelperSync(buildLivePayload(), 12)).then(function (syncedLive) {
+                    return Promise.resolve(waitHelperSync(buildLivePayload(), syncBudget)).then(function (syncedLive) {
                         if (syncedLive && syncedLive.helper && typeof syncedLive.helper.configFingerprint === 'string' &&
-                            syncedLive.helper.configFingerprint !== expectedFp) {
+                            (syncedLive.helper.configFingerprint !== expectedFp || !isHdmiSettled(syncedLive))) {
                             // Watcher may have died silently during fast path — fall back to full status refresh once.
                             invalidateStatusCache();
                             return refreshLiveStatus(true);
@@ -681,7 +693,7 @@ module.exports = function (ctx) {
                 }
                 invalidateStatusCache();
                 return refreshLiveStatus(true).then(function (live) {
-                    return waitHelperSync(live, 12);
+                    return waitHelperSync(live, syncBudget);
                 });
             }, function (err) {
                 lastError = String(err && err.message || err);
@@ -1239,6 +1251,9 @@ module.exports = function (ctx) {
                         state: h.state || lastHelperStatus.unitState || 'unknown',
                         output: h.output || 'unknown',
                         activePath: h.activePath || 'idle',
+                        hdmiPassthrough: h.hdmiPassthrough || null,
+                        mainOutSource: h.mainOutSource != null ? h.mainOutSource : null,
+                        mainOutSourceName: h.mainOutSourceName || '',
                         systemProbe: sysOut,
                         audioProbe: audioOut,
                         qsymphonyProbe: qsymphOut

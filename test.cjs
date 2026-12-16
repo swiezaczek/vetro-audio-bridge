@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.5.4-beta identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.5.5-beta identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.5.4-beta');
+            assert.strictEqual(m.version, '1.5.5-beta');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
             assert(ui.renderPage().indexOf('v' + m.version) >= 0, 'ui.js default fallback version must match manifest.json');
@@ -144,7 +144,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.5.4-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.5.5-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
             assert(pack.PLUGIN_FILES.indexOf('scripts/verify_hdmi_dump.py') < 0, 'verify_hdmi_dump.py must stay excluded from .vplugin');
@@ -2373,7 +2373,7 @@ function runAll() {
                     assert(Array.isArray(body.logs) && body.logs.some(function (l) { return l.indexOf('last stock verify (watcher-stop') >= 0 && l.indexOf('allRxpStock=true') >= 0; }), 'start() must log previous stock verify receipt in Recent Events');
 
                     // 4. UI renders Last Stock Verify chip from d.lastVerify
-                    var htmlV = ui.renderPage('1.5.4-beta');
+                    var htmlV = ui.renderPage('1.5.5-beta');
                     assert(htmlV.indexOf('id="stVerify"') >= 0, 'UI must contain stVerify row');
                     var scriptMatchV = htmlV.match(/<script>([\s\S]*?)<\/script>/);
                     var elsV = {};
@@ -2431,7 +2431,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             for (var pi = 0; pi < pack.PLUGIN_FILES.length; pi++) {
                 assert.strictEqual(pack.PLUGIN_FILES[pi].indexOf('helper-tests'), -1, 'pack must never include helper-tests');
             }
-            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.4-beta.vplugin');
+            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.5-beta.vplugin');
             var bundleRaw = fs.readFileSync(bundlePath, 'utf8');
             var bundleObj = JSON.parse(bundleRaw);
             var bundledNames = Object.keys(bundleObj.files);
@@ -2448,8 +2448,8 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             // Verify minified ui.js renders valid, strictly smaller HTML whose inline <script> parses cleanly as ES5 and matches source DOM behavior
             var uiMod = { exports: {} };
             vm.runInNewContext('(function(module, exports, require){' + bundleObj.files['ui.js'] + '})', { Buffer: Buffer })(uiMod, uiMod.exports, require);
-            var minHtml = uiMod.exports.renderPage('1.5.4-beta');
-            var srcHtml = ui.renderPage('1.5.4-beta');
+            var minHtml = uiMod.exports.renderPage('1.5.5-beta');
+            var srcHtml = ui.renderPage('1.5.5-beta');
             assert(minHtml.length < srcHtml.length, 'minified ui.js HTML must be strictly smaller than source HTML');
             assert(minHtml.indexOf('id="cfgEnabled"') >= 0 && minHtml.indexOf('id="cfgHdmiPassthrough"') >= 0 && minHtml.indexOf('<style>') >= 0,
                 'minified ui.js HTML missing expected controls/style');
@@ -3356,7 +3356,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 return plugin.stop();
             }).then(function () {
                 // 4. UI mock DOM check for cfgNightStyle & cfgNightVolGuard
-                var htmlN = ui.renderPage('1.5.4-beta');
+                var htmlN = ui.renderPage('1.5.5-beta');
                 assert(htmlN.indexOf('id="cfgNightStyle"') >= 0, 'UI must contain cfgNightStyle select');
                 assert(htmlN.indexOf('value="spatial"') >= 0, 'UI must contain Night Spatial option');
                 assert(htmlN.indexOf('id="cfgNightVolGuard"') >= 0, 'UI must contain cfgNightVolGuard checkbox');
@@ -3375,7 +3375,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 }
                 var postedN = [];
                 var statusObjN = {
-                    version: '1.5.4-beta',
+                    version: '1.5.5-beta',
                     running: true,
                     unitState: 'active',
                     config: configLib.normalize({ soundMode: 'night', nightStyle: 'gentle', nightVolumeGuard: true, dialogBoostDb: 5 }),
@@ -3625,7 +3625,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             });
 
             // ui.js mock-DOM checks for #rowSymphony across tv-speakers, symphony, wifi-symphony, optical-symphony+PT
-            var htmlQ = ui.renderPage('1.5.4-beta');
+            var htmlQ = ui.renderPage('1.5.5-beta');
             assert(htmlQ.indexOf('id="rowSymphony"') >= 0 && htmlQ.indexOf('id="stSymphony"') >= 0, 'UI must contain #rowSymphony and #stSymphony');
             assert(htmlQ.indexOf('eARC / Q-Symphony / External DSP') >= 0, 'UI must clarify eARC / Q-Symphony / External DSP label');
             var scriptMatchQ = htmlQ.match(/<script>([\s\S]*?)<\/script>/);
@@ -3809,7 +3809,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 assert(cfgCmd.length > 0, 'writeHelperConfig command missing');
 
                 // 4. UI rendering: Experimental section, status chips, sub-option disabled when main toggle OFF
-                var html = ui.renderPage('1.5.4-beta');
+                var html = ui.renderPage('1.5.5-beta');
                 assert(html.indexOf('id="cfgHdmiPassthrough"') >= 0, 'UI must contain cfgHdmiPassthrough toggle');
                 assert(html.indexOf('id="cfgHdmiPassthroughEdid"') >= 0, 'UI must contain cfgHdmiPassthroughEdid sub-option');
                 assert(html.indexOf('id="stHdmiPt"') >= 0 && html.indexOf('id="stHdmiPtDetail"') >= 0, 'UI must contain HDMI passthrough status chips');
@@ -3823,7 +3823,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                     return els[id];
                 }
                 var mockStatus = {
-                    version: '1.5.4-beta',
+                    version: '1.5.5-beta',
                     running: true,
                     config: configLib.normalize({ hdmiPassthrough: true, hdmiPassthroughEdid: true }),
                     unitState: 'active',
@@ -4188,7 +4188,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             }
 
             // 2. Round-trip unpack of built .vplugin -> Z85 decode -> gunzip -> byte-for-byte SHA-256 match with prod Release DLL
-            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.4-beta.vplugin');
+            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.5-beta.vplugin');
             var bundleRaw = fs.readFileSync(bundlePath, 'utf8');
             var bundleObj = JSON.parse(bundleRaw);
             var names = Object.keys(bundleObj.files);
@@ -4387,7 +4387,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 });
             }).then(function () {
                 // 5. UI independence check: enabled=false, hdmiPassthrough=true keeps HDMI toggle interactive & shows hdmi-only status
-                var html = ui.renderPage('1.5.4-beta');
+                var html = ui.renderPage('1.5.5-beta');
                 var scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
                 var els = {};
                 function mkEl(id) {
@@ -4395,7 +4395,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                     return els[id];
                 }
                 var mockSt = {
-                    version: '1.5.4-beta',
+                    version: '1.5.5-beta',
                     running: true,
                     config: configLib.normalize({ enabled: false, hdmiPassthrough: true, hdmiPassthroughEdid: true }),
                     unitState: 'active',
@@ -4426,6 +4426,159 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                     assert.strictEqual(els.stDsp.textContent, 'Stock TV Apps (HDMI-IN Only)');
                     assert(els.modeHint.textContent.indexOf('standalone') >= 0, 'modeHint must explain standalone HDMI-IN mode: ' + els.modeHint.textContent);
                 });
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Issue #2 regressions: HDMI disable sync waits for restoring->disabled, verify UI clarity, diagnostics HDMI telemetry', function () {
+            var diagnostics = require('./diagnostics.js');
+            // 1. diagnostics.js includes source_type, pm/state, main out source select, and HDMI-IN summary line
+            var sysCmd = diagnostics.buildSystemProbeCommand();
+            var audCmd = diagnostics.buildAudioProbeCommand();
+            assert(sysCmd.indexOf('memory/system/source_type') >= 0, 'system probe must collect memory/system/source_type');
+            assert(sysCmd.indexOf('memory/pm/state') >= 0, 'system probe must collect memory/pm/state');
+            assert(audCmd.indexOf('main out source select') >= 0, 'audio probe must collect main out source select');
+            assert(Buffer.byteLength(sysCmd, 'utf8') < 1500, 'diagnostics system probe must stay < 1500 B: ' + Buffer.byteLength(sysCmd, 'utf8'));
+            var rep = diagnostics.formatFullReport({
+                version: '1.5.5-beta',
+                state: 'active',
+                output: 'earc',
+                activePath: 'idle',
+                mainOutSource: 12,
+                mainOutSourceName: 'None',
+                hdmiPassthrough: { state: 'armed-idle', reason: 'home-or-non-hdmi', loopbackActive: false, edidHooked: true, activePort: null },
+                systemProbe: 'ok',
+                audioProbe: 'ok'
+            });
+            assert(rep.indexOf('HDMI-IN: armed-idle (home-or-non-hdmi) | loopback=false | edid=true | port=none | mainOutSrc=12/None') >= 0,
+                'formatFullReport must include compact HDMI-IN & mainOutSrc telemetry: ' + rep);
+
+            // 2. waitHelperSync waits while hdmiPassthrough.state === "restoring" until "disabled" when disabling HDMI-IN with enabled=true
+            var tmpStatus2 = path.join(os.tmpdir(), 'vab-test-hdmi-disable-' + process.pid + '-' + Date.now() + '.json');
+            var savedCfg3 = configLib.normalize({ enabled: true, hdmiPassthrough: true, hdmiPassthroughEdid: true, routeHttpToMuse: false });
+            var unitUp3 = true;
+            var pollCount = 0;
+            var fpDisabled = [
+                true, 'cinema', 'spatial-ai', 'deep', 6, 0, false, true, false, 'auto-mch', 'bit-exact', 'full',
+                60, true, 67108864, 5, true, false, false, true
+            ].join('|').toLowerCase();
+            var pl3 = pluginFactory({
+                id: 'audio-bridge',
+                dir: __dirname,
+                statusPath: tmpStatus2,
+                config: {
+                    get: function () { return savedCfg3; },
+                    set: function (v) { savedCfg3 = v; }
+                },
+                execute: function (cmd) {
+                    if (cmd.indexOf('config.json.tmp') >= 0) {
+                        // Helper initially flushes restoring:unloading-hdmi with new fingerprint, then finishes disabled 250ms later
+                        fs.writeFileSync(tmpStatus2, JSON.stringify({
+                            state: 'active', output: 'earc', configFingerprint: fpDisabled,
+                            hdmiPassthrough: { enabled: false, state: 'restoring', reason: 'unloading-hdmi', loopbackActive: false, edidHooked: true }
+                        }), 'utf8');
+                        setTimeout(function () {
+                            pollCount++;
+                            try {
+                                fs.writeFileSync(tmpStatus2, JSON.stringify({
+                                    state: 'active', output: 'earc', configFingerprint: fpDisabled,
+                                    hdmiPassthrough: { enabled: false, state: 'disabled', reason: 'off', loopbackActive: false, edidHooked: false }
+                                }), 'utf8');
+                            } catch (e) {}
+                        }, 220);
+                        return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('UNIT=') >= 0 && cmd.indexOf('NATIVE=') >= 0) {
+                        return Promise.resolve({ stdout: 'UNIT=' + (unitUp3 ? 'active' : 'inactive') + '\nNATIVE=inactive\n' + fs.readFileSync(tmpStatus2, 'utf8') + '\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('PP_JSON_BEGIN') >= 0) {
+                        return Promise.resolve({ stdout: 'PP_MOUNTED=0\nPP_JSON_BEGIN\n{"pp_allow_all_HTTP_apps":false}\nPP_JSON_END\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('MOUNTED=') >= 0) {
+                        return Promise.resolve({ stdout: 'MOUNTED=0\nSHA=' + wrtProfile.STOCK_RUNTIME_SHA256 + '\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                }
+            });
+            fs.writeFileSync(tmpStatus2, JSON.stringify({
+                state: 'active', output: 'earc',
+                hdmiPassthrough: { enabled: true, state: 'loopback-active', reason: 'hdmi4', loopbackActive: true, edidHooked: true, activePort: 4 }
+            }), 'utf8');
+
+            function postCfg3(body) {
+                return new Promise(function (resolve, reject) {
+                    var req = new EventEmitter();
+                    req.method = 'POST';
+                    var res = {
+                        statusCode: 0, body: '', writableEnded: false,
+                        writeHead: function (c) { res.statusCode = c; },
+                        end: function (b) { res.body = String(b || ''); res.writableEnded = true; if (res.statusCode >= 400) reject(new Error(res.body)); else resolve(JSON.parse(res.body)); }
+                    };
+                    pl3.route(req, res, 'config');
+                    req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+                    req.emit('end');
+                });
+            }
+
+            return pl3.start().then(function () {
+                return postCfg3({ hdmiPassthrough: false });
+            }).then(function (liveAfter) {
+                assert(pollCount >= 1, 'waitHelperSync must wait for restoring -> disabled transition');
+                assert.strictEqual(liveAfter.helper.hdmiPassthrough.state, 'disabled', 'POST /config must not return while hdmiPassthrough is still restoring');
+                assert.strictEqual(liveAfter.helper.hdmiPassthrough.edidHooked, false);
+
+                // 3. UI Last Stock Verify chip clarity: ACTIVE (patched) vs FAIL (vab_edid loaded) vs OK
+                var html = ui.renderPage('1.5.5-beta');
+                var scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+                function runUiWithVerify(cfgPatch, lastVerify) {
+                    var els = {};
+                    function mkEl(id) {
+                        if (!els[id]) els[id] = { id: id, value: '', textContent: '', title: '', checked: false, disabled: false, className: '', style: { display: '' }, addEventListener: function () {} };
+                        return els[id];
+                    }
+                    var mockSt = {
+                        version: '1.5.5-beta', running: true, unitState: 'active',
+                        config: configLib.normalize(cfgPatch),
+                        helper: { state: 'active', musePid: 1077, output: 'earc', hdmiPassthrough: { enabled: false, state: 'disabled', reason: 'off', edidHooked: false } },
+                        lastVerify: lastVerify,
+                        logs: []
+                    };
+                    var sb = {
+                        document: { getElementById: mkEl, execCommand: function () { return true; } },
+                        window: { location: { href: 'http://tv.local:8099/plugins/audio-bridge/s/test/api/ui' } },
+                        fetch: function () { return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify(mockSt)); } }); },
+                        setInterval: null, clearInterval: null, Promise: Promise
+                    };
+                    vm.runInNewContext(scriptMatch[1], sb);
+                    return new Promise(function (resolve) { setTimeout(function () { resolve(els); }, 15); });
+                }
+                return runUiWithVerify({ enabled: true, hdmiPassthrough: false }, {
+                    ok: false, musePid: 1077, firmwareDiskOk: true, allRxpStock: false, hdmiEdidHookLoaded: false,
+                    failReason: 'muse-rxp-patched', source: 'verify-stock', timestamp: '2026-12-16T00:00:00Z'
+                }).then(function (els1) {
+                    assert.strictEqual(els1.stVerify.textContent, 'ACTIVE (patched) · edid=stock · pid 1077');
+                    assert.strictEqual(els1.stVerify.className, 'chip ok');
+                    return runUiWithVerify({ enabled: true, hdmiPassthrough: false }, {
+                        ok: false, musePid: 1077, firmwareDiskOk: true, allRxpStock: false, hdmiEdidHookLoaded: true,
+                        failReason: 'hdmi-edid-hook-loaded,muse-rxp-patched', source: 'verify-stock', timestamp: '2026-12-16T00:00:00Z'
+                    });
+                }).then(function (els2) {
+                    assert.strictEqual(els2.stVerify.textContent, 'FAIL (vab_edid loaded) · verify-stock · pid 1077');
+                    assert.strictEqual(els2.stVerify.className, 'chip err');
+                    return runUiWithVerify({ enabled: false, hdmiPassthrough: false }, {
+                        ok: true, musePid: 1077, firmwareDiskOk: true, allRxpStock: true, hdmiEdidHookLoaded: false,
+                        failReason: '', source: 'restore-only', timestamp: '2026-12-16T00:00:00Z'
+                    });
+                }).then(function (els3) {
+                    assert.strictEqual(els3.stVerify.textContent, 'OK · restore-only · pid 1077');
+                    assert.strictEqual(els3.stVerify.className, 'chip ok');
+                });
+            }).then(function () {
+                try { if (fs.existsSync(tmpStatus2)) fs.unlinkSync(tmpStatus2); } catch (e) {}
+            }, function (err) {
+                try { if (fs.existsSync(tmpStatus2)) fs.unlinkSync(tmpStatus2); } catch (e) {}
+                throw err;
             });
         });
     });

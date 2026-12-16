@@ -21,7 +21,7 @@ function buildSystemProbeCommand() {
         'echo "=== LIB SHA256 ==="',
         'sha256sum /usr/lib*/libmmfplayer.so.0.* /usr/lib*/gstreamer-1.0/libgstffmpeg.so /usr/lib*/gstreamer-1.0/libgstmmpcmsink.so 2>/dev/null || true',
         'echo "=== HDMI ==="',
-        'grep -Hi hdmi /sys/class/video4linux/video*/name 2>/dev/null; ls /sys/devices/platform/sdp-power/devices/sdp-hdmi 2>/dev/null; grep -E "hdmi|vab_" /proc/modules 2>/dev/null || true'
+        'grep -Hi hdmi /sys/class/video4linux/video*/name 2>/dev/null; ls /sys/devices/platform/sdp-power/devices/sdp-hdmi 2>/dev/null; grep -E "hdmi|vab_" /proc/modules 2>/dev/null; for k in memory/system/source_type memory/pm/state; do vconftool get $k 2>/dev/null; done || true'
     ].join('; ');
 }
 
@@ -34,6 +34,7 @@ function buildAudioProbeCommand() {
         'echo "=== ALSA CONTROLS ==="',
         'for c in 0 1 2 3; do amixer -c $c controls 2>/dev/null | grep -iE "main out|earc|arc|spdif|pass through|mch pcm|dnse|dec0|dec1|speaker|symphony|atmos|sound mode" | sed "s/^/c$c: /"; done',
         'amixer -c 0 cget \'name=mch pcm output channel\' 2>/dev/null || true',
+        'amixer -c 0 cget \'name=main out source select\' 2>/dev/null | grep -E "Item #|: *values=" || true',
         'echo "=== SPEAKER SELECTION ==="',
         'vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null || buxton2ctl get system file/private/sound/feature/SpeakerSelection 2>/dev/null || true',
         'echo "=== AVOC ==="',
@@ -154,13 +155,20 @@ function formatFullReport(info) {
         'Timestamp: ' + String(info.timestamp || new Date().toISOString()),
         'Fingerprint: ' + String(info.fingerprint || '(unavailable)'),
         'State: ' + String(info.state || 'unknown') + ' | Output: ' + String(info.output || 'unknown') + ' | Path: ' + String(info.activePath || 'idle'),
+    ];
+    if (info.hdmiPassthrough && typeof info.hdmiPassthrough === 'object') {
+        var hp = info.hdmiPassthrough;
+        var srcTag = info.mainOutSource != null ? (String(info.mainOutSource) + (info.mainOutSourceName ? ('/' + info.mainOutSourceName) : '')) : (info.mainOutSourceName || 'unknown');
+        lines.push('HDMI-IN: ' + String(hp.state || 'unknown') + (hp.reason ? (' (' + hp.reason + ')') : '') + ' | loopback=' + Boolean(hp.loopbackActive) + ' | edid=' + Boolean(hp.edidHooked) + ' | port=' + (hp.activePort != null ? hp.activePort : 'none') + ' | mainOutSrc=' + srcTag);
+    }
+    lines.push(
         '',
         '--- System Probe ---',
         String(info.systemProbe || '(empty)').replace(/\s+$/, ''),
         '',
         '--- Audio Probe ---',
         String(info.audioProbe || '(empty)').replace(/\s+$/, '')
-    ];
+    );
     if (info.qsymphonyProbe !== undefined && info.qsymphonyProbe !== null && String(info.qsymphonyProbe).replace(/\s+$/, '')) {
         lines.push('');
         lines.push('--- Q-Symphony Probe ---');

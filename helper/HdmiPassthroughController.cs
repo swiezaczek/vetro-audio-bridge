@@ -464,13 +464,21 @@ internal sealed class HdmiPassthroughController
 {
     public const double WakeSettleSeconds = 10.0;
     public const double TransientRetryCooldownSeconds = 5.0;
+    // Settle/debounce windows prevent wake/CEC auto-switch disruption, HDMI mode-switch blips,
+    // and Smart Hub / Home Screen loopback ping-pong while keeping internal TV app release immediate (0 ms).
+    public const double LoopbackEngageSettleSeconds = 1.5;
+    public const double LoopbackReleaseDebounceSeconds = 1.5;
+    public const double HpdSettleSeconds = 1.5;
     // Live S90C dmesg proves VIDIOC_S_CTRL DATA_RELOAD wakes EdidTask asynchronously (~430 ms).
     // Holding sdp-hdmi/get across a 600 ms settle ensures EdidTask finishes WriteEDID before HPD or rmmod!
     public const int EdidReloadSettleMs = 600;
     private const int MaxTransientHpdRetriesPerPort = 3;
+    private const int MaxRmmodAttempts = 5;
+    private const int RmmodRetryDelayMs = 100;
     private const int ERRNO_EPERM  = 1;
     private const int ERRNO_ENOENT = 2;
     private const int ERRNO_ENOEXEC = 8;
+    private const int ERRNO_EAGAIN = 11;
     private const int ERRNO_EACCES = 13;
     private const int ERRNO_EBUSY  = 16;
     private const int ERRNO_EEXIST = 17;
@@ -493,6 +501,10 @@ internal sealed class HdmiPassthroughController
     private readonly Dictionary<int, int> _hpdRetryCounts = new();
     private DateTime _nextHpdRetryUtc = DateTime.MinValue;
     private DateTime? _awakeSinceUtc;
+    private DateTime? _wantLoopbackSinceUtc;
+    private DateTime? _releaseLoopbackSinceUtc;
+    private int? _hpdCandidatePort;
+    private DateTime? _hpdCandidateSinceUtc;
     private DateTime _nextEdidRetryUtc = DateTime.MinValue;
     private string _lastTransientEdidErr = "";
     private string _lastTransientLpErr = "";
@@ -522,6 +534,13 @@ internal sealed class HdmiPassthroughController
         }
         if (_awakeSinceUtc.HasValue && _snapshot.State == "standby-wait" && _snapshot.Reason == "wake-settle")
             Consider(_awakeSinceUtc.Value.AddSeconds(WakeSettleSeconds));
+        if (!_loopbackActive && _wantLoopbackSinceUtc.HasValue)
+            Consider(_wantLoopbackSinceUtc.Value.AddSeconds(LoopbackEngageSettleSeconds));
+        if (_loopbackActive && _releaseLoopbackSinceUtc.HasValue)
+            Consider(_releaseLoopbackSinceUtc.Value.AddSeconds(LoopbackReleaseDebounceSeconds));
+        if (_edidHooked && _hpdCandidatePort.HasValue && _hpdCandidateSinceUtc.HasValue &&
+            !_hpdRefreshedPorts.Contains(_hpdCandidatePort.Value))
+            Consider(_hpdCandidateSinceUtc.Value.AddSeconds(HpdSettleSeconds));
         if (_nextLpRetryUtc > nowUtc && _snapshot.State == "armed-idle" && !string.IsNullOrEmpty(_lastTransientLpErr))
             Consider(_nextLpRetryUtc);
         if (_nextEdidRetryUtc > nowUtc && !_edidHooked && !string.IsNullOrEmpty(_lastTransientEdidErr))
@@ -529,6 +548,35 @@ internal sealed class HdmiPassthroughController
         if (_nextHpdRetryUtc > nowUtc)
             Consider(_nextHpdRetryUtc);
         return best;
+    }
+
+    private void ResetStabilityTimers()
+    {
+        _wantLoopbackSinceUtc = null;
+        _releaseLoopbackSinceUtc = null;
+        _hpdCandidatePort = null;
+        _hpdCandidateSinceUtc = null;
+    }
+
+    private static bool CanPulseHpd(HdmiDiscoveryPlan? plan) =>
+        plan != null && plan.Ok && plan.HasHpdToggleSym && plan.HasEarcPortGuard && plan.HasUtilGetInputPort;
+
+    internal static bool DeleteEdidModuleWithRetry(IHdmiSysOps sys, out int lastErrno)
+    {
+        lastErrno = 0;
+        if (!sys.IsModuleLoaded(KoHollower.ModNameEdid))
+            return true;
+        for (int attempt = 0; attempt < MaxRmmodAttempts; attempt++)
+        {
+            int rc = sys.DeleteModule(KoHollower.ModNameEdid, out lastErrno);
+            if (rc == 0 || lastErrno == ERRNO_ENOENT || !sys.IsModuleLoaded(KoHollower.ModNameEdid))
+                return true;
+            if (lastErrno != ERRNO_EAGAIN && lastErrno != ERRNO_EBUSY)
+                break;
+            if (attempt + 1 < MaxRmmodAttempts)
+                sys.SleepMs(RmmodRetryDelayMs);
+        }
+        return !sys.IsModuleLoaded(KoHollower.ModNameEdid);
     }
 
     private HdmiPassthroughSnapshot UpdateSnapshot(
@@ -600,6 +648,15 @@ internal sealed class HdmiPassthroughController
                 _snapshot = HdmiPassthroughSnapshot.Disabled;
                 return _snapshot;
             }
+            if (onBeforeBlockingWork != null)
+            {
+                var preRestore = UpdateSnapshot(
+                    enabled: false, state: "restoring", reason: "unloading-hdmi",
+                    loopbackActive: _loopbackActive, edidHooked: _edidHooked,
+                    activePort: _snapshot.ActivePort, pmState: _snapshot.PmState,
+                    vermagic: _plan?.Vermagic ?? "", failClosedReason: "");
+                onBeforeBlockingWork(preRestore);
+            }
             RestoreAll();
             _plan = null;
             _videoDev = null;
@@ -608,6 +665,7 @@ internal sealed class HdmiPassthroughController
             _preflightAttempted = false;
             _failClosedReason = "";
             _awakeSinceUtc = null;
+            ResetStabilityTimers();
             _nextEdidRetryUtc = DateTime.MinValue;
             _lastTransientEdidErr = "";
             _lastTransientLpErr = "";
@@ -683,6 +741,7 @@ internal sealed class HdmiPassthroughController
         if (pmState != 1)
         {
             _awakeSinceUtc = null;
+            ResetStabilityTimers();
             _nextEdidRetryUtc = DateTime.MinValue;
             _lastTransientEdidErr = "";
             _lastTransientLpErr = "";
@@ -704,6 +763,7 @@ internal sealed class HdmiPassthroughController
         double awakeSec = (nowUtc - _awakeSinceUtc.Value).TotalSeconds;
         if (awakeSec < WakeSettleSeconds)
         {
+            ResetStabilityTimers();
             if (_loopbackActive)
             {
                 activePort = ReadActivePort();
@@ -721,14 +781,39 @@ internal sealed class HdmiPassthroughController
                 failClosedReason: "");
         }
 
-        // 5. Output gate: strictly require eARC output (never arm on TV speakers / BT / Optical)
-        bool isEarc = string.Equals(output.Summary(), "earc", StringComparison.Ordinal);
+        // 5. Output gate: strictly require eARC output (never arm on TV speakers / BT / Optical).
+        //    When SpeakerSelection==2 ("hdmi") transiently loses earcOn during HDMI/CEC renegotiation,
+        //    debounce loopback release for 1.5 s so handshake blips never ping-pong vab_lp.
+        string outSummary = output.Summary();
+        bool isEarc = string.Equals(outSummary, "earc", StringComparison.Ordinal);
         if (!isEarc)
         {
+            _wantLoopbackSinceUtc = null;
+            _hpdCandidatePort = null;
+            _hpdCandidateSinceUtc = null;
             if (_loopbackActive)
             {
-                activePort = ReadActivePort();
-                SetLoopback(false, activePort);
+                bool transientEarcDip = string.Equals(outSummary, "hdmi", StringComparison.Ordinal);
+                if (transientEarcDip)
+                {
+                    _releaseLoopbackSinceUtc ??= nowUtc;
+                    if ((nowUtc - _releaseLoopbackSinceUtc.Value).TotalSeconds >= LoopbackReleaseDebounceSeconds)
+                    {
+                        activePort = ReadActivePort();
+                        SetLoopback(false, activePort);
+                        _releaseLoopbackSinceUtc = null;
+                    }
+                }
+                else
+                {
+                    _releaseLoopbackSinceUtc = null;
+                    activePort = ReadActivePort();
+                    SetLoopback(false, activePort);
+                }
+            }
+            else
+            {
+                _releaseLoopbackSinceUtc = null;
             }
             if (_edidHooked && !cfg.HdmiPassthroughEdid)
                 UninstallEdidHook(pmState: 1, activePort: null);
@@ -744,12 +829,16 @@ internal sealed class HdmiPassthroughController
                 failClosedReason: "");
         }
         activePort = ReadActivePort();
+        bool hdmiAudioRouteActive = !output.HasMainOutSourceTelemetry || output.IsHdmiMainOutSource;
+        bool isHdmiViewing = activePort.HasValue && hdmiAudioRouteActive;
 
         // [H2]: Do not begin new blocking EDID/HPD/loopback activation once shutdown (SIGTERM) has been signaled.
         if (isStopping != null && isStopping())
             return _snapshot;
 
-        // 6. Manage resident vab_edid hook (when eARC active & settled)
+        // 6. Manage resident vab_edid hook (when eARC active & settled).
+        //    Only inline-pulse HPD during install if the user is actively viewing that HDMI input (never on Home Screen!).
+        int? hpdPortForInstall = isHdmiViewing ? activePort : null;
         if (cfg.HdmiPassthroughEdid && !_edidHooked)
         {
             if (nowUtc >= _nextEdidRetryUtc)
@@ -763,7 +852,7 @@ internal sealed class HdmiPassthroughController
                         vermagic: _plan.Vermagic, failClosedReason: "");
                     onBeforeBlockingWork(armSnap);
                 }
-                string? hookErr = InstallEdidHook(activePort);
+                string? hookErr = InstallEdidHook(hpdPortForInstall);
                 if (!string.IsNullOrEmpty(hookErr))
                 {
                     if (string.Equals(hookErr, "edid-lock-timeout", StringComparison.Ordinal))
@@ -824,27 +913,37 @@ internal sealed class HdmiPassthroughController
                     vermagic: _plan.Vermagic, failClosedReason: "");
                 onBeforeBlockingWork(disarmSnap);
             }
-            UninstallEdidHook(pmState: 1, activePort: activePort);
+            UninstallEdidHook(pmState: 1, activePort: hpdPortForInstall);
         }
 
         if (isStopping != null && isStopping())
             return _snapshot;
 
-        // 6b. Per-port one-time auto-HPD on first entry to each HDMI port after EDID hook install/reload
-        //     (e.g. enabled while on a TV app, then user later switches to Shield/console on HDMI 1/2/4).
-        //     vab_hpd dynamically checks live earc_tx_info.earc_port_on_board in ring 0 and returns -EACCES
-        //     on the eARC port without ever pulsing HPD there!
-        if (_edidHooked && cfg.HdmiPassthroughEdid && activePort.HasValue && !_hpdRefreshedPorts.Contains(activePort.Value))
+        // 6b. Per-port one-time auto-HPD on first settled viewing of each HDMI port after EDID hook install/reload
+        //     (e.g. enabled while on Home Screen or a TV app, then user later switches to PS5/Apple TV/Shield).
+        //     Wait HpdSettleSeconds (2.0 s) of continuous HDMI viewing so CEC auto-switch & wake settle first!
+        //     vab_hpd translates logical -> physical port via Util_GetInputPort and checks live physical
+        //     earc_tx_info.earc_port_on_board in ring 0 (returning -EACCES on the eARC port without pulsing).
+        if (_edidHooked && cfg.HdmiPassthroughEdid && isHdmiViewing && activePort.HasValue && !_hpdRefreshedPorts.Contains(activePort.Value))
         {
-            if (_plan.HasHpdToggleSym && _plan.HasEarcPortGuard)
+            if (CanPulseHpd(_plan))
             {
-                if (nowUtc >= _nextHpdRetryUtc)
+                if (_hpdCandidatePort != activePort.Value)
+                {
+                    _hpdCandidatePort = activePort.Value;
+                    _hpdCandidateSinceUtc = nowUtc;
+                }
+                bool hpdSettled = _hpdCandidateSinceUtc.HasValue &&
+                    (nowUtc - _hpdCandidateSinceUtc.Value).TotalSeconds >= HpdSettleSeconds;
+                if (hpdSettled && nowUtc >= _nextHpdRetryUtc)
                 {
                     if (TriggerGuardedHpdPulse(activePort.Value, out int hpdErrno))
                     {
                         _hpdRefreshedPorts.Add(activePort.Value);
                         _hpdRetryCounts.Remove(activePort.Value);
                         _nextHpdRetryUtc = DateTime.MinValue;
+                        _hpdCandidatePort = null;
+                        _hpdCandidateSinceUtc = null;
                     }
                     else
                     {
@@ -869,6 +968,8 @@ internal sealed class HdmiPassthroughController
                             _hpdRefreshedPorts.Add(activePort.Value);
                             _hpdRetryCounts.Remove(activePort.Value);
                             _nextHpdRetryUtc = DateTime.MinValue;
+                            _hpdCandidatePort = null;
+                            _hpdCandidateSinceUtc = null;
                         }
                         else
                         {
@@ -881,53 +982,103 @@ internal sealed class HdmiPassthroughController
             else
             {
                 _hpdRefreshedPorts.Add(activePort.Value);
+                _hpdCandidatePort = null;
+                _hpdCandidateSinceUtc = null;
             }
         }
+        else
+        {
+            _hpdCandidatePort = null;
+            _hpdCandidateSinceUtc = null;
+        }
 
-        // 7. Loopback coordination with Layer-0A muse-server & active TV app audio
+        // 7. Loopback coordination with Layer-0A muse-server, Home Screen / Smart Hub & active TV app audio.
+        //    - Require BOTH active HDMI source_type (13..16) AND HDMI ALSA main out source (2/3/8 / "HDMI*") so
+        //      returning to Samsung Home Screen (where source_type stays sticky at 16 while main out source drops
+        //      to None / MULTIMEDIA DEC0) cleanly disengages loopback!
+        //    - Engage after LoopbackEngageSettleSeconds (1.5 s) so wake/CEC/input-switch completes uninterrupted.
+        //    - Disengage IMMEDIATELY (0 ms) when internal TV app audio starts (!tvAudioIdle), and after
+        //      LoopbackReleaseDebounceSeconds (1.5 s) on non-HDMI route changes so transient HDR/mode blips don't flicker.
         bool tvAudioIdle = !sinks.MmpcmOpen && !sinks.HwComprOpen &&
                            string.Equals(activePath, "idle", StringComparison.Ordinal);
-        bool wantLoopback = activePort.HasValue && tvAudioIdle;
+        bool wantLoopback = isHdmiViewing && tvAudioIdle;
+        bool settlingLoopback = false;
 
-        if (wantLoopback && !_loopbackActive)
+        if (wantLoopback)
         {
-            if (isStopping != null && isStopping())
-                return _snapshot;
-            if (nowUtc >= _nextLpRetryUtc)
+            _releaseLoopbackSinceUtc = null;
+            if (!_loopbackActive)
             {
-                string? lpErr = SetLoopback(true, activePort);
-                if (!string.IsNullOrEmpty(lpErr))
+                if (isStopping != null && isStopping())
+                    return _snapshot;
+                _wantLoopbackSinceUtc ??= nowUtc;
+                bool settleDone = (nowUtc - _wantLoopbackSinceUtc.Value).TotalSeconds >= LoopbackEngageSettleSeconds;
+                if (!settleDone)
                 {
-                    if (IsFatalLoopbackError(lpErr))
-                    {
-                        _failClosedReason = lpErr;
-                        return UpdateSnapshot(
-                            enabled: true,
-                            state: "preflight-blocked",
-                            reason: lpErr,
-                            loopbackActive: false,
-                            edidHooked: _edidHooked,
-                            activePort: activePort,
-                            pmState: pmState,
-                            vermagic: _plan.Vermagic,
-                            failClosedReason: lpErr);
-                    }
-                    _lastTransientLpErr = lpErr;
-                    _nextLpRetryUtc = nowUtc.AddSeconds(TransientRetryCooldownSeconds);
+                    settlingLoopback = true;
                 }
-                else
+                else if (nowUtc >= _nextLpRetryUtc)
                 {
-                    _lastTransientLpErr = "";
-                    _nextLpRetryUtc = DateTime.MinValue;
+                    string? lpErr = SetLoopback(true, activePort);
+                    if (!string.IsNullOrEmpty(lpErr))
+                    {
+                        if (IsFatalLoopbackError(lpErr))
+                        {
+                            _failClosedReason = lpErr;
+                            return UpdateSnapshot(
+                                enabled: true,
+                                state: "preflight-blocked",
+                                reason: lpErr,
+                                loopbackActive: false,
+                                edidHooked: _edidHooked,
+                                activePort: activePort,
+                                pmState: pmState,
+                                vermagic: _plan.Vermagic,
+                                failClosedReason: lpErr);
+                        }
+                        _lastTransientLpErr = lpErr;
+                        _nextLpRetryUtc = nowUtc.AddSeconds(TransientRetryCooldownSeconds);
+                    }
+                    else
+                    {
+                        _lastTransientLpErr = "";
+                        _nextLpRetryUtc = DateTime.MinValue;
+                        _wantLoopbackSinceUtc = null;
+                    }
                 }
             }
+            else
+            {
+                _wantLoopbackSinceUtc = null;
+            }
         }
-        else if (!wantLoopback)
+        else
         {
+            _wantLoopbackSinceUtc = null;
             _lastTransientLpErr = "";
             _nextLpRetryUtc = DateTime.MinValue;
             if (_loopbackActive)
-                SetLoopback(false, activePort);
+            {
+                if (!tvAudioIdle)
+                {
+                    // Internal TV app audio (Stremio/Plex/PlusPlayer/mmpcm): immediate 0 ms release!
+                    _releaseLoopbackSinceUtc = null;
+                    SetLoopback(false, activePort);
+                }
+                else
+                {
+                    _releaseLoopbackSinceUtc ??= nowUtc;
+                    if ((nowUtc - _releaseLoopbackSinceUtc.Value).TotalSeconds >= LoopbackReleaseDebounceSeconds)
+                    {
+                        _releaseLoopbackSinceUtc = null;
+                        SetLoopback(false, activePort);
+                    }
+                }
+            }
+            else
+            {
+                _releaseLoopbackSinceUtc = null;
+            }
         }
 
         string curState = _loopbackActive ? "loopback-active" : "armed-idle";
@@ -937,7 +1088,11 @@ internal sealed class HdmiPassthroughController
                 ? "tv-app-source"
                 : (!tvAudioIdle
                     ? $"tv-audio-{activePath}"
-                    : (!string.IsNullOrEmpty(_lastTransientLpErr) ? _lastTransientLpErr : "idle")));
+                    : (!hdmiAudioRouteActive
+                        ? "home-or-non-hdmi"
+                        : (settlingLoopback
+                            ? "hdmi-settling"
+                            : (!string.IsNullOrEmpty(_lastTransientLpErr) ? _lastTransientLpErr : "idle")))));
 
         return UpdateSnapshot(
             enabled: true,
@@ -945,7 +1100,7 @@ internal sealed class HdmiPassthroughController
             reason: curReason,
             loopbackActive: _loopbackActive,
             edidHooked: _edidHooked,
-            activePort: activePort,
+            activePort: isHdmiViewing ? activePort : null,
             pmState: pmState,
             vermagic: _plan.Vermagic,
             failClosedReason: "");
@@ -1007,10 +1162,7 @@ internal sealed class HdmiPassthroughController
         _ = _sys.TryAcquireEdidLock(CrossShardLock.RestoreTimeoutMs, out IDisposable? edidLock, out _);
         using (edidLock)
         {
-            if (_sys.IsModuleLoaded(KoHollower.ModNameEdid))
-            {
-                _sys.DeleteModule(KoHollower.ModNameEdid, out _);
-            }
+            DeleteEdidModuleWithRetry(_sys, out _);
             _edidHooked = _sys.IsModuleLoaded(KoHollower.ModNameEdid);
             ResetHpdTracking();
             if (_edidHooked || _loopbackActive)
@@ -1084,7 +1236,7 @@ internal sealed class HdmiPassthroughController
     internal bool TriggerGuardedHpdPulse(int port, out int errno)
     {
         errno = 0;
-        if (_plan == null || !_plan.Ok || !_plan.HasHpdToggleSym || !_plan.HasEarcPortGuard || port < 1 || port > 4)
+        if (!CanPulseHpd(_plan) || port < 1 || port > 4)
             return false;
         if (string.IsNullOrEmpty(_sdpGetPath) || string.IsNullOrEmpty(_sdpPutPath))
             return false;
@@ -1102,7 +1254,7 @@ internal sealed class HdmiPassthroughController
                 return false;
             try
             {
-                byte[] hpdKo = KoHollower.BuildHpdModule(_plan, port - 1, 1500);
+                byte[] hpdKo = KoHollower.BuildHpdModule(_plan!, port - 1, 1500);
                 int rc = _sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out errno);
                 return rc == 0 || errno == ERRNO_ENOENT || errno == ERRNO_EACCES;
             }
@@ -1145,7 +1297,7 @@ internal sealed class HdmiPassthroughController
                 }
                 if (ioctlOk && _plan != null && _plan.Ok && activePort.HasValue)
                 {
-                    if (!_plan.HasHpdToggleSym || !_plan.HasEarcPortGuard)
+                    if (!CanPulseHpd(_plan))
                     {
                         hpdHandled = true;
                     }
@@ -1206,7 +1358,7 @@ internal sealed class HdmiPassthroughController
             _ = _sys.TryAcquireEdidLock(CrossShardLock.RestoreTimeoutMs, out IDisposable? edidLock, out _);
             using (edidLock)
             {
-                _sys.DeleteModule(KoHollower.ModNameEdid, out _);
+                DeleteEdidModuleWithRetry(_sys, out _);
                 _edidHooked = _sys.IsModuleLoaded(KoHollower.ModNameEdid);
                 if (_edidHooked) ok = false;
                 else if (pmState == 1) TriggerGuardedEdidReload(activePort, out _, lockAlreadyHeld: true);
@@ -1214,6 +1366,7 @@ internal sealed class HdmiPassthroughController
         }
 
         ResetHpdTracking();
+        ResetStabilityTimers();
         _sys.DeleteStateFileAndKmodDir();
         _snapshot = HdmiPassthroughSnapshot.Disabled;
         return ok;
@@ -1265,7 +1418,7 @@ internal sealed class HdmiPassthroughController
             _ = sys.TryAcquireEdidLock(CrossShardLock.RestoreTimeoutMs, out IDisposable? edidLock, out _);
             using (edidLock)
             {
-                sys.DeleteModule(KoHollower.ModNameEdid, out _);
+                DeleteEdidModuleWithRetry(sys, out _);
                 if (sys.IsModuleLoaded(KoHollower.ModNameEdid)) ok = false;
                 else if (pmState == 1)
                 {
@@ -1287,9 +1440,9 @@ internal sealed class HdmiPassthroughController
                             {
                                 plan ??= sys.TryLoadPersistedPlan() ?? sys.RunDiscovery();
                                 int portIdx = activePort.Value - 1;
-                                if (plan.Ok && plan.HasHpdToggleSym && plan.HasEarcPortGuard && portIdx >= 0 && portIdx <= 3)
+                                if (CanPulseHpd(plan) && portIdx >= 0 && portIdx <= 3)
                                 {
-                                    byte[] hpdKo = KoHollower.BuildHpdModule(plan, portIdx, 1500);
+                                    byte[] hpdKo = KoHollower.BuildHpdModule(plan!, portIdx, 1500);
                                     sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out _);
                                 }
                             }

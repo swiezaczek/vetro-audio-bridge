@@ -29,6 +29,9 @@ public static partial class TestRunner
             WriteEdidExpectedInsn = 0xE1A02004u,
             EdidPtrReg = 7,
             EdidBlockCountReg = 4,
+            HasUtilGetInputPort = true,
+            UtilGetInputPortOff = 0xa204,
+            ExpectedUtilGetInputPortInsn = 0xE1A0C00Du,
             HrxIsOclOffset = 0xa,
             HasIsOclGuard = true,
             SdpLoopbackSymOff = 0xe0,
@@ -58,10 +61,14 @@ public static partial class TestRunner
         public bool HasPmPaths = true;
         public int? PmState = 1;
         public int? SourceType = -1;
-        public int EarcPortIndex = 2; // 0-based (HDMI 3 on S90C)
+        // Real S90C DCBA board mapping: logical HDMI 1..4 (0..3) -> physical SoC port 3,2,1,0; eARC is logical HDMI 3 = physical port 1
+        public int[] BoardPortMap = { 3, 2, 1, 0 };
+        public int EarcPhysicalPort = 1;
         public bool ThrowOnIoctl;
         public int ForceFinitErrno;
         public int ForceHpdErrno;
+        public int FailRmmodTransientCount;
+        public int ForceRmmodErrno = 16; // EBUSY
         public int DiscoveryCalls;
         public int FinitCalls;
         public int DeleteCalls;
@@ -75,6 +82,7 @@ public static partial class TestRunner
         public readonly List<string> Events = new();
         public readonly List<int> HpdRequestedPorts = new();
         public readonly List<int> HpdPulsedPorts = new();
+        public readonly List<int> HpdPulsedPhysicalPorts = new();
         public readonly List<int> HpdSkippedEarcPorts = new();
 
         public HdmiDiscoveryPlan RunDiscovery() { DiscoveryCalls++; Events.Add("discover"); return Plan; }
@@ -101,8 +109,10 @@ public static partial class TestRunner
             }
             if (modName == KoHollower.ModNameHpd)
             {
-                // Decode target portIndex from emitted ARM `mov r0, #portIndex` (0xE3A0000x) before bl tztv_hdmi_soc_switch_request_hpd_toggle_w_time
+                // Decode logical portIndex from emitted ARM `mov r0, #portIndex` (0xE3A0000x) immediately before `blx r7` (Util_GetInputPort),
+                // verify `mov r0, r6` (0xE1A00006) precedes `bl tztv_hdmi_soc_switch_request_hpd_toggle_w_time`, and simulate BoardPortMap!
                 int targetPort = -1;
+                bool passesPhysReg = false;
                 var parsed = KoElfParser.ParseBytes(koBytes, out _);
                 if (parsed != null)
                 {
@@ -111,22 +121,38 @@ public static partial class TestRunner
                     {
                         var text = parsed.GetSectionSpan(textSec);
                         var rels = parsed.GetRelocationsForSection(textSec.Index);
+                        for (int wi = 4; wi + 4 <= text.Length; wi += 4)
+                        {
+                            if (BinaryPrimitives.ReadUInt32LittleEndian(text.Slice(wi, 4)) == 0xE12FFF37u) // blx r7
+                            {
+                                uint movR0 = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice(wi - 4, 4));
+                                if ((movR0 & 0xFFFFFF00u) == 0xE3A00000u) targetPort = (int)(movR0 & 0xFFu);
+                                break;
+                            }
+                        }
                         var blRel = rels.FirstOrDefault(r => r.SymName == "tztv_hdmi_soc_switch_request_hpd_toggle_w_time");
                         if (blRel != null && blRel.Offset >= 8)
                         {
-                            uint movR0 = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)blRel.Offset - 8, 4));
-                            if ((movR0 & 0xFFFFFF00u) == 0xE3A00000u) targetPort = (int)(movR0 & 0xFFu);
+                            uint movPhys = BinaryPrimitives.ReadUInt32LittleEndian(text.Slice((int)blRel.Offset - 8, 4));
+                            passesPhysReg = movPhys == 0xE1A00006u; // mov r0, r6
                         }
                     }
                 }
-                if (targetPort >= 0) HpdRequestedPorts.Add(targetPort);
-                if (targetPort == EarcPortIndex && Plan.HasEarcPortGuard)
+                if (!passesPhysReg || targetPort < 0 || targetPort >= BoardPortMap.Length)
                 {
-                    HpdSkippedEarcPorts.Add(targetPort);
-                    errno = 13; // -EACCES: eARC port dynamically excluded in ring 0!
+                    errno = 22; // -EINVAL
                     return -1;
                 }
-                if (targetPort >= 0) HpdPulsedPorts.Add(targetPort);
+                int physPort = BoardPortMap[targetPort];
+                HpdRequestedPorts.Add(targetPort);
+                if (physPort == EarcPhysicalPort && Plan.HasEarcPortGuard)
+                {
+                    HpdSkippedEarcPorts.Add(targetPort);
+                    errno = 13; // -EACCES: physical eARC port dynamically excluded in ring 0!
+                    return -1;
+                }
+                HpdPulsedPorts.Add(targetPort);
+                HpdPulsedPhysicalPorts.Add(physPort);
                 errno = 2; // -ENOENT one-shot success
                 return -1;
             }
@@ -138,6 +164,12 @@ public static partial class TestRunner
         {
             DeleteCalls++;
             Events.Add("rmmod:" + modName);
+            if (FailRmmodTransientCount > 0)
+            {
+                FailRmmodTransientCount--;
+                errno = ForceRmmodErrno;
+                return -1;
+            }
             LoadedModules.Remove(modName);
             errno = 0;
             return 0;
@@ -307,14 +339,23 @@ public static partial class TestRunner
         Assert(parsedHpd != null && string.IsNullOrEmpty(hpdErr), $"vab_hpd.ko parse failed: {hpdErr}");
         var hpdTmRels = parsedHpd!.GetRelocationsForSection(parsedHpd.FindSection(".gnu.linkonce.this_module")!.Index);
         Assert(hpdTmRels.Count == 1 && hpdTmRels[0].SymName == "init_module", "One-shot vab_hpd must NOT emit cleanup_module exit reloc");
-        // Verify vab_hpd.ko includes earc_port_on_board -EACCES (mvn r0, #12 = 0xE3E0000C) guard
+        // Verify vab_hpd.ko maps logical -> physical port via Util_GetInputPort (blx r7, bounds check cmp r6, #3,
+        // physical earc_port_on_board cmp r0, r6, -EACCES mvn r0, #12, and mov r0, r6 before HPD toggle!)
         var hpdText = parsedHpd.GetSectionSpan(parsedHpd.FindSection(".text"));
-        bool foundHpdEacces = false;
+        var hpdTextRels = parsedHpd.GetRelocationsForSection(parsedHpd.FindSection(".text")!.Index);
+        bool foundHpdEacces = false, foundBlxUtil = false, foundBounds = false, foundPhysCmp = false, foundMovPhys = false;
         for (int wi = 0; wi + 4 <= hpdText.Length; wi += 4)
         {
-            if (BinaryPrimitives.ReadUInt32LittleEndian(hpdText.Slice(wi, 4)) == 0xE3E0000Cu) { foundHpdEacces = true; break; }
+            uint w = BinaryPrimitives.ReadUInt32LittleEndian(hpdText.Slice(wi, 4));
+            if (w == 0xE3E0000Cu) foundHpdEacces = true;
+            if (w == 0xE12FFF37u) foundBlxUtil = true;
+            if (w == 0xE3560003u) foundBounds = true;
+            if (w == 0xE1500006u) foundPhysCmp = true;
+            if (w == 0xE1A00006u) foundMovPhys = true;
         }
-        Assert(foundHpdEacces, "vab_hpd.ko MUST emit -EACCES (mvn r0, #12) guard for earc_port_on_board");
+        Assert(hpdTextRels.Any(r => r.SymName == "tztv_hdmi_switch_get_audio_cap"), "vab_hpd.ko must resolve tztv_hdmi_switch_get_audio_cap for Util_GetInputPort");
+        Assert(foundHpdEacces && foundBlxUtil && foundBounds && foundPhysCmp && foundMovPhys,
+            $"vab_hpd.ko missing physical port mapping guards: eacces={foundHpdEacces} blx={foundBlxUtil} bounds={foundBounds} cmp={foundPhysCmp} mov={foundMovPhys}");
 
         // D. CtaEdidRewriter tests: 2.1FS lossless, 2.0 compact (LPCM 2ch overwrite + VSDB trim), idempotency, corrupt/no-space fail-safe
         byte[] BuildSyntheticEdid(ushort pid, byte[] dbcBytes, byte[] dtdBytes)
@@ -381,7 +422,10 @@ public static partial class TestRunner
         // E. HdmiPassthroughController state machine tests (mock IHdmiSysOps)
         var sys1 = new MockHdmiSysOps();
         var ctrl = new HdmiPassthroughController(sys1);
-        var earcOut = new AudioOutputState(true, 2, true, false, false, false, false, true, "MAT", "on", 10);
+        var earcOut = new AudioOutputState(true, 2, true, false, false, false, false, true, "MAT", "on", 2, MainOutSourceName: "HDMI DEC0");
+        var earcHomeOut = new AudioOutputState(true, 2, true, false, false, false, false, true, "MAT", "on", 12, MainOutSourceName: "None");
+        var earcMmOut = new AudioOutputState(true, 2, true, false, false, false, false, true, "MAT", "on", 10, MainOutSourceName: "MULTIMEDIA DEC0");
+        var earcDipOut = new AudioOutputState(true, 2, false, false, false, false, false, true, "MAT", "on", 2, MainOutSourceName: "HDMI DEC0"); // Summary() == "hdmi"
         var tvOut = new AudioOutputState(true, 0, false, false, false, false, false, false);
         var idleSinks = new MuseSinkSnapshot(false, false);
         var activeMmpcm = new MuseSinkSnapshot(true, false);
@@ -412,56 +456,69 @@ public static partial class TestRunner
         Assert(sArmed.State == "armed-idle" && sArmed.EdidHooked && !sArmed.LoopbackActive && sys1.GetWrites == 1 && sys1.PutWrites == 1,
             $"Expected armed-idle with balanced get/put, got {sArmed.State} edid={sArmed.EdidHooked} get={sys1.GetWrites} put={sys1.PutWrites}");
 
-        // Switch to HDMI 4 (source_type=16) for FIRST time after enabling on TV app:
-        // MUST fire ONE guarded 1.5s auto-HPD pulse on HDMI 4 (portIdx=3), engage loopback (2 balanced get/put pairs),
+        // Switch to HDMI 4 (source_type=16, main out source = HDMI DEC0) for FIRST time after enabling on TV app:
+        // First tick starts 1.5s settle (hdmi-settling, 0 ring-0 calls during CEC wake); after 1.5s settles,
+        // MUST fire ONE guarded 1.5s auto-HPD pulse on HDMI 4 (logical 3 -> physical 0 on S90C DCBA!), engage loopback (2 balanced get/put pairs),
         // AND persist current activePort=4 (not stale previous tick null)!
         int getsBeforeLp = sys1.GetWrites, putsBeforeLp = sys1.PutWrites;
         sys1.SourceType = 16;
-        var sLpOn = ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13));
+        var sLpSettle = ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13));
+        Assert(sLpSettle.State == "armed-idle" && sLpSettle.Reason == "hdmi-settling" && !sLpSettle.LoopbackActive &&
+               sys1.GetWrites == getsBeforeLp && sys1.HpdPulsedPorts.Count == 0 &&
+               ctrl.GetNextWaitMs(t0.AddSeconds(13)) == 1500,
+            $"First HDMI4 tick must settle 1.5s without immediate vab_lp/vab_hpd churn, got {sLpSettle.State}/{sLpSettle.Reason} wait={ctrl.GetNextWaitMs(t0.AddSeconds(13))}");
+        var sLpOn = ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(14.6));
         Assert(sLpOn.State == "loopback-active" && sLpOn.LoopbackActive && sLpOn.ActivePort == 4 &&
                sys1.PersistedPort == 4 &&
                sys1.HpdPulsedPorts.SequenceEqual(new[] { 3 }) &&
+               sys1.HpdPulsedPhysicalPorts.SequenceEqual(new[] { 0 }) &&
                sys1.GetWrites == getsBeforeLp + 2 && sys1.PutWrites == putsBeforeLp + 2,
-            $"Expected auto-HPD + loopback-active + PersistedPort=4 on first HDMI4 entry, got {sLpOn.State} lp={sLpOn.LoopbackActive} pp={sys1.PersistedPort} hpd={string.Join(",", sys1.HpdPulsedPorts)} get={sys1.GetWrites - getsBeforeLp}");
+            $"Expected auto-HPD (log=3 -> phys=0) + loopback-active + PersistedPort=4 on first HDMI4 entry, got {sLpOn.State} lp={sLpOn.LoopbackActive} pp={sys1.PersistedPort} hpd={string.Join(",", sys1.HpdPulsedPorts)} phys={string.Join(",", sys1.HpdPulsedPhysicalPorts)} get={sys1.GetWrites - getsBeforeLp}");
 
         // Staying on HDMI 4 must NOT re-pulse HPD!
-        var sLpStay = ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13.5));
+        var sLpStay = ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(15.2));
         Assert(sLpStay.LoopbackActive && sys1.HpdPulsedPorts.SequenceEqual(new[] { 3 }), "Subsequent ticks on HDMI 4 must NOT re-pulse HPD");
 
-        // Switch to HDMI 1 (source_type=13) -> fires ONE guarded HPD pulse on portIdx=0!
+        // Switch to HDMI 1 (source_type=13) -> settles 1.5s, then fires ONE guarded HPD pulse on logical 0 -> physical 3!
         sys1.SourceType = 13;
-        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13.6));
-        Assert(sys1.HpdPulsedPorts.SequenceEqual(new[] { 3, 0 }), "First entry to HDMI 1 must fire one-time HPD pulse");
+        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(15.5));
+        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(17.1));
+        Assert(sys1.HpdPulsedPorts.SequenceEqual(new[] { 3, 0 }) && sys1.HpdPulsedPhysicalPorts.SequenceEqual(new[] { 0, 3 }),
+            "First entry to HDMI 1 must fire one-time HPD pulse on physical port 3");
 
-        // Switch to HDMI 3 (source_type=15, earc_port_on_board=2) -> ring-0 returns -EACCES, NEVER pulses HPD, marked handled!
+        // Switch to HDMI 3 (source_type=15, logical 2 -> physical 1 == earc_port_on_board!) -> ring-0 returns -EACCES, NEVER pulses HPD, marked handled!
         sys1.SourceType = 15;
-        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13.7));
+        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(17.5));
+        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(19.1));
         int hpdReqAfterEarc1 = sys1.HpdRequestedPorts.Count;
-        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13.8));
+        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(21.0));
         Assert(sys1.HpdPulsedPorts.SequenceEqual(new[] { 3, 0 }) && sys1.HpdSkippedEarcPorts.SequenceEqual(new[] { 2 }) &&
                sys1.HpdRequestedPorts.Count == hpdReqAfterEarc1,
-            "eARC port (HDMI 3) must be dynamically excluded (-EACCES) without pulsing HPD or retrying every tick");
+            "eARC port (HDMI 3 -> phys 1) must be dynamically excluded (-EACCES) without pulsing HPD or retrying every tick");
 
         // Switch back to HDMI 4 (already refreshed -> 0 extra HPD pulses)
         sys1.SourceType = 16;
-        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13.9));
+        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(21.5));
+        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(23.5));
         Assert(sys1.HpdPulsedPorts.SequenceEqual(new[] { 3, 0 }), "Returning to already-refreshed HDMI 4 must NOT re-pulse HPD");
 
-        // Layer-0A mmpcmsink becomes active -> loopback MUST disengage immediately!
-        var sAppTakes = ctrl.Update(cfgOn, earcOut, activeMmpcm, "sw-mmpcmsink", t0.AddSeconds(14));
+        // Layer-0A mmpcmsink becomes active -> loopback MUST disengage IMMEDIATELY (0 ms, no 1.5s debounce)!
+        var sAppTakes = ctrl.Update(cfgOn, earcOut, activeMmpcm, "sw-mmpcmsink", t0.AddSeconds(24));
         Assert(sAppTakes.State == "armed-idle" && !sAppTakes.LoopbackActive && sys1.GetWrites == sys1.PutWrites, "mmpcmActive must disengage loopback immediately");
 
-        // Back to idle on HDMI 4 -> re-engages loopback, then standby (pm=4) -> MUST NOT touch MMIO while pmState != 1!
-        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(15));
+        // Back to idle on HDMI 4 -> settles 1.5s & re-engages loopback, then standby (pm=4) -> MUST NOT touch MMIO while pmState != 1!
+        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(25));
+        ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(26.6));
+        Assert(ctrl.Snapshot.LoopbackActive, "Loopback must re-engage after 1.5s settle when TV app returns to idle");
         int finitsBeforeStandby = sys1.FinitCalls;
         sys1.PmState = 4;
-        var sStandby = ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(16));
+        var sStandby = ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(27));
         Assert(sStandby.State == "standby-wait" && sys1.FinitCalls == finitsBeforeStandby,
             "Standby (pm!=1) must NOT invoke vab_lp MMIO while sdp-hdmi may be clock-gated");
 
         // Wake back up (pm=1, during wake-settle) -> safely disengages deferred loopback with get/put!
         sys1.PmState = 1;
-        var sWake = ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(17));
+        var sWake = ctrl.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(28));
         Assert(sWake.State == "standby-wait" && sWake.Reason == "wake-settle" && !sWake.LoopbackActive &&
                sys1.FinitCalls == finitsBeforeStandby + 1 && sys1.GetWrites == sys1.PutWrites,
             "Wake (pm=1) must safely disengage deferred loopback inside sdp-hdmi/get..put");
@@ -475,13 +532,15 @@ public static partial class TestRunner
             "try/finally MUST guarantee sdp-hdmi/put even when VIDIOC_S_CTRL throws");
         sys1.ThrowOnIoctl = false;
 
-        // Toggle OFF while on HDMI 4 -> full rollback (rmmod vab_edid + balanced EDID reload + HPD pulse on HDMI 4 + cleanup)
+        // Toggle OFF while on HDMI 4 -> flushes 'restoring' BEFORE RestoreAll + full rollback (rmmod vab_edid + balanced EDID reload + HPD pulse on HDMI 4 + cleanup)
         int hpdBeforeOff = sys1.Events.Count(ev => ev == "finit:vab_hpd");
-        var sOff = ctrl.Update(new DspConfig { Enabled = true, HdmiPassthrough = false }, earcOut, idleSinks, "idle", t0.AddSeconds(18));
+        string? preRestoreState = null;
+        var sOff = ctrl.Update(new DspConfig { Enabled = true, HdmiPassthrough = false }, earcOut, idleSinks, "idle", t0.AddSeconds(29),
+            onBeforeBlockingWork: ps => preRestoreState = $"{ps.State}:{ps.Reason}");
         int hpdAfterOff = sys1.Events.Count(ev => ev == "finit:vab_hpd");
-        Assert(sOff.State == "disabled" && !sOff.EdidHooked && !sOff.LoopbackActive && !sys1.IsModuleLoaded(KoHollower.ModNameEdid) &&
+        Assert(preRestoreState == "restoring:unloading-hdmi" && sOff.State == "disabled" && !sOff.EdidHooked && !sOff.LoopbackActive && !sys1.IsModuleLoaded(KoHollower.ModNameEdid) &&
                sys1.GetWrites == sys1.PutWrites && hpdAfterOff == hpdBeforeOff + 1,
-            "Toggle OFF must cleanly rmmod vab_edid, fire HPD on active HDMI port, and keep get/put balanced");
+            $"Toggle OFF must flush restoring:unloading-hdmi, cleanly rmmod vab_edid, fire HPD on active HDMI port, and keep get/put balanced (pre={preRestoreState})");
 
         // E3: Fail-closed on One Connect / missing loopback symbol -> 0 FinitModule calls!
         var sysOc = new MockHdmiSysOps { Plan = new HdmiDiscoveryPlan { Ok = false, FailClosedReason = "one-connect-unsupported" } };
@@ -496,13 +555,14 @@ public static partial class TestRunner
         var cfgNoEdid = new DspConfig { Enabled = true, HdmiPassthrough = true, HdmiPassthroughEdid = false };
         ctrlErr.Update(cfgNoEdid, earcOut, idleSinks, "idle", t0);
         sysErr.ForceFinitErrno = 16; // EBUSY (earc-sm-halted)
-        var sBusy1 = ctrlErr.Update(cfgNoEdid, earcOut, idleSinks, "idle", t0.AddSeconds(11));
+        ctrlErr.Update(cfgNoEdid, earcOut, idleSinks, "idle", t0.AddSeconds(11)); // starts 1.5s settle
+        var sBusy1 = ctrlErr.Update(cfgNoEdid, earcOut, idleSinks, "idle", t0.AddSeconds(12.6));
         int finitsAfterBusy1 = sysErr.FinitCalls;
-        var sBusy2 = ctrlErr.Update(cfgNoEdid, earcOut, idleSinks, "idle", t0.AddSeconds(12)); // within 5s cooldown
+        var sBusy2 = ctrlErr.Update(cfgNoEdid, earcOut, idleSinks, "idle", t0.AddSeconds(13.6)); // within 5s cooldown
         Assert(sBusy1.State == "armed-idle" && sBusy1.Reason == "earc-sm-halted" && sysErr.FinitCalls == finitsAfterBusy1 && sBusy2.Reason == "earc-sm-halted",
             $"Transient EBUSY must surface reason and respect 5s cooldown, got {sBusy1.State}/{sBusy1.Reason}");
         sysErr.ForceFinitErrno = 1; // EPERM (permanent)
-        var sPerm = ctrlErr.Update(cfgNoEdid, earcOut, idleSinks, "idle", t0.AddSeconds(17)); // after 5s cooldown
+        var sPerm = ctrlErr.Update(cfgNoEdid, earcOut, idleSinks, "idle", t0.AddSeconds(18.6)); // after 5s cooldown
         Assert(sPerm.State == "preflight-blocked" && sPerm.FailClosedReason == "lp-perm-denied",
             $"Permanent EPERM on vab_lp must fail-closed, got {sPerm.State}/{sPerm.FailClosedReason}");
 
@@ -529,7 +589,8 @@ public static partial class TestRunner
         ctrlHpdFatal.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(11)); // EDID hooked on TV app
         sysHpdFatal.SourceType = 16;
         sysHpdFatal.ForceHpdErrno = 22; // EINVAL -> hpd-guard-mismatch
-        var sHpdEinval = ctrlHpdFatal.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12));
+        ctrlHpdFatal.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12)); // starts 1.5s settle
+        var sHpdEinval = ctrlHpdFatal.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13.6));
         Assert(sHpdEinval.State == "preflight-blocked" && sHpdEinval.FailClosedReason == "hpd-guard-mismatch",
             $"Fatal EINVAL on vab_hpd must fail-closed, got {sHpdEinval.State}/{sHpdEinval.FailClosedReason}");
 
@@ -539,28 +600,42 @@ public static partial class TestRunner
         ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(11));
         sysHpdTrans.SourceType = 16;
         sysHpdTrans.ForceHpdErrno = 5; // transient EIO
-        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12));   // attempt 1
-        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12.5)); // inside 5s cooldown -> 0 calls
+        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12));   // starts 1.5s settle
+        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13.6)); // attempt 1
+        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(14.1)); // inside 5s cooldown -> 0 calls
         Assert(sysHpdTrans.Events.Count(ev => ev == "finit:vab_hpd") == 1, "Transient vab_hpd EIO must respect 5s cooldown");
-        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(18));   // attempt 2
-        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(24));   // attempt 3 -> caps & marks handled
-        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(40));   // no 4th attempt!
+        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(19.6)); // attempt 2
+        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(25.6)); // attempt 3 -> caps & marks handled
+        ctrlHpdTrans.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(41.6)); // no 4th attempt!
         Assert(sysHpdTrans.Events.Count(ev => ev == "finit:vab_hpd") == 3,
             $"Transient vab_hpd EIO must cap retries at 3, got {sysHpdTrans.Events.Count(ev => ev == "finit:vab_hpd")}");
 
-        // E8: KoHollower.BuildHpdModule MUST refuse to emit unguarded vab_hpd without HasEarcPortGuard
+        // E8: KoHollower.BuildHpdModule MUST refuse to emit unguarded vab_hpd without HasEarcPortGuard OR HasUtilGetInputPort
         bool hpdUnguardedThrew = false;
         try
         {
             var noGuardPlan = new HdmiDiscoveryPlan
             {
                 Ok = true, Vermagic = mockSys.Plan.Vermagic, ThisModuleSize = 0x200, ThisModuleNameOffset = 0x0c,
-                ThisModuleInitOffset = 0xd8, ThisModuleExitOffset = 0x1d8, HasHpdToggleSym = true, HasEarcPortGuard = false
+                ThisModuleInitOffset = 0xd8, ThisModuleExitOffset = 0x1d8, HasHpdToggleSym = true, HasEarcPortGuard = false, HasUtilGetInputPort = true
             };
             KoHollower.BuildHpdModule(noGuardPlan, 0, 1500);
         }
         catch (InvalidOperationException) { hpdUnguardedThrew = true; }
         Assert(hpdUnguardedThrew, "KoHollower.BuildHpdModule must refuse to emit unguarded HPD module without HasEarcPortGuard");
+
+        bool hpdNoUtilThrew = false;
+        try
+        {
+            var noUtilPlan = new HdmiDiscoveryPlan
+            {
+                Ok = true, Vermagic = mockSys.Plan.Vermagic, ThisModuleSize = 0x200, ThisModuleNameOffset = 0x0c,
+                ThisModuleInitOffset = 0xd8, ThisModuleExitOffset = 0x1d8, HasHpdToggleSym = true, HasEarcPortGuard = true, HasUtilGetInputPort = false
+            };
+            KoHollower.BuildHpdModule(noUtilPlan, 0, 1500);
+        }
+        catch (InvalidOperationException) { hpdNoUtilThrew = true; }
+        Assert(hpdNoUtilThrew, "KoHollower.BuildHpdModule must refuse to emit HPD module without Util_GetInputPort physical port mapper");
 
         // E6: Re-enabling HdmiPassthrough after disable MUST reset _hpdRefreshedPorts so HDMI 4 pulses once again
         var sysRe = new MockHdmiSysOps { PmState = 1, SourceType = -1 };
@@ -568,14 +643,16 @@ public static partial class TestRunner
         ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0);
         ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(11)); // EDID hooked on TV app
         sysRe.SourceType = 16; // HDMI 4
-        ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12)); // pulses HDMI 4 (#1)
+        ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12));   // settle start
+        ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13.6)); // pulses HDMI 4 (#1)
         Assert(sysRe.HpdPulsedPorts.Count == 1 && sysRe.HpdPulsedPorts[0] == 3, "First enable+entry pulses HDMI 4 once");
         sysRe.SourceType = -1;
-        ctrlRe.Update(new DspConfig { Enabled = true, HdmiPassthrough = false }, earcOut, idleSinks, "idle", t0.AddSeconds(13)); // disable -> clears _hpdRefreshedPorts
-        ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(14));
-        ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(25)); // re-armed on TV app
+        ctrlRe.Update(new DspConfig { Enabled = true, HdmiPassthrough = false }, earcOut, idleSinks, "idle", t0.AddSeconds(14)); // disable -> clears _hpdRefreshedPorts
+        ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(15));
+        ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(26)); // re-armed on TV app
         sysRe.SourceType = 16;
-        ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(26)); // pulses HDMI 4 again (#2)
+        ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(27));   // settle start
+        ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(28.6)); // pulses HDMI 4 again (#2)
         Assert(sysRe.HpdPulsedPorts.Count == 2 && sysRe.HpdPulsedPorts[1] == 3, "Re-enable after disable must reset _hpdRefreshedPorts");
 
         // E9 [CM2]: Deadline-driven GetNextWaitMs & deferred GetSourceType() when pm!=1 / wake-settle / non-eARC
@@ -656,10 +733,11 @@ public static partial class TestRunner
             Assert(iAcq >= 0 && iAcq < iIns && iIns < iIoc && iIoc < iHpd && iHpd < iPut && iPut < iRel,
                 $"Lock ordering invalid: {string.Join(" -> ", sysLk.Events)}");
 
-            // Standalone HPD pulse on switching to HDMI 2 acquires & releases lock cleanly
+            // Standalone HPD pulse on switching to HDMI 2 acquires & releases lock cleanly (after 1.5s settle)
             sysLk.Events.Clear();
             sysLk.SourceType = 14; // HDMI 2
             ctrlLk.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12));
+            ctrlLk.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13.6));
             Assert(sysLk.MaxEdidLockDepth == 1 && sysLk.EdidLockDepth == 0 &&
                    sysLk.Events.IndexOf("edid-lock:acquire") < sysLk.Events.IndexOf("finit:vab_hpd") &&
                    sysLk.Events.IndexOf("finit:vab_hpd") < sysLk.Events.LastIndexOf("edid-lock:release"),
@@ -711,6 +789,111 @@ public static partial class TestRunner
             // RestoreAll still completes even if peer holds lock past RestoreTimeoutMs (never hangs teardown!)
             Assert(ctrlCont.RestoreAll() && !sysCont.LoadedModules.Contains(KoHollower.ModNameEdid) && sysCont.EdidLockTimeoutsRequested.Last() == CrossShardLock.RestoreTimeoutMs,
                 "RestoreAll must still unload vab_edid cleanly on lock timeout without exceeding RestoreTimeoutMs");
+        }
+
+        // E11 (Issue #2 Regressions #1-#4): Home Screen loopback release, wake/CEC hysteresis,
+        // transient dip debounce, rmmod EAGAIN/EBUSY retry, VerifyStock FailReason, and EDID ALLM/VRR/HF-VSDB preservation!
+        {
+            // 11a. OutputDetector.Parse + IsHdmiMainOutSource enum/numeric detection
+            var pHdmi = OutputDetector.Parse("SPK|value = 2\nEARC|  : values=on\nSRC|  ; Item #2 'HDMI DEC0'; Item #12 'None';  : values=2;");
+            var pHome = OutputDetector.Parse("SPK|value = 2\nEARC|  : values=on\nSRC|  ; Item #2 'HDMI DEC0'; Item #12 'None';  : values=12;");
+            var pMm   = OutputDetector.Parse("SPK|value = 2\nEARC|  : values=on\nSRC|  ; Item #10 'MULTIMEDIA DEC0';  : values=10;");
+            var pUnk  = OutputDetector.Parse("SPK|value = 2\nEARC|  : values=on\n");
+            Assert(pHdmi.MainOutSource == 2 && pHdmi.MainOutSourceName == "HDMI DEC0" && pHdmi.HasMainOutSourceTelemetry && pHdmi.IsHdmiMainOutSource,
+                $"HDMI DEC0 must parse as IsHdmiMainOutSource=true (got {pHdmi.MainOutSource}/{pHdmi.MainOutSourceName})");
+            Assert(pHome.MainOutSource == 12 && pHome.MainOutSourceName == "None" && pHome.HasMainOutSourceTelemetry && !pHome.IsHdmiMainOutSource,
+                $"Home Screen None must parse as IsHdmiMainOutSource=false (got {pHome.MainOutSource}/{pHome.MainOutSourceName})");
+            Assert(pMm.MainOutSource == 10 && pMm.MainOutSourceName == "MULTIMEDIA DEC0" && !pMm.IsHdmiMainOutSource,
+                $"MULTIMEDIA DEC0 must parse as IsHdmiMainOutSource=false (got {pMm.MainOutSource}/{pMm.MainOutSourceName})");
+            Assert(!pUnk.HasMainOutSourceTelemetry, "Missing SRC must leave HasMainOutSourceTelemetry=false");
+
+            // 11b. Home Screen with sticky source_type=16 (HDMI 4) + MainOutSource=None / MULTIMEDIA DEC0:
+            //      MUST NOT engage loopback, MUST NOT pulse HPD on Home Screen, and MUST release loopback when returning Home!
+            var sysHome = new MockHdmiSysOps { PmState = 1, SourceType = 16 }; // sticky HDMI 4 on S90C Home Screen!
+            var ctrlHome = new HdmiPassthroughController(sysHome);
+            ctrlHome.Update(cfgOn, earcHomeOut, idleSinks, "idle", t0);
+            var sHomeArmed = ctrlHome.Update(cfgOn, earcHomeOut, idleSinks, "idle", t0.AddSeconds(11));
+            Assert(sHomeArmed.State == "armed-idle" && sHomeArmed.Reason == "home-or-non-hdmi" && sHomeArmed.EdidHooked &&
+                   !sHomeArmed.LoopbackActive && sHomeArmed.ActivePort == null &&
+                   !sysHome.Events.Contains("finit:vab_lp") && !sysHome.Events.Contains("finit:vab_hpd"),
+                $"Home Screen (sticky src=16, mainOut=None) must install EDID without loopback or HPD pulse, got {sHomeArmed.State}/{sHomeArmed.Reason} ev={string.Join(",", sysHome.Events)}");
+            Assert(!ctrlHome.GetNextWaitMs(t0.AddSeconds(11)).HasValue, "Steady Home Screen must have 0 pending wakeup timers");
+
+            // Staying on Home Screen (even if MainOutSource flips to MULTIMEDIA DEC0 preview) never engages loopback or HPD
+            var sHomeMm = ctrlHome.Update(cfgOn, earcMmOut, idleSinks, "idle", t0.AddSeconds(15));
+            Assert(sHomeMm.State == "armed-idle" && sHomeMm.Reason == "home-or-non-hdmi" && !sHomeMm.LoopbackActive &&
+                   !sysHome.Events.Contains("finit:vab_lp") && !sysHome.Events.Contains("finit:vab_hpd"),
+                "Home Screen MULTIMEDIA DEC0 must never engage loopback or pulse HPD");
+
+            // User wakes Apple TV / powers on PS5 Pro -> S90C switches MainOutSource to HDMI DEC0:
+            // Must settle for 1.5 s first (zero churn during CEC auto-switch!), then fire 1 HPD pulse on phys port 0 + engage loopback!
+            var sWake0 = ctrlHome.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(20));
+            var sWake1 = ctrlHome.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(21.4));
+            Assert(sWake0.Reason == "hdmi-settling" && sWake1.Reason == "hdmi-settling" && !sWake1.LoopbackActive &&
+                   !sysHome.Events.Contains("finit:vab_lp") && !sysHome.Events.Contains("finit:vab_hpd"),
+                "HDMI viewing < 1.5s must settle without engaging vab_lp or pulsing HPD");
+            var sWake2 = ctrlHome.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(21.6));
+            Assert(sWake2.State == "loopback-active" && sWake2.LoopbackActive && sWake2.ActivePort == 4 &&
+                   sysHome.HpdPulsedPhysicalPorts.SequenceEqual(new[] { 0 }),
+                $"After 1.5s stable HDMI DEC0, must pulse physical port 0 and engage loopback, got {sWake2.State}/{sWake2.Reason}");
+
+            // Transient 0.8s dip (MainOutSource=None or eARC flicker to "hdmi") MUST NOT disengage loopback (prevents FancyLED / eARC flicker!)
+            int lpCountBeforeDip = sysHome.Events.Count(ev => ev == "finit:vab_lp");
+            ctrlHome.Update(cfgOn, earcHomeOut, idleSinks, "idle", t0.AddSeconds(25));
+            ctrlHome.Update(cfgOn, earcHomeOut, idleSinks, "idle", t0.AddSeconds(25.8));
+            ctrlHome.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(26.0));
+            ctrlHome.Update(cfgOn, earcDipOut, idleSinks, "idle", t0.AddSeconds(27.0));
+            ctrlHome.Update(cfgOn, earcDipOut, idleSinks, "idle", t0.AddSeconds(27.8));
+            var sAfterDip = ctrlHome.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(28.0));
+            Assert(sAfterDip.LoopbackActive && sysHome.Events.Count(ev => ev == "finit:vab_lp") == lpCountBeforeDip,
+                "Transient <1.5s MainOutSource/eARC dip must NOT toggle vab_lp");
+
+            // Sustained return to S90C Home Screen (MainOutSource=None >= 1.5s, sticky SourceType=16!) -> MUST release loopback cleanly!
+            var sBack0 = ctrlHome.Update(cfgOn, earcHomeOut, idleSinks, "idle", t0.AddSeconds(30.0));
+            Assert(sBack0.LoopbackActive && ctrlHome.GetNextWaitMs(t0.AddSeconds(30.0)) == 1500, "Home Screen release must schedule 1.5s debounce");
+            var sBack1 = ctrlHome.Update(cfgOn, earcHomeOut, idleSinks, "idle", t0.AddSeconds(31.6));
+            Assert(sBack1.State == "armed-idle" && sBack1.Reason == "home-or-non-hdmi" && !sBack1.LoopbackActive && sBack1.ActivePort == null &&
+                   sysHome.Events.Count(ev => ev == "finit:vab_lp") == lpCountBeforeDip + 1 && sysHome.GetWrites == sysHome.PutWrites,
+                $"Sustained Home Screen must release loopback even with sticky source_type=16, got {sBack1.State}/{sBack1.Reason} lp={sBack1.LoopbackActive}");
+
+            // 11c. DeleteEdidModuleWithRetry recovers cleanly from transient EAGAIN (11) / EBUSY (16)
+            var sysRetry = new MockHdmiSysOps { FailRmmodTransientCount = 2, ForceRmmodErrno = 11 };
+            sysRetry.LoadedModules.Add(KoHollower.ModNameEdid);
+            Assert(HdmiPassthroughController.DeleteEdidModuleWithRetry(sysRetry, out int rmErr) &&
+                   !sysRetry.IsModuleLoaded(KoHollower.ModNameEdid) && sysRetry.DeleteCalls == 3 && sysRetry.SleepMsLog.Count == 2,
+                $"DeleteEdidModuleWithRetry must recover from 2 transient EAGAINs (calls={sysRetry.DeleteCalls}, sleeps={sysRetry.SleepMsLog.Count}, err={rmErr})");
+
+            // 11d. VerifyStockReport FailReason classification
+            Assert(Program.ClassifyVerifyFailReason(true, true, false) == "", "All stock must yield empty FailReason");
+            Assert(Program.ClassifyVerifyFailReason(true, false, false) == "muse-rxp-patched", "Active Layer 0A + stock EDID -> muse-rxp-patched");
+            Assert(Program.ClassifyVerifyFailReason(true, true, true) == "hdmi-edid-hook-loaded", "Loaded vab_edid -> hdmi-edid-hook-loaded");
+            Assert(Program.ClassifyVerifyFailReason(false, false, true) == "firmware-disk-mismatch,hdmi-edid-hook-loaded,muse-rxp-patched", "Multiple failures must be joined");
+
+            // 11e. EDID Block 1 preservation of HDMI Forum VSDB (ALLM=1, VRR 48..144, FRL), HDMI 1.4 VSDB (CEC PA 40 00, CNC Game=1), and AMD FreeSync VSDB
+            byte[] hfVsdb = Compat.FromHexString("6DD85DC40178806B423090D13405"); // tag 3, len 13 (14 B total), OUI D8 5D C4, ALLM=1 (0x42 bit1), VRR 48..144
+            byte[] amdVsdb = Compat.FromHexString("6D1A0000020B3090000400000000"); // tag 3, len 13 (14 B total), OUI 1A 00 00
+            byte[] padAllm = new byte[54]; // 4 + 16(adb) + 15(vsdb14) + 14(hfVsdb) + 14(amdVsdb) + 54 = 117 (10 free pad bytes)
+            padAllm[0] = (byte)((2 << 5) | 30); // 31 B
+            padAllm[31] = (byte)((2 << 5) | 22); // 23 B
+            byte[] dbcAllm = new byte[adb15.Length + vsdb14.Length + hfVsdb.Length + amdVsdb.Length + padAllm.Length];
+            int offAllm = 0;
+            Array.Copy(adb15, 0, dbcAllm, offAllm, adb15.Length); offAllm += adb15.Length;
+            Array.Copy(vsdb14, 0, dbcAllm, offAllm, vsdb14.Length); offAllm += vsdb14.Length;
+            Array.Copy(hfVsdb, 0, dbcAllm, offAllm, hfVsdb.Length); offAllm += hfVsdb.Length;
+            Array.Copy(amdVsdb, 0, dbcAllm, offAllm, amdVsdb.Length); offAllm += amdVsdb.Length;
+            Array.Copy(padAllm, 0, dbcAllm, offAllm, padAllm.Length);
+            byte[] edidAllm = BuildSyntheticEdid(0x7340, dbcAllm, Array.Empty<byte>());
+            var rAllm = CtaEdidRewriter.RewriteBlock1InPlace(edidAllm);
+            byte[] b1Out = edidAllm.Skip(128).Take(128).ToArray();
+            bool HasSubseq(byte[] hay, byte[] needle)
+            {
+                for (int i = 0; i <= hay.Length - needle.Length; i++)
+                    if (hay.AsSpan(i, needle.Length).SequenceEqual(needle)) return true;
+                return false;
+            }
+            Assert(rAllm.Modified && rAllm.Valid && rAllm.PathUsed == "lossless-2.1" &&
+                   HasSubseq(b1Out, hfVsdb) && HasSubseq(b1Out, vsdb14) && HasSubseq(b1Out, amdVsdb),
+                "EDID Block 1 rewrite MUST preserve HDMI Forum VSDB (ALLM/VRR), HDMI 1.4 VSDB (CEC PA/CNC Game), and AMD FreeSync VSDB bit-for-bit!");
         }
 
         // F. Multi-SoC HdmiKernelDiscovery verification (PontusM, RheaL, RheaM + fail-closed mismatches)
@@ -896,25 +1079,29 @@ public static partial class TestRunner
             new() { ("init_module", 0, 4, true, 1), ("cleanup_module", 0, 4, true, 1) },
             new(), includeThisModule: true);
 
-        // Minimal synthetic tztv_hdmi_switch_api.ko with WriteEDID calling tztv_hdmi_soc_switch_set_edid
+        // Minimal synthetic tztv_hdmi_switch_api.ko with WriteEDID calling Util_GetInputPort + tztv_hdmi_soc_switch_set_edid
         var apiWords = new uint[]
         {
             0xE12FFF1Eu, // 0x00: tztv_hdmi_switch_get_audio_cap
             // 0x04..0x48: WriteEDID (size 0x44)
             0xE92D41F0u, // 0x04: push {r4..r8, lr}
-            0xE1A08000u, // 0x08: mov r8, r0
-            0xE1A07001u, // 0x0c: mov r7, r1
-            0xE1A04002u, // 0x10: mov r4, r2
-            0xE1A02004u, // 0x14: mov r2, r4  <- hook site!
-            0xE1A01007u, // 0x18: mov r1, r7
-            0xE1A00008u, // 0x1c: mov r0, r8
-            0xEBFFFFFEu, // 0x20: bl tztv_hdmi_soc_switch_set_edid
-            0xE8BD81F0u, // 0x24: pop {r4..r8, pc}
-            0,0,0,0,0,0,0,0
+            0xEBFFFFFEu, // 0x08: bl Util_GetInputPort
+            0xE1A08000u, // 0x0c: mov r8, r0
+            0xE1A07001u, // 0x10: mov r7, r1
+            0xE1A04002u, // 0x14: mov r4, r2
+            0xE1A02004u, // 0x18: mov r2, r4  <- hook site!
+            0xE1A01007u, // 0x1c: mov r1, r7
+            0xE1A00008u, // 0x20: mov r0, r8
+            0xEBFFFFFEu, // 0x24: bl tztv_hdmi_soc_switch_set_edid
+            0xE8BD81F0u, // 0x28: pop {r4..r8, pc}
+            0,0,0,0,0,0,0,
+            // 0x48..0x50: Util_GetInputPort (size 0x08)
+            0xE1A0C00Du, // 0x48: mov ip, sp
+            0xE12FFF1Eu  // 0x4c: bx lr
         };
         var api = BuildSyntheticKo("tztv_hdmi_switch_api", vm, apiWords,
-            new() { ("tztv_hdmi_switch_get_audio_cap", 0, 4, true, 1), ("WriteEDID", 4, 0x44, false, 1) },
-            new() { (0x20u, KoElfImage.R_ARM_CALL, "tztv_hdmi_soc_switch_set_edid") },
+            new() { ("tztv_hdmi_switch_get_audio_cap", 0, 4, true, 1), ("WriteEDID", 4, 0x44, false, 1), ("Util_GetInputPort", 0x48, 8, false, 1) },
+            new() { (0x08u, KoElfImage.R_ARM_CALL, "Util_GetInputPort"), (0x24u, KoElfImage.R_ARM_CALL, "tztv_hdmi_soc_switch_set_edid") },
             exportedSyms: new[] { "tztv_hdmi_switch_get_audio_cap" });
 
         // 1. RheaL synthetic sdp_hdmi.ko: 0 hops (gsthrx_handle_p = struct sdp_hdmi*), non-zero .LANCHOR0+0x4,
@@ -1000,6 +1187,8 @@ public static partial class TestRunner
 
         var rhealPlan = DiscoverFromImages(cmac, rhealSdp, api);
         Assert(rhealPlan.Ok, $"RheaL discovery failed: {rhealPlan.FailClosedReason}");
+        Assert(rhealPlan.HasUtilGetInputPort && rhealPlan.UtilGetInputPortOff == 0x48 && rhealPlan.ExpectedUtilGetInputPortInsn == 0xE1A0C00Du,
+            $"Util_GetInputPort discovery mismatch: has={rhealPlan.HasUtilGetInputPort} off=0x{rhealPlan.UtilGetInputPortOff:x} insn=0x{rhealPlan.ExpectedUtilGetInputPortInsn:x8}");
         Assert(rhealPlan.SocTopology == "rheal-direct" && rhealPlan.LoopbackHops.Length == 0 && rhealPlan.CtxHopCount == 0 &&
                rhealPlan.AnchorFieldOffset == 4 && rhealPlan.EarcLoopbackFlagTotalOff == 0x520 &&
                rhealPlan.HrxEarcStateTotalOff == 0x428 && rhealPlan.HasEarcPortGuard && rhealPlan.HrxEarcPortTotalOff == 0x420 &&
@@ -1204,7 +1393,7 @@ public static partial class TestRunner
         // 7. [H2]/[H6] Non-blocking progress flush, isStopping abort, RAM-only plan cache in --restore-only,
         //    missing SleepMs(600) fix in RestoreFromDiskStateIfNeeded & zero-alloc ReferenceEquals steady-state snapshots
         {
-            var earcOut = new AudioOutputState(true, 2, true, false, false, false, false, true, "MCH PCM", "off", 10);
+            var earcOut = new AudioOutputState(true, 2, true, false, false, false, false, true, "MCH PCM", "off", 2, MainOutSourceName: "HDMI DEC0");
             var idleSinks = new MuseSinkSnapshot(false, false);
             var cfgOff = new DspConfig { Enabled = true, HdmiPassthrough = false, HdmiPassthroughEdid = true };
             var cfgOn  = new DspConfig { Enabled = true, HdmiPassthrough = true,  HdmiPassthroughEdid = true };
@@ -1240,12 +1429,15 @@ public static partial class TestRunner
             Assert(ReferenceEquals(sWake1, sWake2), "[H6] steady standby-wait must reuse existing snapshot reference");
 
             progressEvents.Clear();
-            var sActive1 = ctrlH2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12),
+            var sArm1 = ctrlH2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12),
                 onBeforeBlockingWork: ps => progressEvents.Add($"{ps.State}:{ps.Reason}|edid={sysH2.LoadedModules.Contains(KoHollower.ModNameEdid)}"));
             Assert(progressEvents.Count == 1 && progressEvents[0] == "starting:arming-edid|edid=False",
                 $"[H2] onBeforeBlockingWork must fire BEFORE InstallEdidHook: {string.Join(",", progressEvents)}");
+            Assert(sArm1.State == "armed-idle" && sArm1.Reason == "hdmi-settling" && sArm1.EdidHooked,
+                $"expected armed-idle/hdmi-settling after EDID install, got {sArm1.State}/{sArm1.Reason}");
+            var sActive1 = ctrlH2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13.6));
             Assert(sActive1.State == "loopback-active" && sActive1.Reason == "hdmi4", $"expected loopback-active/hdmi4, got {sActive1.State}/{sActive1.Reason}");
-            var sActive2 = ctrlH2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(14));
+            var sActive2 = ctrlH2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(15));
             Assert(ReferenceEquals(sActive1, sActive2), "[H6] steady loopback-active must reuse existing snapshot reference");
 
             // 7d. [H2] RestoreFromDiskStateIfNeeded uses persisted plan (0 RunDiscovery calls!) AND sleeps 600 ms between DATA_RELOAD and vab_hpd
@@ -1317,7 +1509,7 @@ public static partial class TestRunner
                    Program.ResolveDisabledWatchState(hdmiPassthrough: false) == "bypassed-stock",
                 "Disabled watch state must distinguish hdmi-only vs bypassed-stock");
 
-            var earcOut = new AudioOutputState(true, 2, true, false, false, false, false, true, "MCH PCM", "off", 10);
+            var earcOut = new AudioOutputState(true, 2, true, false, false, false, false, true, "MCH PCM", "off", 2, MainOutSourceName: "HDMI DEC0");
             var tvSpkOut = new AudioOutputState(true, 0, false, false, false, false, false, false);
             var idleSinks = new MuseSinkSnapshot(false, false);
             var cfgHdmiOnly = new DspConfig { Enabled = false, HdmiPassthrough = true, HdmiPassthroughEdid = true };
@@ -1337,7 +1529,8 @@ public static partial class TestRunner
             Assert(s0.Enabled && s0.State == "standby-wait" && s0.Reason == "wake-settle" && sysOnly.DiscoveryCalls == 1,
                 $"Enabled=false + HdmiPassthrough=true must enter wake-settle (got {s0.State}/{s0.Reason})");
 
-            var s1 = ctrlOnly.Update(cfgHdmiOnly, earcOut, idleSinks, "idle", t0.AddSeconds(12));
+            ctrlOnly.Update(cfgHdmiOnly, earcOut, idleSinks, "idle", t0.AddSeconds(12)); // installs EDID & starts 1.5s settle
+            var s1 = ctrlOnly.Update(cfgHdmiOnly, earcOut, idleSinks, "idle", t0.AddSeconds(13.6));
             Assert(s1.Enabled && s1.State == "loopback-active" && s1.EdidHooked && s1.LoopbackActive && s1.ActivePort == 4 &&
                    sysOnly.IsModuleLoaded(KoHollower.ModNameEdid) && sysOnly.EdidLockAcquires >= 1 &&
                    sysOnly.EdidLockAcquires == sysOnly.EdidLockReleases && sysOnly.GetWrites == sysOnly.PutWrites,

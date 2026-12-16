@@ -26,6 +26,9 @@ internal sealed class HdmiDiscoveryPlan
     public uint WriteEdidExpectedInsn { get; set; }  // e.g. 0xE1A02004 (mov r2, r4)
     public int EdidPtrReg { get; set; }              // e.g. 7 (r7)
     public int EdidBlockCountReg { get; set; } = -1; // e.g. 4 (r4)
+    public bool HasUtilGetInputPort { get; set; }    // Util_GetInputPort(logicalPort) -> physical SoC port
+    public uint UtilGetInputPortOff { get; set; }
+    public uint ExpectedUtilGetInputPortInsn { get; set; }
     public uint HrxIsOclOffset { get; set; }         // hrx->str_platform_type.is_ocl (e.g. 0xa on PontusM)
     public bool HasIsOclGuard { get; set; }
 
@@ -64,6 +67,7 @@ internal static class HdmiKernelDiscovery
     private static readonly byte[] SymApiAnchorExport   = Encoding.ASCII.GetBytes("__ksymtab_tztv_hdmi_switch_get_audio_cap");
     private static readonly byte[] SymApiAnchor         = Encoding.ASCII.GetBytes("tztv_hdmi_switch_get_audio_cap");
     private static readonly byte[] SymWriteEdid         = Encoding.ASCII.GetBytes("WriteEDID");
+    private static readonly byte[] SymUtilGetInputPort  = Encoding.ASCII.GetBytes("Util_GetInputPort");
     private static readonly byte[] SymHdmiSwitchOps     = Encoding.ASCII.GetBytes("hdmi_switch_ops");
     private static readonly byte[] SymSocSetEdid        = Encoding.ASCII.GetBytes("tztv_hdmi_soc_switch_set_edid");
     private static readonly byte[] SymExtWriteEdid      = Encoding.ASCII.GetBytes("ext_switch_WriteEdid");
@@ -398,6 +402,8 @@ internal static class HdmiKernelDiscovery
             bool hasApiAnchorExport = false;
             SymSpan? apiAnchorSym = null;
             var writeEdidSyms = new List<SymSpan>(4);
+            var utilPortSyms = new List<SymSpan>(2);
+            var utilPortSymIds = new HashSet<int>();
             SymSpan? switchOpsSym = null;
             var socSetEdidSymIds = new HashSet<int>();
             var extWriteEdidSymIds = new HashSet<int>();
@@ -415,6 +421,11 @@ internal static class HdmiKernelDiscovery
                         apiAnchorSym = new SymSpan(idx, val, sz);
                     else if (sz >= 0x40 && nameBytes.SequenceEqual(SymWriteEdid))
                         writeEdidSyms.Add(new SymSpan(idx, val, sz));
+                    else if (sz >= 8 && nameBytes.SequenceEqual(SymUtilGetInputPort))
+                    {
+                        utilPortSyms.Add(new SymSpan(idx, val, sz));
+                        utilPortSymIds.Add(idx);
+                    }
                 }
                 else if (apiDataIdx >= 0 && shndx == apiDataIdx && sz > 0 && switchOpsSym == null && nameBytes.SequenceEqual(SymHdmiSwitchOps))
                 {
@@ -457,7 +468,12 @@ internal static class HdmiKernelDiscovery
             var candHasSoc = new bool[writeEdidSyms.Count];
             var candHasExt = new bool[writeEdidSyms.Count];
             var candFirstSocOff = new uint[writeEdidSyms.Count];
-            for (int i = 0; i < candFirstSocOff.Length; i++) candFirstSocOff[i] = uint.MaxValue;
+            var candUtilSymId = new int[writeEdidSyms.Count];
+            for (int i = 0; i < candFirstSocOff.Length; i++)
+            {
+                candFirstSocOff[i] = uint.MaxValue;
+                candUtilSymId[i] = -1;
+            }
 
             api.ScanRelocations(apiTextIdx, (rOff, symIdx, relType) =>
             {
@@ -476,6 +492,8 @@ internal static class HdmiKernelDiscovery
                         }
                         if (extWriteEdidSymIds.Contains(symIdx))
                             candHasExt[i] = true;
+                        if (candUtilSymId[i] < 0 && utilPortSymIds.Contains(symIdx))
+                            candUtilSymId[i] = symIdx;
                     }
                 }
             });
@@ -522,6 +540,33 @@ internal static class HdmiKernelDiscovery
             plan.WriteEdidExpectedInsn = hookInsn;
             plan.EdidPtrReg = edidPtrReg;
             plan.EdidBlockCountReg = edidBlockCountReg;
+
+            // Discover Util_GetInputPort(logicalPort) -> physical SoC port mapper for vab_hpd.ko.
+            // Prefer the exact symbol called by WriteEDID; fall back to unique Util_GetInputPort in .text.
+            SymSpan? chosenUtil = null;
+            if (candUtilSymId[chosenIdx] >= 0)
+            {
+                for (int i = 0; i < utilPortSyms.Count; i++)
+                {
+                    if (utilPortSyms[i].Index == candUtilSymId[chosenIdx]) { chosenUtil = utilPortSyms[i]; break; }
+                }
+            }
+            if (chosenUtil == null && utilPortSyms.Count == 1)
+                chosenUtil = utilPortSyms[0];
+            if (chosenUtil != null && (long)chosenUtil.Value.Value + 4 <= apiTextSec.Size)
+            {
+                byte[] utilWord = api.ReadSlice(apiTextSec, chosenUtil.Value.Value, 4);
+                if (utilWord.Length == 4)
+                {
+                    uint utilInsn = BinaryPrimitives.ReadUInt32LittleEndian(utilWord);
+                    if (utilInsn != 0)
+                    {
+                        plan.HasUtilGetInputPort = true;
+                        plan.UtilGetInputPortOff = chosenUtil.Value.Value;
+                        plan.ExpectedUtilGetInputPortInsn = utilInsn;
+                    }
+                }
+            }
         }
 
         plan.FirmwareKey = BuildFirmwareKey(plan.Vermagic, plan.SdpHdmiSha256, plan.SwitchApiSha256);

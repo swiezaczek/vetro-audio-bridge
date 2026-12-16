@@ -471,12 +471,16 @@ internal static class KoHollower
             includeExit: false);
     }
 
-    // Build one-shot vab_hpd.ko(port 0..3, pulseMs 100..5000); returns -ENOENT (-2) on success, -EACCES (-13) if port == earc_port_on_board
+    // Build one-shot vab_hpd.ko(logical portIndex 0..3, pulseMs 100..5000).
+    // Maps logical portIndex -> physical SoC port via Util_GetInputPort(portIndex) in tztv_hdmi_switch_api.ko
+    // before comparing against physical earc_tx_info.earc_port_on_board and calling tztv_hdmi_soc_switch_request_hpd_toggle_w_time!
+    // Returns -ENOENT (-2) on success, -EACCES (-13) if physPort == earc_port_on_board, -EINVAL (-22) on guard mismatch.
     public static byte[] BuildHpdModule(HdmiDiscoveryPlan plan, int portIndex, int pulseMs)
     {
         if (!plan.Ok) throw new InvalidOperationException("Cannot build vab_hpd from failed discovery plan: " + plan.FailClosedReason);
         if (!plan.HasHpdToggleSym) throw new InvalidOperationException("HPD toggle symbol not exported");
         if (!plan.HasEarcPortGuard) throw new InvalidOperationException("Cannot build vab_hpd without earc_port_on_board guard");
+        if (!plan.HasUtilGetInputPort) throw new InvalidOperationException("Cannot build vab_hpd without Util_GetInputPort physical port mapper");
         if (portIndex < 0 || portIndex > 3) throw new ArgumentOutOfRangeException(nameof(portIndex));
         ushort clampedMs = (ushort)Math.Clamp(pulseMs, 100, 5000);
 
@@ -485,26 +489,40 @@ internal static class KoHollower
         e.Label("init_module");
         e.Push(0x41F0u); // r4..r8, lr (24 B, 8-byte AAPCS aligned)
 
-        if (plan.HasIsOclGuard || plan.HasEarcPortGuard)
+        // 1. Resolve r4 = ctx, r5 = earcOwner + runtime One Connect guard
+        EmitResolveCtxAndEarcOwner(e, plan, dstCtxReg: 4, dstEarcOwnerReg: 5, failEinvalLabel: "hpd_fail_einval", failEnodevLabel: "hpd_fail_enodev", lpSymOutReg: 8);
+        if (plan.HasIsOclGuard)
         {
-            EmitResolveCtxAndEarcOwner(e, plan, dstCtxReg: 4, dstEarcOwnerReg: 5, failEinvalLabel: "hpd_fail_einval", failEnodevLabel: "hpd_fail_enodev", lpSymOutReg: 8);
-            if (plan.HasIsOclGuard)
-            {
-                e.LdrbImm(0, 4, (int)plan.HrxIsOclOffset);
-                e.CmpImm(0, 0);
-                e.B("hpd_fail_enodev", NE);
-            }
-            if (plan.HasEarcPortGuard)
-            {
-                // Dynamically read live earc_tx_info.earc_port_on_board: NEVER drop HPD on the eARC port!
-                EmitAddOffsetU32(e, dstReg: 0, baseReg: 5, offset: plan.HrxEarcPortTotalOff, scratchReg: 1);
-                e.LdrImm(0, 0, 0);
-                e.CmpImm(0, (byte)portIndex);
-                e.B("hpd_fail_eacces", EQ);
-            }
+            e.LdrbImm(0, 4, (int)plan.HrxIsOclOffset);
+            e.CmpImm(0, 0);
+            e.B("hpd_fail_enodev", NE);
         }
 
+        // 2. Resolve fn_util = &tztv_hdmi_switch_get_audio_cap + (UtilGetInputPortOff - ApiAnchorSymOff), verify entry insn,
+        //    and translate logical portIndex (0..3 -> HDMI 1..4) to physical SoC port (0..3) in callee-saved r6!
+        e.LdrLitSym(7, "tztv_hdmi_switch_get_audio_cap");
+        int utilDelta = unchecked((int)(plan.UtilGetInputPortOff - plan.ApiAnchorSymOff));
+        e.LdrLitU32(1, unchecked((uint)utilDelta));
+        e.AddReg(7, 7, 1); // r7 = fn_util
+        e.LdrImm(0, 7, 0);
+        e.LdrLitU32(1, plan.ExpectedUtilGetInputPortInsn);
+        e.CmpReg(0, 1);
+        e.B("hpd_fail_einval", NE);
+
         e.MovImm(0, (byte)portIndex);
+        e.BlxReg(7);       // r0 = Util_GetInputPort(portIndex)
+        e.MovReg(6, 0);    // r6 = physPort
+        e.CmpImm(6, 3);
+        e.B("hpd_fail_einval", HI); // reject < 0 or > 3 (unsigned HI)
+
+        // 3. Dynamically read live physical earc_tx_info.earc_port_on_board: NEVER drop HPD on the eARC port!
+        EmitAddOffsetU32(e, dstReg: 0, baseReg: 5, offset: plan.HrxEarcPortTotalOff, scratchReg: 1);
+        e.LdrImm(0, 0, 0);
+        e.CmpReg(0, 6);
+        e.B("hpd_fail_eacces", EQ);
+
+        // 4. Pulse HPD on the verified physical SoC port
+        e.MovReg(0, 6);
         e.Movw(1, clampedMs);
         e.BlExternal("tztv_hdmi_soc_switch_request_hpd_toggle_w_time");
         e.MvnImm(0, 1); // -2 (-ENOENT) one-shot success
@@ -518,12 +536,9 @@ internal static class KoHollower
         e.MvnImm(0, 18); // -19 (-ENODEV)
         e.Pop(0x81F0u);
 
-        if (plan.HasEarcPortGuard)
-        {
-            e.Label("hpd_fail_eacces");
-            e.MvnImm(0, 12); // -13 (-EACCES) — port is live earc_port_on_board, HPD skipped safely
-            e.Pop(0x81F0u);
-        }
+        e.Label("hpd_fail_eacces");
+        e.MvnImm(0, 12); // -13 (-EACCES) — physPort is live earc_port_on_board, HPD skipped safely
+        e.Pop(0x81F0u);
 
         e.FlushLiteralPool();
         uint initEnd = e.CurrentOffset;

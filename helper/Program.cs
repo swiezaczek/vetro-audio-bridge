@@ -102,6 +102,7 @@ public static class Program
             Ok = true, SocTopology = "pontusm-hrx", Vermagic = "5.4.77, release SMP preempt mod_unload ARMv7 ",
             ThisModuleSize = 0x200, ThisModuleNameOffset = 0x0c, ThisModuleInitOffset = 0xd8, ThisModuleExitOffset = 0x1d8,
             ApiAnchorSymOff = 0x2d5c, WriteEdidHookOff = 0x10144, WriteEdidExpectedInsn = 0xE1A02004u, EdidPtrReg = 7, EdidBlockCountReg = 4,
+            HasUtilGetInputPort = true, UtilGetInputPortOff = 0xa204, ExpectedUtilGetInputPortInsn = 0xE1A0C00Du,
             HasIsOclGuard = true, HrxIsOclOffset = 0xa, SdpLoopbackSymOff = 0xe0, LoopbackMovwRelOff = 0x0c, LoopbackMovtRelOff = 0x14,
             LoopbackMovwMaskPattern = 0xE3003000u, LoopbackMovtMaskPattern = 0xE3403000u, LoopbackHops = new[] { 0xb0cu }, CtxHopCount = 1,
             DrvHrxOffset = 0xb0c, EarcLoopbackFlagTotalOff = 0x22c24, SdpHmonSymOff = 0x27dd8, ExpectedHmonInsn = 0xE1A0C00Du,
@@ -122,7 +123,7 @@ public static class Program
         {
             ok = true,
             selfTest = "PASS",
-            version = "1.5.4-beta",
+            version = "1.5.5-beta",
             patches = patches.Count,
             regionBytes = Trampoline.REGION_LEN,
             hdrBytes = Trampoline.HDR_LEN,
@@ -182,7 +183,7 @@ public static class Program
             emitted["vab_edid.ko"] = new { bytes = edidKo.Length, sha256 = Compat.Sha256HexLower(edidKo) };
             emitted["vab_lp_on.ko"] = new { bytes = lpOnKo.Length, sha256 = Compat.Sha256HexLower(lpOnKo) };
             emitted["vab_lp_off.ko"] = new { bytes = lpOffKo.Length, sha256 = Compat.Sha256HexLower(lpOffKo) };
-            if (plan.HasHpdToggleSym && plan.HasEarcPortGuard)
+            if (plan.HasHpdToggleSym && plan.HasEarcPortGuard && plan.HasUtilGetInputPort)
             {
                 byte[] hpdKo = KoHollower.BuildHpdModule(plan, 3, 1500);
                 File.WriteAllBytes(Path.Combine(emitDir, "vab_hpd_p3.ko"), hpdKo);
@@ -210,6 +211,9 @@ public static class Program
             writeEdidExpectedInsn = $"0x{plan.WriteEdidExpectedInsn:x8}",
             edidPtrReg = plan.EdidPtrReg,
             edidBlockCountReg = plan.EdidBlockCountReg,
+            hasUtilGetInputPort = plan.HasUtilGetInputPort,
+            utilGetInputPortOff = $"0x{plan.UtilGetInputPortOff:x}",
+            expectedUtilGetInputPortInsn = $"0x{plan.ExpectedUtilGetInputPortInsn:x8}",
             hrxIsOclOffset = $"0x{plan.HrxIsOclOffset:x}",
             hasIsOclGuard = plan.HasIsOclGuard,
             sdpLoopbackSymOff = $"0x{plan.SdpLoopbackSymOff:x}",
@@ -423,7 +427,18 @@ public static class Program
         List<RxpVerifyEntry> Entries,
         string Source,
         string Timestamp,
-        bool HdmiEdidHookLoaded = false);
+        bool HdmiEdidHookLoaded = false,
+        string FailReason = "");
+
+    internal static string ClassifyVerifyFailReason(bool firmwareDiskOk, bool allRxpStock, bool hdmiEdidHookLoaded)
+    {
+        if (firmwareDiskOk && allRxpStock && !hdmiEdidHookLoaded) return "";
+        var parts = new List<string>(3);
+        if (!firmwareDiskOk) parts.Add("firmware-disk-mismatch");
+        if (hdmiEdidHookLoaded) parts.Add("hdmi-edid-hook-loaded");
+        if (!allRxpStock) parts.Add("muse-rxp-patched");
+        return string.Join(",", parts);
+    }
 
     internal static VerifyStockReport BuildVerifyStockReport(int pid, string source)
     {
@@ -436,6 +451,7 @@ public static class Program
         bool hasMmf = entries.Any(e => e.Library.Contains("libmmfplayer.so", StringComparison.Ordinal));
         bool allMatch = pid <= 1 || (hasMmf && entries.All(e => e.Match));
         bool hdmiEdidLoaded = LinuxHdmiSysOps.IsKernelModuleLoaded(KoHollower.ModNameEdid);
+        string failReason = ClassifyVerifyFailReason(fw.Ok, allMatch, hdmiEdidLoaded);
         return new VerifyStockReport(
             Ok: fw.Ok && allMatch && !hdmiEdidLoaded,
             MusePid: pid,
@@ -446,7 +462,8 @@ public static class Program
             Entries: entries,
             Source: source,
             Timestamp: DateTime.UtcNow.ToString("o"),
-            HdmiEdidHookLoaded: hdmiEdidLoaded);
+            HdmiEdidHookLoaded: hdmiEdidLoaded,
+            FailReason: failReason);
     }
 
     internal static bool PersistVerifyStockReport(VerifyStockReport report, string? path = null)
@@ -494,6 +511,7 @@ public static class Program
             firmwareDiskOk = verify?.FirmwareDiskOk,
             allRxpStock = verify?.AllRxpStock,
             hdmiEdidHookLoaded = verify?.HdmiEdidHookLoaded,
+            failReason = verify?.FailReason,
             message = res.Message
         }, JsonOpts));
         return (res.Ok && tvDspRestored && hdmiRestored) ? 0 : 1;
@@ -788,6 +806,7 @@ public static class Program
                     spdifOutDelayMs = output.SpdifOutDelayMs,
                     soundObjectGain = output.SoundObjectGain,
                     mainOutSource = output.MainOutSource,
+                    mainOutSourceName = output.MainOutSourceName,
                     dec0Locked = output.Dec0Locked,
                     dec0Codec = output.Dec0Codec,
                     atmosPresent = output.AtmosPresent,

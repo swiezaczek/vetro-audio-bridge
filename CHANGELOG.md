@@ -2,6 +2,22 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.5-beta] - 2026-12-16
+
+### Fixed
+- **Physical SoC Port Mapping in `vab_hpd.ko` — Restores Post-Restart Auto Game Mode / ALLM & Protects Real eARC Port (Issue #2)**:
+  - Disassembly of `tztv_hdmi_switch_api.ko` and `sdp_hdmi.ko` revealed that `earc_port_on_board` and `tztv_hdmi_soc_switch_request_hpd_toggle_w_time` use **physical** SoC ports (reversed `DCBA [3,2,1,0]` on S90C: logical HDMI 4 = physical port `0`, logical HDMI 3 eARC = physical port `1`), whereas `vab_hpd.ko` previously passed the **logical** port index directly (pulsing HDMI 1 instead of HDMI 4 after boot `DATA_RELOAD`, preventing PS5 Pro from re-sending `HF-VSIF ALLM=1`).
+  - `HdmiKernelDiscovery` now dynamically discovers `Util_GetInputPort` and its entry instruction inside `tztv_hdmi_switch_api.ko`, and `KoHollower.BuildHpdModule` (fail-closed when missing) translates `logicalPort → physicalPort` in ring 0 with entry-opcode and `<= 3` bounds checks before comparing against physical `earc_port_on_board` (`-EACCES`) and pulsing HPD on the verified physical SoC port.
+  - Verified byte-for-byte on NA/EU S90C `2.1FS` and `2.0` EDIDs that our CTA-861 Block 1 rewriter preserves **HDMI Forum VSDB (`ALLM=1`, `VRR 48–144 Hz`, `FRL 40 Gbps`)**, **HDMI 1.4 VSDB (`CEC PA`, `CNC Game=1`)**, and **AMD FreeSync VSDB** 100% bit-for-bit intact.
+- **Home Screen Loopback Release & Wake/CEC Hysteresis (Issue #2)**:
+  - Fixed sticky `memory/system/source_type = 16` on Samsung Tizen 9 Home Screen by gating active HDMI viewing on **both** HDMI `source_type (13..16)` **and** ALSA `main out source select` routed to HDMI (`HDMI DEC0`/`HDMI DEC1`/`HDMI`, read via single-ioctl `NativeAlsa.TryReadEnumName` in `OutputDetector`), releasing `vab_lp` cleanly when returning to Home Screen (`None` / `MULTIMEDIA DEC0`, `armed-idle (home-or-non-hdmi)`).
+  - Added deadline-driven settle/debounce hysteresis (`1.5 s` engage & one-time auto-HPD settle on HDMI entry/wake; `1.5 s` release debounce on non-HDMI or transient eARC dips on `SpeakerSelection == 2`, while keeping **0 ms immediate release** for internal TV app audio), eliminating wake/CEC auto-switch disruption and inline HDMI sync-box (FancyLED) flickering. Never pulses HPD on Home Screen.
+- **HDMI-IN Disable Sync, `rmmod` Retry & Stock Verify UI Clarity (Issue #2)**:
+  - Added bounded retry/backoff (`DeleteEdidModuleWithRetry`, up to 5 attempts on transient `EAGAIN`/`EBUSY`) for `delete_module("vab_edid", O_NONBLOCK)` across `UninstallEdidHook`, `RestoreAll`, and `RestoreFromDiskStateIfNeeded`.
+  - Flushed `hdmiPassthrough.state = "restoring"` before `RestoreAll()` and extended `index.js` `waitHelperSync` (`3.5 s`) to wait for `restoring → disabled` before returning `POST /config`.
+  - Added structured `failReason` to `VerifyStockReport` (`--verify-stock`) and updated the Web UI **Last Stock Verify** chip to clearly distinguish **`ACTIVE (patched) · edid=stock`** (expected when Layer 0A Engine remains enabled) from real failures (**`FAIL (vab_edid loaded)`**, **`FAIL (disk-fw)`**, **`FAIL (rxp-modified)`**).
+- **Enhanced HDMI Diagnostics Telemetry (`diagnostics.js`)**: Included `memory/system/source_type`, `memory/pm/state`, ALSA `main out source select`, and a compact `HDMI-IN:` summary header line in 1-click diagnostic reports.
+
 ## [1.5.4-beta] - 2026-12-16
 
 ### Added

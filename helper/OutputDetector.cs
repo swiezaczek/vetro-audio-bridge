@@ -46,8 +46,30 @@ public sealed record AudioOutputState(
     int? SymphonySoundbarInfo = null,
     int? MainOutDelayMs = null,
     int? SpdifOutDelayMs = null,
-    string? SoundObjectGain = null)
+    string? SoundObjectGain = null,
+    string MainOutSourceName = "unknown")
 {
+    public bool HasMainOutSourceTelemetry =>
+        MainOutSource.HasValue ||
+        (!string.IsNullOrEmpty(MainOutSourceName) &&
+         !string.Equals(MainOutSourceName, "unknown", StringComparison.OrdinalIgnoreCase));
+
+    public bool IsHdmiMainOutSource
+    {
+        get
+        {
+            if (!string.IsNullOrEmpty(MainOutSourceName) &&
+                !string.Equals(MainOutSourceName, "unknown", StringComparison.OrdinalIgnoreCase))
+            {
+                if (MainOutSourceName.IndexOf("HDMI", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+                if (!int.TryParse(MainOutSourceName, out _))
+                    return false;
+            }
+            // Samsung SDP ALSA enum `main out source select`: 2=HDMI DEC0, 3=HDMI DEC1, 8=HDMI
+            return MainOutSource is 2 or 3 or 8;
+        }
+    }
     public static bool IsSymphonySelection(int? sel) =>
         sel is 8 or 12 or 17;
 
@@ -734,7 +756,9 @@ public static unsafe class OutputDetector
             bool btOn = NativeAlsa.TryReadBool("bt kernel out buffer enable", out bool btVal) && btVal;
             string spdifFmt = NativeAlsa.TryReadEnumName("spdif out format", out string spdifName, out _) ? spdifName : "unknown";
             string passThrough = NativeAlsa.TryReadBool("pass through out", out bool ptVal) ? (ptVal ? "on" : "off") : "unknown";
-            int? mainOutSrc = NativeAlsa.TryReadInt("main out source select", out int srcVal) ? srcVal : (int?)null;
+            bool mainOutSrcOk = NativeAlsa.TryReadEnumName("main out source select", out string mainOutSrcName, out int srcVal);
+            int? mainOutSrc = mainOutSrcOk ? srcVal : (int?)null;
+            if (!mainOutSrcOk) mainOutSrcName = "unknown";
             bool dec0Locked = NativeAlsa.TryReadBool("dec0 out lock state", out bool lockVal) && lockVal;
             bool mainOutMuted = NativeAlsa.TryReadBool("main out mute", out bool muteVal) && muteVal;
             string dec0Codec = NativeAlsa.TryReadEnumName("audio info dec0 codec", out string codecName, out _) ? codecName : "unknown";
@@ -777,7 +801,8 @@ public static unsafe class OutputDetector
                 DnseAiSound: dnseAiSound, AlsaAutoVol: alsaAutoVol, AlsaSoundMode: alsaSoundMode, MchPcmOutCh: mchPcmOutCh,
                 WifiSymphonyTv: wifiSymphOn, SymphonyMode: symphMode, SymphonyStereoMode: symphStereoMode,
                 SymphonyDspVersion: symphDspVersion, SymphonySoundbarInfo: symphSoundbarInfo,
-                MainOutDelayMs: mainOutDelayMs, SpdifOutDelayMs: spdifOutDelayMs, SoundObjectGain: soundObjectGain);
+                MainOutDelayMs: mainOutDelayMs, SpdifOutDelayMs: spdifOutDelayMs, SoundObjectGain: soundObjectGain,
+                MainOutSourceName: mainOutSrcName);
         }
         catch
         {
@@ -810,7 +835,7 @@ public static unsafe class OutputDetector
                 "echo \"BT|$(amixer -c 0 cget 'name=bt kernel out buffer enable' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"SPDIF|$(amixer -c 0 cget 'name=spdif out format' 2>/dev/null | grep -E 'Item #|: *values=' | tr '\\n' ';')\"; " +
                 "echo \"PT|$(amixer -c 0 cget 'name=pass through out' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
-                "echo \"SRC|$(amixer -c 0 cget 'name=main out source select' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
+                "echo \"SRC|$(amixer -c 0 cget 'name=main out source select' 2>/dev/null | grep -E 'Item #|: *values=' | tr '\\n' ';')\"; " +
                 "echo \"LOCK|$(amixer -c 0 cget 'name=dec0 out lock state' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"MUTE|$(amixer -c 0 cget 'name=main out mute' 2>/dev/null | grep ': *values=' | tail -n 1)\"; " +
                 "echo \"CODEC|$(amixer -c 0 cget 'name=audio info dec0 codec' 2>/dev/null | grep -E 'Item #|: *values=' | tr '\\n' ';')\"; " +
@@ -868,6 +893,7 @@ public static unsafe class OutputDetector
         string spdifFmt = ParseAlsaEnumOrValue(map.GetValueOrDefault("SPDIF"));
         string passThrough = ParseAlsaRawValue(map.GetValueOrDefault("PT"));
         int? mainOutSrc = ParseAlsaInt(map.GetValueOrDefault("SRC"));
+        string mainOutSrcName = ParseAlsaEnumOrValue(map.GetValueOrDefault("SRC"));
         bool? dec0LockBool = ParseAlsaBool(map.GetValueOrDefault("LOCK"));
         int? dec0LockInt = ParseAlsaInt(map.GetValueOrDefault("LOCK"));
         bool dec0Locked = dec0LockBool == true || (dec0LockInt.HasValue && dec0LockInt.Value != 0);
@@ -906,7 +932,8 @@ public static unsafe class OutputDetector
             spdifFmt, passThrough, mainOutSrc, dec0Locked, dec0Codec, atmosPresent, dec0Channels, mainOutMuted, dnseScene, dnse3dOn, probedAtUtc, dnseAiSound, alsaAutoVol, alsaSoundMode, mchPcmOutCh,
             WifiSymphonyTv: wifiSymphOn, SymphonyMode: symphMode, SymphonyStereoMode: symphStereoMode,
             SymphonyDspVersion: symphDspVersion, SymphonySoundbarInfo: symphSoundbarInfo,
-            MainOutDelayMs: mainOutDelayMs, SpdifOutDelayMs: spdifOutDelayMs, SoundObjectGain: soundObjectGain);
+            MainOutDelayMs: mainOutDelayMs, SpdifOutDelayMs: spdifOutDelayMs, SoundObjectGain: soundObjectGain,
+            MainOutSourceName: mainOutSrcName);
     }
 
     private static string ParseAlsaRawValue(string? s)

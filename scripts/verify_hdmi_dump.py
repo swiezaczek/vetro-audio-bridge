@@ -325,6 +325,16 @@ def audit_emitted_ko(ko_path, plan, expect_exit, verbose=False):
         elif name.startswith("vab_hpd"):
             if "tztv_hdmi_soc_switch_request_hpd_toggle_w_time" not in call_syms:
                 errors.append("missing R_ARM_CALL tztv_hdmi_soc_switch_request_hpd_toggle_w_time")
+            if "tztv_hdmi_switch_get_audio_cap" not in abs_syms:
+                errors.append("missing R_ARM_ABS32 tztv_hdmi_switch_get_audio_cap for Util_GetInputPort resolution")
+            if 0xE12FFF37 not in init_code_words:
+                errors.append("missing blx r7 call to Util_GetInputPort physical port mapper")
+            if 0xE3560003 not in init_code_words:
+                errors.append("missing physPort <= 3 bounds guard (cmp r6, #3)")
+            if 0xE1500006 not in init_code_words:
+                errors.append("missing physical earc_port_on_board comparison (cmp r0, r6)")
+            if 0xE1A00006 not in init_code_words:
+                errors.append("missing mov r0, r6 passing physical port to HPD toggle")
             if plan.get("hasEarcPortGuard"):
                 if 0xE3E0000C not in init_code_words:
                     errors.append("missing earc_port_on_board -EACCES (mvn r0, #12) guard")
