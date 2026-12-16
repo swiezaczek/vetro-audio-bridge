@@ -165,7 +165,7 @@ function runAll() {
             assert(parsed && parsed.ok === true && parsed.selfTest === 'PASS', 'unexpected self-test JSON: ' + r.stdout);
             assert.strictEqual(parsed.version, m.version, 'helper --self-test version must match manifest.json');
             assert.strictEqual(parsed.patches, 37);
-            assert.strictEqual(parsed.regionBytes, 2474);
+            assert.strictEqual(parsed.regionBytes, 2502);
             assert.strictEqual(parsed.hdrBytes, 1312);
             assert.strictEqual(parsed.mmpcmCaveBytes, 76);
             assert.strictEqual(parsed.singlePageHdr, true);
@@ -210,7 +210,7 @@ function runAll() {
                 '    hex_str = "".join(re.findall(r"\\"([0-9A-Fa-f]+)\\"", m.group(1)))',
                 '    return bytes.fromhex(hex_str)',
                 'md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)',
-                'for name, base, expected_len in [("Code3B", 0x1393e0, 186), ("CodeAutoplugAc3", 0x13949c, 68), ("Code3A", 0x1394e0, 56), ("CodeWaitMmpcm", 0x139518, 38), ("CodeIni", 0x139540, 60), ("CodeTrackCap", 0x13957c, 18), ("CodeTrackInfoCap", 0x139590, 12), ("CodeSetArgDup", 0x139ac0, 34), ("Code3BHelper", 0x139ae4, 180), ("AttachProbe", 0x139b9c, 112), ("CodeProbe", 0x139c10, 378)]:',
+                'for name, base, expected_len in [("Code3B", 0x1393e0, 148), ("CodeSetArgDup", 0x139478, 34), ("CodeAutoplugAc3", 0x13949c, 68), ("Code3A", 0x1394e0, 56), ("CodeWaitMmpcm", 0x139518, 38), ("CodeIni", 0x139540, 60), ("CodeTrackCap", 0x13957c, 18), ("CodeTrackInfoCap", 0x139590, 12), ("Code3BHelper", 0x139ac0, 266), ("AttachProbe", 0x139bcc, 112), ("CodeProbe", 0x139c3c, 362)]:',
                 '    b = parse_arr(name)',
                 '    assert len(b) == expected_len, f"{name} len {len(b)} != {expected_len}"',
                 '    code_slice = b[:52] if name == "CodeAutoplugAc3" else b',
@@ -220,6 +220,7 @@ function runAll() {
                 '    txt = "\\n".join(f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in insns)',
                 '    if name == "Code3B":',
                 '        assert "addw sb, r7, #0x4e0" in txt, "Code3B must read 5-slot CreateTable at HDR+0x4e0"',
+                '        assert "bl #0x139478" in txt and "bl #0x139ac0" in txt, "Code3B must branch to relocated CodeSetArgDup @ 0x139478 and Code3BHelper @ 0x139ac0"',
                 '    if name == "CodeAutoplugAc3":',
                 '        assert txt.count("blx #0x228c8") == 2, "CodeAutoplugAc3 must call strstr@plt twice (x-ac3 & x-eac3)"',
                 '        assert txt.count("cmp r1, #0x5f") == 2, "CodeAutoplugAc3 must guard against both audio/x-ac3_tz and audio/x-eac3_tz"',
@@ -228,18 +229,22 @@ function runAll() {
                 '    if name == "CodeProbe":',
                 '        assert txt.count("dmb") >= 2, "CodeProbe must contain >= 2 dmb ish barriers for 3-step seqlock"',
                 '        assert "#0x10c" in txt, "CodeProbe must call klass->set_caps at +0x10c"',
+                '        assert "ldm.w" in txt and "stm.w" in txt, "[M6] CodeProbe must use LDM/STM HDR snapshot"',
+                '        assert "ldr.w r8, [r7, #0x84]" in txt, "[M2] CodeProbe must force rglimiter enabled=false (HDR+0x84) for 1.0/2.0 streams"',
                 '        assert "pop.w" in txt and "pc" in txt, "CodeProbe must return GST_PAD_PROBE_OK via pop.w {.., pc}"',
                 '    if name == "CodeIni":',
                 '        assert "str r2, [r3, #0x10]" in txt, "CodeIni must also write http_max_size_bytes at +0x2678 ([r3, #0x10])"',
                 '    if name == "Code3BHelper":',
                 '        assert "str r6, [r3]" not in txt, "Code3BHelper must not overwrite *swChPtr (leave active-track CodeProbe as sole writer)"',
+                '        assert "addw r1, r4, #0x68" in txt and "addw r2, r4, #0x38" in txt, "[M1] Code3BHelper must locate slots[13] (+0x68) and slots[7] (+0x38) for GList splice"',
+                '        assert "ldrls.w r2, [r5, #0x84]" in txt, "[M2] Code3BHelper must force rglimiter enabled=false (HDR+0x84) for 1.0/2.0 streams"',
                 '        assert "movs r2, #1" in txt, "Code3BHelper must pass odd initial lastGen=1 to AttachProbe so active-track CodeProbe populates *swChPtr on buffer #1"',
                 '    if name == "AttachProbe":',
                 '        assert "movs r1, #0x10" in txt, "AttachProbe must pass GST_PAD_PROBE_TYPE_BUFFER == 0x10"',
                 '        assert "movs r1, #4" not in txt, "AttachProbe must never pass 0x04 (DATA_DOWNSTREAM)"',
                 'retired = parse_arr("CodeProbeRetiredStub")',
                 'assert len(retired) == 18, f"CodeProbeRetiredStub len {len(retired)} != 18"',
-                'ret_ins = list(md.disasm(retired, 0x139c10))',
+                'ret_ins = list(md.disasm(retired, 0x139c3c))',
                 'assert sum(i.size for i in ret_ins) == 18, "CodeProbeRetiredStub undecoded bytes"',
                 'ret_txt = "\\n".join(f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in ret_ins)',
                 'assert "nop" in ret_txt and "movs r0, #2" in ret_txt and "bx lr" in ret_txt, f"CodeProbeRetiredStub invalid: {ret_txt}"',

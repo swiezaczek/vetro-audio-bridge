@@ -412,7 +412,7 @@ public static class SemanticPatcher
         if (!elf.PltByName.TryGetValue("mm_player_get_position", out uint pltGetPos))
             return (false, "mmf-plt-get-position-missing", corePatches);
 
-        // B. Allocate single-page r-xp zero-cave (2474 B, 16-byte aligned, strictly inside one mapped 4 KiB page)
+        // B. Allocate single-page r-xp zero-cave (Trampoline.REGION_LEN = 2502 B, 16-byte aligned, strictly inside one mapped 4 KiB page)
         if (!TryFindSinglePageZeroCave(elf, Trampoline.REGION_LEN, Trampoline.OFF_3B_CODE, out uint regionStart, out uint regionVa))
             return (false, "mmf-rxp-cave-not-found", corePatches);
 
@@ -859,7 +859,7 @@ public static class SemanticPatcher
         uint code3bVa = regionVa + REL_3B_CODE;
         byte[] code3b = (byte[])Trampoline.Code3B.Clone();
         Array.Copy(EncodeBL(code3bVa + 0x0Cu, swSetupStartVa), 0, code3b, 0x0C, 4);
-        Array.Copy(EncodeBL(code3bVa + 0x66u, audiobinCreateHelperVa), 0, code3b, 0x66, 4);
+        Array.Copy(EncodeBL(code3bVa + 0x54u, audiobinCreateHelperVa), 0, code3b, 0x54, 4);
         plan.Code3B = code3b;
 
         byte[] codeAutoplug = (byte[])Trampoline.CodeAutoplugAc3.Clone();
@@ -1529,6 +1529,107 @@ public static class SemanticPatcher
             throw new ArgumentOutOfRangeException(nameof(byteOffset), $"LDR Rt, [SP, #imm] out of range: rt={rt} off=0x{byteOffset:x}");
         ushort hw = (ushort)(0x9800u | (rt << 8) | (byteOffset >> 2));
         return new byte[] { (byte)(hw & 0xFF), (byte)(hw >> 8) };
+    }
+
+    // [M5]: Thumb-2 T2 MOV.W Rd, #imm32 modified-immediate encoder/decoder (for dynamic mmf_q2_5m_* & mmf_q2_cap_* sizing)
+    public static bool TryEncodeThumb2MovWImm(uint rd, uint imm32, out byte[] insn)
+    {
+        insn = Array.Empty<byte>();
+        if (rd > 12u) return false;
+        uint imm12;
+        if (imm32 <= 0xFFu)
+        {
+            imm12 = imm32;
+        }
+        else
+        {
+            bool found = false;
+            imm12 = 0u;
+            for (int rot = 8; rot < 32; rot++)
+            {
+                uint val = (imm32 << rot) | (imm32 >> (32 - rot));
+                if (val >= 0x80u && val <= 0xFFu)
+                {
+                    imm12 = ((uint)rot << 7) | (val & 0x7Fu);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        uint i = (imm12 >> 11) & 1u;
+        uint imm3 = (imm12 >> 8) & 7u;
+        uint imm8 = imm12 & 0xFFu;
+        ushort hw1 = (ushort)(0xF04Fu | (i << 10));
+        ushort hw2 = (ushort)((imm3 << 12) | (rd << 8) | imm8);
+        insn = new byte[] { (byte)(hw1 & 0xFF), (byte)(hw1 >> 8), (byte)(hw2 & 0xFF), (byte)(hw2 >> 8) };
+        return true;
+    }
+
+    public static bool TryDecodeThumb2MovWImm(ReadOnlySpan<byte> insn, out uint rd, out uint imm32)
+    {
+        rd = 0;
+        imm32 = 0;
+        if (insn.Length < 4) return false;
+        ushort hw1 = BinaryPrimitives.ReadUInt16LittleEndian(insn.Slice(0, 2));
+        ushort hw2 = BinaryPrimitives.ReadUInt16LittleEndian(insn.Slice(2, 2));
+        if ((hw1 & 0xFBFFu) != 0xF04Fu || (hw2 & 0x8000u) != 0u) return false;
+        rd = ((uint)hw2 >> 8) & 0xFu;
+        if (rd > 12u) return false;
+        uint i = ((uint)hw1 >> 10) & 1u;
+        uint imm3 = ((uint)hw2 >> 12) & 7u;
+        uint imm8 = (uint)hw2 & 0xFFu;
+        uint imm12 = (i << 11) | (imm3 << 8) | imm8;
+        if ((imm12 & 0xC00u) == 0u)
+        {
+            uint mode = (imm12 >> 8) & 3u;
+            imm32 = mode switch
+            {
+                0u => imm8,
+                1u => (imm8 << 16) | imm8,
+                2u => (imm8 << 24) | (imm8 << 8),
+                _ => (imm8 << 24) | (imm8 << 16) | (imm8 << 8) | imm8
+            };
+            return true;
+        }
+        int rot = (int)((imm12 >> 7) & 0x1Fu);
+        uint val = 0x80u | (imm12 & 0x7Fu);
+        imm32 = (val >> rot) | (val << (32 - rot));
+        return true;
+    }
+
+    public static bool IsQueue2PatchLabel(string label) =>
+        label.StartsWith("mmf_q2_", StringComparison.Ordinal);
+
+    // [M5]: Pick effective Thumb-2-encodable queue2 target bytes (0 = disabled -> stock 5/15 MiB).
+    public static uint SelectQueue2TargetBytes(uint requestedBytes, bool vodTuningEnabled)
+    {
+        if (!vodTuningEnabled) return 0u;
+        uint clamped = Math.Clamp(requestedBytes, 5u * 1024u * 1024u, 128u * 1024u * 1024u);
+        uint mib = clamped >> 20;
+        while (mib >= 5u)
+        {
+            uint candidate = mib << 20;
+            if (TryEncodeThumb2MovWImm(0u, candidate, out _))
+                return candidate;
+            mib--;
+        }
+        return 5u * 1024u * 1024u;
+    }
+
+    // [M5]: Compute the exact 4-byte instruction to write for an mmf_q2_* site (stock Expected when VodBufferTuning=false
+    // or when target matches/falls below 5 MiB for 5m_*; dynamic mov.w Rd, #targetBytes otherwise).
+    public static byte[] ResolveQueue2PatchBytes(PatchDef patch, bool vodTuningEnabled, uint targetBytes)
+    {
+        if (!IsQueue2PatchLabel(patch.Label)) return patch.Replacement;
+        if (!vodTuningEnabled || targetBytes == 0u) return patch.Expected;
+        if (!TryDecodeThumb2MovWImm(patch.Expected, out uint rd, out uint stockImm))
+            return patch.Replacement;
+        if (patch.Label.StartsWith("mmf_q2_5m_", StringComparison.Ordinal) && targetBytes <= stockImm)
+            return patch.Expected;
+        if (targetBytes == stockImm)
+            return patch.Expected;
+        return TryEncodeThumb2MovWImm(rd, targetBytes, out byte[] encoded) ? encoded : patch.Replacement;
     }
 
     public static bool TryDecodeB16(byte[] data, uint off, uint va, out uint targetVa)

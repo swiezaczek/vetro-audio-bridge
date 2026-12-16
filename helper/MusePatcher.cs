@@ -642,6 +642,12 @@ public static unsafe class MusePatcher
     private static bool _cachedLiveSwChOk;
     private static uint _cachedLiveSwChAddr;
 
+    // [M7]: Cached last written HDR payload under PatchLock to skip identical /proc/<pid>/mem writes & hdrSeq += 2 bumps
+    private static int _lastWrittenHdrPid;
+    private static long _lastWrittenHdrStart;
+    private static uint _lastWrittenHdrAddr;
+    private static byte[]? _lastWrittenHdr;
+
     private static void ClearLivePatchCacheLocked()
     {
         _cachedLivePid = 0;
@@ -649,7 +655,24 @@ public static unsafe class MusePatcher
         _cachedLiveFwPlan = null;
         _cachedLiveSwChOk = false;
         _cachedLiveSwChAddr = 0u;
+        _lastWrittenHdrPid = 0;
+        _lastWrittenHdrStart = -1;
+        _lastWrittenHdrAddr = 0u;
+        _lastWrittenHdr = null;
     }
+
+    // [M7]: Exact byte-for-byte HDR payload equality ignoring ONLY the 4-byte hdrSeq seqlock counter at +0x8c..+0x8f
+    internal static bool HdrPayloadEquals(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        if (a.Length != Trampoline.HDR_LEN || b.Length != Trampoline.HDR_LEN) return false;
+        return a.Slice(0, 0x8c).SequenceEqual(b.Slice(0, 0x8c)) &&
+               a.Slice(0x90).SequenceEqual(b.Slice(0x90));
+    }
+
+    internal static bool IsSameRegisterQueue2MovW(ReadOnlySpan<byte> cur, ReadOnlySpan<byte> expected) =>
+        SemanticPatcher.TryDecodeThumb2MovWImm(expected, out uint expRd, out _) &&
+        SemanticPatcher.TryDecodeThumb2MovWImm(cur, out uint curRd, out _) &&
+        curRd == expRd;
 
     public static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null) =>
         ApplyAll(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms, deviceCaps, null);
@@ -803,6 +826,20 @@ public static unsafe class MusePatcher
                     return new PatchApplyResult(false, true, musePid, 0, false, false, "mmpcm-cave-unexpected-bytes");
             }
 
+            // [M5]: Compute dynamic queue2 replacement bytes honoring VodBufferTuning & ComputeSafeRingBufferBytes()
+            cfg.Clamp();
+            uint safeRingBytes = cfg.VodBufferTuning
+                ? (deviceCaps != null ? (uint)deviceCaps.ComputeSafeRingBufferBytes((int)cfg.HttpMaxRingBufferBytes) : cfg.HttpMaxRingBufferBytes)
+                : 0u;
+            uint q2TargetBytes = SemanticPatcher.SelectQueue2TargetBytes(safeRingBytes, cfg.VodBufferTuning);
+            byte[][] effectiveRepl = new byte[patches.Count][];
+            for (int i = 0; i < patches.Count; i++)
+            {
+                effectiveRepl[i] = SemanticPatcher.IsQueue2PatchLabel(patches[i].Label)
+                    ? SemanticPatcher.ResolveQueue2PatchBytes(patches[i], cfg.VodBufferTuning, q2TargetBytes)
+                    : patches[i].Replacement;
+            }
+
             int stockCount = 0, patchedCount = 0, activeCount = 0;
             bool[] needsWrite = new bool[patches.Count];
             bool hasPatchedMmpcmCallSite = false;
@@ -810,17 +847,27 @@ public static unsafe class MusePatcher
             {
                 if (skipPatch[i]) continue;
                 var p = patches[i];
+                byte[] desired = effectiveRepl[i];
                 activeCount++;
                 byte[] cur = new byte[p.Expected.Length];
                 if (!ReadMem(fd, patchAddrs[i], cur))
                     return new PatchApplyResult(false, false, musePid, 0, false, false, $"read-fail:{p.Label}");
-                if (cur.SequenceEqual(p.Expected)) { stockCount++; needsWrite[i] = true; }
-                else if (cur.SequenceEqual(p.Replacement))
+                if (cur.SequenceEqual(desired))
                 {
                     patchedCount++;
                     needsWrite[i] = false;
                     if (p.TargetLib == Trampoline.LIB_MMPCM && p.Label != "mmpcm_alloc_ringbuf" && !p.Label.StartsWith("mmpcm_no_maxlat_", StringComparison.Ordinal))
                         hasPatchedMmpcmCallSite = true;
+                }
+                else if (cur.SequenceEqual(p.Expected))
+                {
+                    stockCount++;
+                    needsWrite[i] = true;
+                }
+                else if (SemanticPatcher.IsQueue2PatchLabel(p.Label) && regionIsOurs && IsSameRegisterQueue2MovW(cur, p.Expected))
+                {
+                    // Previously patched mmf_q2_* site with a different Thumb-2 mov.w Rd, #imm (e.g. 64 MiB -> 32 MiB or stock)
+                    needsWrite[i] = true;
                 }
                 else
                     return new PatchApplyResult(false, true, musePid, 0, false, false,
@@ -930,7 +977,7 @@ public static unsafe class MusePatcher
                                 applied++;
                                 continue;
                             }
-                            if (!WriteMem(fd, patchAddrs[i], p.Replacement))
+                            if (!WriteMem(fd, patchAddrs[i], effectiveRepl[i]))
                             {
                                 failedLabel = p.Label;
                                 return false;
@@ -995,7 +1042,7 @@ public static unsafe class MusePatcher
                             applied++;
                             continue;
                         }
-                        if (!WriteMem(fd, patchAddrs[i], p.Replacement))
+                        if (!WriteMem(fd, patchAddrs[i], effectiveRepl[i]))
                         {
                             failedLabel = p.Label;
                             return false;
@@ -1031,6 +1078,13 @@ public static unsafe class MusePatcher
             _cachedLiveFwPlan = fwPlan;
             _cachedLiveSwChOk = swChCellOk;
             _cachedLiveSwChAddr = swChCellOk ? swChRuntimeAddr : 0u;
+            if (!regionIsOurs)
+            {
+                _lastWrittenHdrPid = musePid;
+                _lastWrittenHdrStart = museStartTime;
+                _lastWrittenHdrAddr = hdrMuseAddr;
+                _lastWrittenHdr = initHdr;
+            }
 
             bool mmpcmPatched = mmpcmMap != null;
             string statusMsg = alreadyAllPatched
@@ -1046,6 +1100,21 @@ public static unsafe class MusePatcher
 
     private static bool WriteHdrSeqlock(int fd, int musePid, long museStartTime, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady, bool swChCellAvailable = true, DeviceCapabilities? deviceCaps = null, ResolvedFirmwarePlan? fwPlan = null, uint? swChRuntimeAddr = null)
     {
+        bool splitAvail = Trampoline.HasAudioBufferSplitPlugin();
+        bool cacheMatchesTarget = _lastWrittenHdr != null &&
+            _lastWrittenHdrPid == musePid &&
+            _lastWrittenHdrAddr == hdrMuseAddr &&
+            (_lastWrittenHdrStart <= 0 || museStartTime <= 0 || _lastWrittenHdrStart == museStartTime);
+
+        // [M7]: Skip redundant /proc/<pid>/mem writes & hdrSeq += 2 bumps when the 1308-byte HDR payload is byte-for-byte identical
+        if (cacheMatchesTarget && _lastWrittenHdr != null)
+        {
+            bool cachedMmpcm = BitConverter.ToUInt32(_lastWrittenHdr, 0x54) != 0;
+            byte[] candidate = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || cachedMmpcm, hdrSeq: 0u, swChCellAvailable: swChCellAvailable, audioBufferSplitAvailable: splitAvail, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChRuntimeAddr);
+            if (HdrPayloadEquals(candidate, _lastWrittenHdr))
+                return true;
+        }
+
         byte[] seqBytes = new byte[4];
         if (!ReadMem(fd, hdrMuseAddr + 0x8cu, seqBytes)) return false;
         uint curSeq = BitConverter.ToUInt32(seqBytes, 0);
@@ -1056,7 +1125,7 @@ public static unsafe class MusePatcher
         byte[] mmpcmBytes = new byte[4];
         bool curMmpcm = ReadMem(fd, hdrMuseAddr + 0x54u, mmpcmBytes) && BitConverter.ToUInt32(mmpcmBytes, 0) != 0;
 
-        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq, swChCellAvailable: swChCellAvailable, audioBufferSplitAvailable: Trampoline.HasAudioBufferSplitPlugin(), deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChRuntimeAddr);
+        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq, swChCellAvailable: swChCellAvailable, audioBufferSplitAvailable: splitAvail, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChRuntimeAddr);
 
         // 3-step seqlock:
         //   1) odd seq+1 -> signals readers (CodeProbe / Code3B) that a write is in progress
@@ -1066,6 +1135,10 @@ public static unsafe class MusePatcher
         if (!WriteMem(fd, hdrMuseAddr, hdr)) return false;
         if (!WriteMem(fd, hdrMuseAddr + 0x8cu, BitConverter.GetBytes(evenSeq))) return false;
         RecordHdrSeq(musePid, museStartTime, evenSeq);
+        _lastWrittenHdrPid = musePid;
+        _lastWrittenHdrStart = museStartTime;
+        _lastWrittenHdrAddr = hdrMuseAddr;
+        _lastWrittenHdr = hdr;
         return true;
     }
 
@@ -1213,7 +1286,10 @@ public static unsafe class MusePatcher
                 }
 
                 if (hdrMuseAddr != 0)
+                {
                     WriteMem(fd, hdrMuseAddr + 0x54u, BitConverter.GetBytes(1u));
+                    _lastWrittenHdr = null; // Invalidate [M7] HDR cache since +0x54 flipped to 1
+                }
 
                 return new PatchMmpcmResult(true, false, true, applied,
                     patchedCount == mmpcmPatches.Count ? "mmpcm-already-patched" : "mmpcm-applied");

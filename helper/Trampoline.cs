@@ -143,9 +143,10 @@ public static class Trampoline
     public const uint OFF_MMPCM_CAVE_END = 0xbdc4;
 
     // Layout inside verified 0-xref zero-padding of libmmfplayer.so.0.0.0:
-    // file+0x1393e0..0x139d8a (r-xp offset 0x001393e0..0x00139d8a, 2474 B < 0x139da8)
-    // Entire region [0x1393e0 .. 0x139d8a) sits within a SINGLE 4 KiB page (0x139000..0x139fff)!
-    public const uint OFF_3B_CODE           = 0x1393e0; // 186 B (-> 0x13949a)
+    // file+0x1393e0..0x139da6 (r-xp offset 0x001393e0..0x00139da6, 2502 B < 0x139da8)
+    // Entire region [0x1393e0 .. 0x139da6) sits within a SINGLE 4 KiB page (0x139000..0x139fff, 0 new COW pages)!
+    public const uint OFF_3B_CODE           = 0x1393e0; // 148 B (-> 0x139474; tightened [M6], passes p_glist to Code3BHelper)
+    public const uint OFF_SETARGDUP_CODE    = 0x139478; //  34 B (-> 0x13949a; [M6] moved before CodeAutoplugAc3)
     public const uint OFF_AUTOPLUG_AC3_CODE = 0x13949c; //  68 B (Option A/B AC-3 & E-AC-3 OMX skip helper -> 0x1394e0)
     public const uint OFF_3A_CODE           = 0x1394e0; //  56 B (-> 0x139518)
     public const uint OFF_WAIT_MMPCM_CODE   = 0x139518; //  38 B (relocated into 0x139518..0x139540 slack)
@@ -156,11 +157,10 @@ public static class Trampoline
     public const int  HDR_LEN               = 1312;
     public const int  HDR_CREATE_TABLE_OFF  = 0x4e0;    // 5 * 12 B = 60 B -> +0x4e0..+0x51b (inside HDR_LEN = 0x520)
     public const int  HDR_CREATE_TABLE_MAX  = 5;
-    public const uint OFF_SETARGDUP_CODE    = 0x139ac0; //  34 B (g_strdup/gst_util_set_object_arg/g_free wrapper)
-    public const uint OFF_3B_HELPER_CODE    = 0x139ae4; // 180 B (dynamic ch 1/2/3/4/5/6/8 + swChPtr + explicit 6x3/6x4/6x5 + slot9 override)
-    public const uint OFF_ATTACH_PROBE_CODE = 0x139b9c; // 112 B (-> 0x139c0c)
-    public const uint OFF_PROBE_CODE        = 0x139c10; // 378 B (-> 0x139d8a, same 4 KiB page < 0x139da8)
-    public const int  REGION_LEN            = (int)(OFF_PROBE_CODE - OFF_3B_CODE) + 378; // 2474 B
+    public const uint OFF_3B_HELPER_CODE    = 0x139ac0; // 266 B (-> 0x139bca; [M1] GList splice + [M2] 1.0/2.0 rglimiter=false + ch 1..8 dispatch)
+    public const uint OFF_ATTACH_PROBE_CODE = 0x139bcc; // 112 B (-> 0x139c3c)
+    public const uint OFF_PROBE_CODE        = 0x139c3c; // 362 B (-> 0x139da6, same 4 KiB page < 0x139da8)
+    public const int  REGION_LEN            = (int)(OFF_PROBE_CODE - OFF_3B_CODE) + 362; // 2502 B
 
     // Verified 4-byte writable rw-p cell immediately past .bss end (0x14c430; on-disk ELF shdr table offset 0x13c430,
     // strictly before glibc dl-minimal-malloc @ 0x14c778; restored byte-for-byte to disk bytes on RestoreToStock!)
@@ -168,35 +168,39 @@ public static class Trampoline
     public const uint OFF_SW_CHANNELS_DISK  = 0x13c430;
     public static readonly byte[] EXPECTED_SW_CHANNELS_STOCK = Compat.FromHexString("44D50100");
 
-    // Capstone-verified Thumb-2 machine code (Tier 1 + Option 2a live DSP + 3-step hdrSeq seqlock + 3.0/4.0/5.0->5.1 + swChPtr;
-    // CreateTable @ HDR+0x4e0 via addw sb, r7, #0x4e0 -> 07F2E049 so up to 5 DSP slots incl. slot 7 audiobuffersplit fit without moving any other offset)
+    // Capstone- & emulator-verified Thumb-2 machine code @ 0x1393e0 (148 B; [M6] ldm.w sb! + subs.w r8 + cbz):
+    // bl swSetup @ +0x0c, bl audiobinCreateHelper @ +0x54, CreateTable @ HDR+0x4e0 (addw sb, r7, #0x4e0 -> 07F2E049),
+    // PropTable @ HDR+0x90 (incl. [M3] slot 7 output-buffer-duration=8/375), passes r3=r6 (p_glist) to Code3BHelper.
     public static readonly byte[] Code3B = Compat.FromHexString(
         "2DE9F04F85B004460D4616462AF79AFC03900FF2AC1732208046D7F88CA0BFF3" +
-        "5B8F1AF0010F09D0D7F8883033B164209847A8F20108B8F1000FEED178680028" +
-        "00F03780D7F8088007F2E049B8F1000F10D0D9F80020D9F80430D9F808000090" +
-        "019620462946A3F7BBFB09F20C09A8F20108EBE7D7F80C8007F29009B8F1000F" +
-        "11D0D9F80000C0000430285830B1D9F80410D9F808203B4600F022FB09F20C09" +
-        "A8F20108EAE728463946039A534600F029FB002005B0BDE8F08F");
+        "5B8F1AF0010F07D0D7F8883023B164209847B8F10108F0D1786838B3B86870B1" +
+        "804607F2E049B9E80C10CDF800C0019620462946A3F7C4FBB8F10108F3D1F868" +
+        "70B1804607F29009B9E80700C0000430285810B13B4600F00FF8B8F10108F3D1" +
+        "28463946039A334600F02AFB002005B0BDE8F08F");
 
-    // Capstone-verified Thumb-2 wrapper @ 0x139ac0 (34 B):
+    // Capstone-verified Thumb-2 wrapper @ 0x139478 (34 B):
     // void CodeSetArgDup(GObject *obj, const char *prop, const char *val, uint32 *hdr)
     // Always g_strdup's val into writable heap before gst_util_set_object_arg (because libgstreamer 1.22
     // gst_value_deserialize temporarily writes NUL over ')' in-place when parsing "(float)..."!).
     public static readonly byte[] CodeSetArgDup = Compat.FromHexString(
         "F8B504460D461E461046336998470746204629463A4633689847384673699847F8BD");
 
-    // Capstone-verified Thumb-2 helper @ 0x139ae4 (180 B):
-    // Dispatches ch 6/8/5/3/4/other to explicit (mx, vol, slot9Pad6), sets slot 9 override for 3/4/5ch
-    // (3.0/4.0/5.0 -> 5.1 zero-LFE pad), sets slot 4 & slot 8, then calls AttachProbe with r2=1 (odd) when in_ch!=0
-    // so active-track CodeProbe runs slow-path once on buffer #1 to populate *swChPtr (rw-p) and latch lastGen=hdrSeq,
-    // without clobbering *swChPtr during multi-track setup (0x139af6 stays NOP).
+    // Capstone- & emulator-verified Thumb-2 helper @ 0x139ac0 (266 B):
+    // 1) [M1] Stage 1: in-place doubly-linked GList splice moving slot 7 (vab-split) right BEFORE slot 13 (audioresample)
+    //    (immediately after slot 9 F32LE interleaved) when both exist — ~51x fewer audioresample calls on 96/192 kHz TrueHD!
+    // 2) Dispatches ch 6/8/5/3/4/other to explicit (mx, vol, slot9Pad6), sets slot 9 override for 3/4/5ch, slot 4 & slot 8.
+    // 3) [M2]: sets slot 17 (rglimiter) enabled="false" (HDR+0x84) for 1.0/2.0 streams, else limValPtr (HDR+0xf4).
+    // 4) Calls AttachProbe(slots, hdr, in_ch!=0 ? 1 : 0) so CodeProbe populates *swChPtr on buffer #1.
     public static readonly byte[] Code3BHelper = Compat.FromHexString(
-        "2DE9F04704460D4616469A46D5F8083103B100BF00208146062E03D12F6AD5F8" +
-        "288020E0082E03D16F6AD5F828801AE0052E02D1D5F80C7103E0032E06D1D5F8" +
-        "1871D5F82880D5F814910CE0042E06D1D5F81C71D5F81081D5F8149103E0D5F8" +
-        "0071D5F82C80B9F1000F07D0E06C28B1D5F8E8104A462B46FFF7B0FF37B1606A" +
-        "20B1296B3A462B46FFF7A8FFB8F1000F06D0606C20B1696B42462B46FFF79EFF" +
-        "204629460122002E00D1002200F004F8BDE8F087");
+        "2DE9F04704460D4616460BB318680023002704F2680104F2380248B1D0F80080" +
+        "884508BF0346904508BF07464068F4E773B16FB1986858B1B96849B17A689A42" +
+        "06D04A6002B191604760B8607B609F6000208146062E01D12F6A02E0082E03D1" +
+        "6F6AD5F828801AE0052E02D1D5F80C7103E0032E06D1D5F81871D5F82880D5F8" +
+        "14910CE0042E06D1D5F81C71D5F81081D5F8149103E0D5F80071D5F82C80B9F1" +
+        "000F07D0E06C28B1D5F8E8104A462B46FFF782FC37B1606A20B1296B3A462B46" +
+        "FFF77AFCB8F1000F06D0606C20B1696B42462B46FFF770FCD4F88C0058B1D5F8" +
+        "F010D5F8F420731E012B98BFD5F884202B46FFF761FC204629460122002E08BF" +
+        "002200F003F8BDE8F087");
 
     public static readonly byte[] Code3A = Compat.FromHexString(
         "0CF40F8E99F8020070284CF42E8999F8030063284CF429892DE9905028A7BA69" +
@@ -228,7 +232,7 @@ public static class Trampoline
     public static readonly byte[] CodeTrackInfoCap = Compat.FromHexString(
         "D8F8D03D202BC8BF20237047");
 
-    // Capstone-verified Thumb-2 helper @ 0x139b9c (112 B): allocates ProbeState via g_malloc0(0x20)
+    // Capstone-verified Thumb-2 helper @ 0x139bcc (112 B): allocates ProbeState via g_malloc0(0x20)
     // and attaches GST_PAD_PROBE_TYPE_BUFFER (0x10) on slot 4 ("audioconvert") "sink" pad with GDestroyNotify = g_free.
     public static readonly byte[] AttachProbe = Compat.FromHexString(
         "2DE9F04182B004460D461646606A60B3D5F8E010D5F8C0309847074628B32020" +
@@ -236,32 +240,32 @@ public static class Trampoline
         "D5F8F810002E01D14FF0FF3181616969009138461021D5F8FC204346D5F8C4C0" +
         "E0473846D5F8C830984702B0BDE8F081");
 
-    // 18-byte retired CodeProbe stub @ 0x139c10..0x139c21: identical to CodeProbe[0..18] except
+    // 18-byte retired CodeProbe stub @ 0x139c3c..0x139c4d: identical to CodeProbe[0..18] except
     // bytes +12..+15 (01D1 0120 = bne +2; movs r0, #1) are replaced with (00BF 0220 = nop; movs r0, #2 = GST_PAD_PROBE_REMOVE).
     // Preserved across live teardown when libgstmmpcmsink.so is mapped so any active/paused pad probe self-removes safely.
     public static readonly byte[] CodeProbeRetiredStub = Compat.FromHexString(
         "5368D3F88C10D2F800C0614500BF02207047");
     public static readonly byte[] CodeProbeRetirePatch = Compat.FromHexString("00BF0220");
 
-    // Capstone-verified Thumb-2 GST_PAD_PROBE_TYPE_BUFFER callback @ 0x139c10 (378 B, 8-byte AAPCS aligned):
+    // Capstone- & emulator-verified Thumb-2 GST_PAD_PROBE_TYPE_BUFFER callback @ 0x139c3c (362 B):
     // Fast-path: exits in 5 instructions when hdrSeq == state->lastGen.
-    // Slow-path: seqlock read (dmb ish, skip on odd or s1 != s2), reads channel count on slot 4 sinkpad,
-    // writes live in_ch into *swChPtr (rw-p), dispatches ch 6/8/5/3/4/other (explicit 6x3/6x4/6x5/6x6/8x8),
-    // updates slot 8 ("volume"), slot 17 ("enabled"), slot 4 ("mix-matrix") via CodeSetArgDup + direct klass->set_caps
-    // (or slot 9 "caps" on outputMode switch).
+    // Slow-path: seqlock LDM/STM HDR snapshot (dmb ish, skip on odd or s1 != s2), reads channel count on slot 4 sinkpad,
+    // writes live in_ch into *swChPtr (rw-p), dispatches ch 6/8/5/3/4/other (explicit 6x3/6x4/6x5/6x6/8x8;
+    // [M2] forces rglimiter enabled="false" via HDR+0x84 on 1.0/2.0 other branch), updates slot 8/17/4 via CodeSetArgDup
+    // + direct klass->set_caps (or slot 9 "caps" on outputMode switch).
     public static readonly byte[] CodeProbe = Compat.FromHexString(
         "5368D3F88C10D2F800C0614501D1012070472DE9F04F8DB0044615460E461F46" +
-        "16F0010F40F0A580BFF35B8F386A0290786A0390D7F80C010490B86A0590F86A" +
-        "0690D7F810010790D7F814010890D7F818010A90D7F81C010B90D7F8F480D7F8" +
-        "EC90D7F8F8A0BFF35B8FD7F88C00B04240F07F802046D7F8CC30984783460028" +
-        "00F077802E600020019058460021D7F8D030984728B1D7F8E41001AAD7F8D430" +
-        "98470198D7F8083103B118604B46062802D1029A059917E0082802D1039A0599" +
-        "12E0052801D1049A02E0032803D10A9A0599089B08E0042803D10B9A0799089B" +
-        "02E0D7F80021069900920993E86828B121B10A46796B3B46FFF7DAFE686940B1" +
-        "B8F1000F05D0D7F8F01042463B46FFF7CFFEA86848B3009A1AB1396B3B46FFF7" +
-        "C7FEA86982450BD0C5F818A02869E0B1099AD2B1D7F8E8103B46FFF7B9FE14E0" +
-        "A868D0F8BC0080B1D7F8CC309847804658B1A8680368D3F80C3113B159464246" +
-        "98474046D7F8D83098475846D7F8D830984701200DB0BDE8F08F");
+        "16F0010F40F09D80BFF35B8F0DF2080807F2200C9CE80F00A8E80F0007F20C1C" +
+        "9CE80F0288E80F02D7F8F480D7F8EC90D7F8F8A0BFF35B8FD7F88C00B04240F0" +
+        "80802046D7F8CC3098478346002800F078802E600020019058460021D7F8D030" +
+        "984728B1D7F8E41001AAD7F8D43098470198D7F8083103B118604B46062801D1" +
+        "029A02E0082802D1039A049914E0052801D1069A02E0032803D1099A0499089B" +
+        "0AE0042803D10A9A0799089B04E0D7F800210599D7F8848000920B93E86828B1" +
+        "21B10A46796B3B46FFF7A8FB686940B1B8F1000F05D0D7F8F01042463B46FFF7" +
+        "9DFBA86848B3009A1AB1396B3B46FFF795FBA86982450BD0C5F818A02869E0B1" +
+        "0B9AD2B1D7F8E8103B46FFF787FB14E0A868D0F8BC0080B1D7F8CC3098478046" +
+        "58B1A8680368D3F80C3113B15946424698474046D7F8D83098475846D7F8D830" +
+        "984701200DB0BDE8F08F");
 
     // Tightened 76 B MmpcmCave (ChunkStub 10 B + DurStub 22 B + BpmStub 44 B):
     // Fits BOTH S90C (0xba0c..0xbdc3) AND S95H's exact 76 B zero cave (0xbd78..0xbdc3)!
@@ -713,13 +717,21 @@ public static class Trampoline
         bool limActive = plan.EnableDsp && plan.LimiterEnabled && (plan.BaseGainDb > 0.05 || plan.DialogBoostDb > 0.05);
         uint limValPtr = limActive ? truePtr : falsePtr;
 
+        // [M3]: Fixed inline strings in reclaimed 48 B HDR+0x58..+0x87 gap (0 B taken from StringPool!):
+        //   +0x58..+0x6e (23 B): "output-buffer-duration\0"
+        //   +0x6f..+0x74 ( 6 B): "8/375\0" (21.333 ms = exact 1024 frames @ 48 kHz / 2048 @ 96 kHz / 4096 @ 192 kHz, zero VLA wrap!)
+        //   +0x84..+0x87 ( 4 B): falsePtr (for [M2] channel-aware rglimiter=false on 1.0/2.0 streams)
+        uint outBufDurPropPtr = hdrMuseAddr + 0x58u;
+        uint outBufDurValPtr  = hdrMuseAddr + 0x6fu;
+
         var staticProps = new List<(uint slot, uint propPtr, uint valPtr)>(4);
         if (runCode3B)
         {
             staticProps.Add((9,  capsPropPtr,      slot9CapsPtr));
-            staticProps.Add((17, enabledPropPtr,   limValPtr));
             staticProps.Add((15, ditheringPropPtr, zeroStrPtr));
             staticProps.Add((16, capsPropPtr,      capsS24Ptr));
+            if (audioBufferSplitAvailable)
+                staticProps.Add((7, outBufDurPropPtr, outBufDurValPtr));
         }
 
         // Variable strings follow fixed strings in single-page HDR StringPool
@@ -839,7 +851,13 @@ public static class Trampoline
         bw.Write(sinkName); // +0x48..+0x53 ("mmpcmsink\0\0\0")
         bw.Write(mmpcmReady ? 1u : 0u); // +0x54..+0x57 mmpcmReady handshake flag
 
-        // CreateTable @ +0x4e0 (up to 5 * 12 B = 60 B -> +0x4e0..+0x51b; +0x58..+0x87 reserved)
+        // Reclaimed 48 B gap @ +0x58..+0x87 ([M6]/[M3]/[M2], 0 B taken from StringPool!)
+        Encoding.ASCII.GetBytes("output-buffer-duration").CopyTo(buf, 0x58); // +0x58..+0x6e (23 B incl. NUL)
+        Encoding.ASCII.GetBytes("8/375").CopyTo(buf, 0x6f);                  // +0x6f..+0x74 ( 6 B incl. NUL)
+        ms.Position = 0x84;
+        bw.Write(falsePtr); // +0x84..+0x87 falsePtr ("false" for [M2] 1.0/2.0 rglimiter disable)
+
+        // CreateTable @ +0x4e0 (up to 5 * 12 B = 60 B -> +0x4e0..+0x51b)
         if (creates.Length > HDR_CREATE_TABLE_MAX)
             throw new InvalidOperationException($"HDR CreateTable overflow: {creates.Length} > {HDR_CREATE_TABLE_MAX}");
         ms.Position = HDR_CREATE_TABLE_OFF;

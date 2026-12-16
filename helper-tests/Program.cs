@@ -34,15 +34,15 @@ public static partial class TestRunner
 
         // 1. Verify Trampoline geometry sits inside a single 4 KiB page (0x139000..0x139fff) and < 0x139da8
         Assert(Trampoline.OFF_3B_CODE == 0x1393e0, "OFF_3B_CODE");
-        Assert(Trampoline.OFF_3B_CODE + (uint)Trampoline.Code3B.Length <= Trampoline.OFF_AUTOPLUG_AC3_CODE, "Code3B/CodeAutoplugAc3 overlap");
+        Assert(Trampoline.OFF_3B_CODE + (uint)Trampoline.Code3B.Length <= Trampoline.OFF_SETARGDUP_CODE, "Code3B/CodeSetArgDup overlap");
+        Assert(Trampoline.OFF_SETARGDUP_CODE + (uint)Trampoline.CodeSetArgDup.Length <= Trampoline.OFF_AUTOPLUG_AC3_CODE, "CodeSetArgDup/CodeAutoplugAc3 overlap");
         Assert(Trampoline.OFF_AUTOPLUG_AC3_CODE + (uint)Trampoline.CodeAutoplugAc3.Length <= Trampoline.OFF_3A_CODE, "CodeAutoplugAc3/Code3A overlap");
         Assert(Trampoline.OFF_3A_CODE + (uint)Trampoline.Code3A.Length <= Trampoline.OFF_WAIT_MMPCM_CODE, "Code3A overlap");
         Assert(Trampoline.OFF_WAIT_MMPCM_CODE + (uint)Trampoline.CodeWaitMmpcm.Length <= Trampoline.OFF_INI_CODE, "CodeWaitMmpcm overlap");
         Assert(Trampoline.OFF_INI_CODE + (uint)Trampoline.CodeIni.Length <= Trampoline.OFF_TRACKCAP_CODE, "CodeIni overlap");
         Assert(Trampoline.OFF_TRACKCAP_CODE + (uint)Trampoline.CodeTrackCap.Length <= Trampoline.OFF_TRACKINFOCAP_CODE, "CodeTrackCap overlap");
         Assert(Trampoline.OFF_TRACKINFOCAP_CODE + (uint)Trampoline.CodeTrackInfoCap.Length <= Trampoline.OFF_HDR, "CodeTrackInfoCap overlap");
-        Assert(Trampoline.OFF_HDR + (uint)Trampoline.HDR_LEN <= Trampoline.OFF_SETARGDUP_CODE, "HDR/CodeSetArgDup overlap");
-        Assert(Trampoline.OFF_SETARGDUP_CODE + (uint)Trampoline.CodeSetArgDup.Length <= Trampoline.OFF_3B_HELPER_CODE, "CodeSetArgDup/Code3BHelper overlap");
+        Assert(Trampoline.OFF_HDR + (uint)Trampoline.HDR_LEN <= Trampoline.OFF_3B_HELPER_CODE, "HDR/Code3BHelper overlap");
         Assert(Trampoline.OFF_3B_HELPER_CODE + (uint)Trampoline.Code3BHelper.Length <= Trampoline.OFF_ATTACH_PROBE_CODE, "Code3BHelper/AttachProbe overlap");
         Assert(Trampoline.OFF_ATTACH_PROBE_CODE + (uint)Trampoline.AttachProbe.Length <= Trampoline.OFF_PROBE_CODE, "AttachProbe/CodeProbe overlap");
         Assert(Trampoline.OFF_PROBE_CODE + (uint)Trampoline.CodeProbe.Length <= 0x139da8, "0-xref end overflow");
@@ -259,7 +259,11 @@ public static partial class TestRunner
         byte[] hdrNoSplit = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, cfg, pTv, mmpcmReady: false, hdrSeq: 4u, audioBufferSplitAvailable: false);
         Assert(BitConverter.ToUInt32(hdrNoSplit, 0x08) == 4u && BitConverter.ToUInt32(hdrNoSplit, Trampoline.HDR_CREATE_TABLE_OFF) == 8u,
             "Fallback creates == 4 (starting at slot 8 volume) when audiobuffersplit plugin is absent");
-        Assert(BitConverter.ToUInt32(hdr, 0x0c) == 4u, "staticProps == 4 (slot9, slot17, slot15 dithering=0, slot16)");
+        Assert(BitConverter.ToUInt32(hdrNoSplit, 0x0c) == 3u, "Fallback staticProps == 3 when audiobuffersplit plugin is absent");
+        Assert(BitConverter.ToUInt32(hdr, 0x0c) == 4u, "staticProps == 4 (slot9, slot15 dithering=0, slot16, slot7 output-buffer-duration=8/375)");
+        Assert(ReadCString(hdr, hdrAddr + 0x58u) == "output-buffer-duration", "[M3] HDR+0x58 holds output-buffer-duration");
+        Assert(ReadCString(hdr, hdrAddr + 0x6fu) == "8/375", "[M3] HDR+0x6f holds 8/375");
+        Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x84)) == "false", "[M2] HDR+0x84 falsePtr points to false");
         Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x20)).StartsWith("<<"), "mx6Ptr valid 6x6 in single-page HDR");
         Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x24)).StartsWith("<<"), "mx8Ptr valid 8x8 in single-page HDR");
         Assert(ReadCString(hdr, BitConverter.ToUInt32(hdr, 0x10c)).StartsWith("<<"), "mx5Ptr valid 6x5 in single-page HDR");
@@ -318,8 +322,9 @@ public static partial class TestRunner
         Assert(!Trampoline.ComputeEffectiveDsp(bothAc3Eac3Cfg, opticalPt).ForceSwEac3, "Optical MUST NEVER enable ForceSwEac3");
         Assert(!Trampoline.ComputeEffectiveDsp(bothAc3Eac3Cfg, btLingeringPt).ForceSwEac3, "Bluetooth MUST NEVER enable ForceSwEac3");
         Assert(!Trampoline.ComputeEffectiveDsp(bothAc3Eac3Cfg, unknownOut).ForceSwEac3, "Unknown output MUST NEVER enable ForceSwEac3");
-        // Verify PropTable contains slot 15 dithering=0
+        // Verify PropTable contains slot 15 dithering=0 and [M3] slot 7 output-buffer-duration=8/375
         bool foundDitherZero = false;
+        bool foundSplitDur = false;
         for (int pIdx = 0; pIdx < 4; pIdx++)
         {
             int pOff = 0x90 + pIdx * 12;
@@ -327,8 +332,10 @@ public static partial class TestRunner
             string pName = ReadCString(hdr, BitConverter.ToUInt32(hdr, pOff + 4));
             string pVal  = ReadCString(hdr, BitConverter.ToUInt32(hdr, pOff + 8));
             if (slot == 15 && pName == "dithering" && pVal == "0") foundDitherZero = true;
+            if (slot == 7 && pName == "output-buffer-duration" && pVal == "8/375") foundSplitDur = true;
         }
         Assert(foundDitherZero, "Option 2a must explicitly set slot 15 dithering=0");
+        Assert(foundSplitDur, "[M3] PropTable must set slot 7 output-buffer-duration=8/375 (exact 1024/2048/4096 frames)");
 
         // 6b. Option 2a Original/Bit-Exact: DSP chain STILL instantiated (creates == 5) with volume=1.0, rglimiter enabled=false, mix-matrix=<>, dithering=0
         byte[] hdrOrig = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, origCfg, pOrig, mmpcmReady: true, hdrSeq: 2u);
@@ -396,6 +403,8 @@ public static partial class TestRunner
 
         byte[] region = Trampoline.BuildInitRegion(hdr);
         Assert(region.Length == Trampoline.REGION_LEN, "Region length");
+        Assert(region.AsSpan((int)(Trampoline.OFF_SETARGDUP_CODE - Trampoline.OFF_3B_CODE), Trampoline.CodeSetArgDup.Length)
+            .SequenceEqual(Trampoline.CodeSetArgDup), "CodeSetArgDup embedded at [M6] offset 0x139478");
         Assert(region.AsSpan((int)(Trampoline.OFF_AUTOPLUG_AC3_CODE - Trampoline.OFF_3B_CODE), Trampoline.CodeAutoplugAc3.Length)
             .SequenceEqual(Trampoline.CodeAutoplugAc3), "CodeAutoplugAc3 embedded in InitRegion");
         Assert(region.AsSpan((int)(Trampoline.OFF_WAIT_MMPCM_CODE - Trampoline.OFF_3B_CODE), Trampoline.CodeWaitMmpcm.Length)
@@ -410,6 +419,44 @@ public static partial class TestRunner
             .SequenceEqual(Trampoline.AttachProbe), "AttachProbe embedded in InitRegion");
         Assert(region.AsSpan((int)(Trampoline.OFF_PROBE_CODE - Trampoline.OFF_3B_CODE), Trampoline.CodeProbe.Length)
             .SequenceEqual(Trampoline.CodeProbe), "CodeProbe embedded in InitRegion");
+
+        // 6e. Wave 3B [M5] Thumb-2 MOV.W imm32 encoder/decoder + dynamic queue2 sizing + [M7] HDR payload dedup
+        foreach (uint mib in new uint[] { 5, 8, 12, 15, 16, 24, 32, 48, 64, 96, 128 })
+        {
+            uint val = mib << 20;
+            foreach (uint rd in new uint[] { 0, 2, 3, 6, 7, 12 })
+            {
+                Assert(SemanticPatcher.TryEncodeThumb2MovWImm(rd, val, out byte[] insn), $"[M5] encode {mib} MiB r{rd}");
+                Assert(SemanticPatcher.TryDecodeThumb2MovWImm(insn, out uint decRd, out uint decVal), $"[M5] decode {mib} MiB r{rd}");
+                Assert(decRd == rd && decVal == val, $"[M5] round-trip mismatch {mib} MiB r{rd}: got r{decRd} 0x{decVal:x}");
+            }
+        }
+        Assert(SemanticPatcher.TryEncodeThumb2MovWImm(3, 0x00500000u, out var enc5r3) && Compat.ToHexString(enc5r3) == "4FF4A003", "[M5] 5 MiB r3 exact stock match");
+        Assert(SemanticPatcher.TryEncodeThumb2MovWImm(3, 0x00F00000u, out var enc15r3) && Compat.ToHexString(enc15r3) == "4FF47003", "[M5] 15 MiB r3 exact stock match");
+        Assert(SemanticPatcher.TryEncodeThumb2MovWImm(3, 0x02000000u, out var enc32r3) && Compat.ToHexString(enc32r3) == "4FF00073", "[M5] 32 MiB r3 exact match");
+        Assert(SemanticPatcher.TryEncodeThumb2MovWImm(7, 0x02000000u, out var enc32r7) && Compat.ToHexString(enc32r7) == "4FF00077", "[M5] 32 MiB r7 exact match");
+        Assert(SemanticPatcher.TryEncodeThumb2MovWImm(6, 0x02000000u, out var enc32r6) && Compat.ToHexString(enc32r6) == "4FF00076", "[M5] 32 MiB r6 exact match");
+        Assert(SemanticPatcher.TryEncodeThumb2MovWImm(3, 0x04000000u, out var enc64r3) && Compat.ToHexString(enc64r3) == "4FF08063", "[M5] 64 MiB r3 exact match");
+        Assert(SemanticPatcher.SelectQueue2TargetBytes(64u << 20, vodTuningEnabled: false) == 0u, "[M5] VodBufferTuning=false -> 0 (stock)");
+        Assert(SemanticPatcher.SelectQueue2TargetBytes(32u << 20, vodTuningEnabled: true) == (32u << 20), "[M5] 32 MiB cgroup cap preserved");
+        var q2p5m = patches.First(p => p.Label == "mmf_q2_5m_1");
+        var q2cap = patches.First(p => p.Label == "mmf_q2_cap_3");
+        Assert(SemanticPatcher.ResolveQueue2PatchBytes(q2p5m, vodTuningEnabled: false, 0u).SequenceEqual(q2p5m.Expected), "[M5] VodBufferTuning=false keeps 5m stock");
+        Assert(SemanticPatcher.ResolveQueue2PatchBytes(q2cap, vodTuningEnabled: false, 0u).SequenceEqual(q2cap.Expected), "[M5] VodBufferTuning=false keeps cap stock");
+        Assert(SemanticPatcher.ResolveQueue2PatchBytes(q2p5m, vodTuningEnabled: true, 32u << 20).SequenceEqual(enc32r3), "[M5] 32 MiB cgroup cap patches 5m_1 to 4FF00073");
+        Assert(SemanticPatcher.ResolveQueue2PatchBytes(q2cap, vodTuningEnabled: true, 32u << 20).SequenceEqual(enc32r6), "[M5] 32 MiB cgroup cap patches cap_3 to 4FF00076");
+        Assert(MusePatcher.IsSameRegisterQueue2MovW(enc32r3, q2p5m.Expected) && MusePatcher.IsSameRegisterQueue2MovW(enc64r3, q2p5m.Expected), "[M5] same-register mov.w accepted on reattach");
+        Assert(!MusePatcher.IsSameRegisterQueue2MovW(enc32r7, q2p5m.Expected), "[M5] wrong-register mov.w rejected");
+
+        byte[] hdrSeq2 = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, livingCinemaCfg, pLiving, mmpcmReady: true, hdrSeq: 2u);
+        byte[] hdrSeq8 = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, livingCinemaCfg, pLiving, mmpcmReady: true, hdrSeq: 8u);
+        Assert(MusePatcher.HdrPayloadEquals(hdrSeq2, hdrSeq8), "[M7] HdrPayloadEquals ignores hdrSeq (+0x8c..+0x8f)");
+        var tvDspOnlyChange = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "living-room", TvParityGainDb = 6.0, DialogBoostDb = 0.0, LimiterEnabled = true, TvDspGuardMode = "keep-tone" };
+        byte[] hdrGuardDiff = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, tvDspOnlyChange, Trampoline.ComputeEffectiveDsp(tvDspOnlyChange, tvSpk), mmpcmReady: true, hdrSeq: 10u);
+        Assert(MusePatcher.HdrPayloadEquals(hdrSeq2, hdrGuardDiff), "[M7] TvDspGuardMode-only change produces identical HDR payload (skip write & hdrSeq bump)");
+        byte[] hdrMmpcmDiff = Trampoline.BuildHdr(mmfBase, hdrAddr, syms, livingCinemaCfg, pLiving, mmpcmReady: false, hdrSeq: 12u);
+        Assert(!MusePatcher.HdrPayloadEquals(hdrSeq2, hdrMmpcmDiff), "[M7] mmpcmReady change detected");
+        Assert(!MusePatcher.HdrPayloadEquals(hdrSeq2, hdrOrig), "[M7] DSP plan change detected");
 
         // 7. Verify OutputDetector parsing (SpeakerSelection map + dec0 telemetry + active path classification)
         var parsedTv = OutputDetector.Parse(
