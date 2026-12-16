@@ -42,6 +42,7 @@ internal interface IHdmiSysOps
     int DeleteModule(string modName, out int errno);
     bool WriteSysfsOne(string path);
     bool IoctlEdidDataReload(string videoDevPath, out int errno);
+    bool TryAcquireEdidLock(int timeoutMs, out IDisposable? acquired, out string error);
     void SleepMs(int ms);
     void PersistStateFile(bool edidHooked, bool loopbackActive, int? activePort);
     bool TryReadPersistedState(out bool edidHooked, out bool loopbackActive, out int? activePort);
@@ -318,6 +319,13 @@ internal sealed unsafe class LinuxHdmiSysOps : IHdmiSysOps
         }
     }
 
+    public bool TryAcquireEdidLock(int timeoutMs, out IDisposable? acquired, out string error)
+    {
+        bool ok = CrossShardLock.TryAcquire(CrossShardLock.DefaultLockPath, timeoutMs, out CrossShardLock? lk, out error);
+        acquired = lk;
+        return ok;
+    }
+
     public void SleepMs(int ms) => Thread.Sleep(ms);
 
     public void PersistStateFile(bool edidHooked, bool loopbackActive, int? activePort)
@@ -485,6 +493,8 @@ internal sealed class HdmiPassthroughController
     private readonly Dictionary<int, int> _hpdRetryCounts = new();
     private DateTime _nextHpdRetryUtc = DateTime.MinValue;
     private DateTime? _awakeSinceUtc;
+    private DateTime _nextEdidRetryUtc = DateTime.MinValue;
+    private string _lastTransientEdidErr = "";
     private string _lastTransientLpErr = "";
     private DateTime _nextLpRetryUtc = DateTime.MinValue;
     private HdmiPassthroughSnapshot _snapshot = HdmiPassthroughSnapshot.Disabled;
@@ -514,6 +524,8 @@ internal sealed class HdmiPassthroughController
             Consider(_awakeSinceUtc.Value.AddSeconds(WakeSettleSeconds));
         if (_nextLpRetryUtc > nowUtc && _snapshot.State == "armed-idle" && !string.IsNullOrEmpty(_lastTransientLpErr))
             Consider(_nextLpRetryUtc);
+        if (_nextEdidRetryUtc > nowUtc && !_edidHooked && !string.IsNullOrEmpty(_lastTransientEdidErr))
+            Consider(_nextEdidRetryUtc);
         if (_nextHpdRetryUtc > nowUtc)
             Consider(_nextHpdRetryUtc);
         return best;
@@ -595,6 +607,8 @@ internal sealed class HdmiPassthroughController
             _preflightAttempted = false;
             _failClosedReason = "";
             _awakeSinceUtc = null;
+            _nextEdidRetryUtc = DateTime.MinValue;
+            _lastTransientEdidErr = "";
             _lastTransientLpErr = "";
             _nextLpRetryUtc = DateTime.MinValue;
             _everActive = false;
@@ -668,6 +682,8 @@ internal sealed class HdmiPassthroughController
         if (pmState != 1)
         {
             _awakeSinceUtc = null;
+            _nextEdidRetryUtc = DateTime.MinValue;
+            _lastTransientEdidErr = "";
             _lastTransientLpErr = "";
             _nextLpRetryUtc = DateTime.MinValue;
             return UpdateSnapshot(
@@ -735,33 +751,69 @@ internal sealed class HdmiPassthroughController
         // 6. Manage resident vab_edid hook (when eARC active & settled)
         if (cfg.HdmiPassthroughEdid && !_edidHooked)
         {
-            if (onBeforeBlockingWork != null)
+            if (nowUtc >= _nextEdidRetryUtc)
             {
-                var armSnap = UpdateSnapshot(
-                    enabled: true, state: "starting", reason: "arming-edid",
-                    loopbackActive: _loopbackActive, edidHooked: false,
-                    activePort: activePort, pmState: pmState,
-                    vermagic: _plan.Vermagic, failClosedReason: "");
-                onBeforeBlockingWork(armSnap);
+                if (onBeforeBlockingWork != null)
+                {
+                    var armSnap = UpdateSnapshot(
+                        enabled: true, state: "starting", reason: "arming-edid",
+                        loopbackActive: _loopbackActive, edidHooked: false,
+                        activePort: activePort, pmState: pmState,
+                        vermagic: _plan.Vermagic, failClosedReason: "");
+                    onBeforeBlockingWork(armSnap);
+                }
+                string? hookErr = InstallEdidHook(activePort);
+                if (!string.IsNullOrEmpty(hookErr))
+                {
+                    if (string.Equals(hookErr, "edid-lock-timeout", StringComparison.Ordinal))
+                    {
+                        // Transient cross-shard lock contention with vetro-lldv-bridge: retry cleanly after cooldown
+                        _lastTransientEdidErr = hookErr;
+                        _nextEdidRetryUtc = nowUtc.AddSeconds(TransientRetryCooldownSeconds);
+                        return UpdateSnapshot(
+                            enabled: true,
+                            state: "standby-wait",
+                            reason: hookErr,
+                            loopbackActive: _loopbackActive,
+                            edidHooked: false,
+                            activePort: activePort,
+                            pmState: pmState,
+                            vermagic: _plan.Vermagic,
+                            failClosedReason: "");
+                    }
+                    _failClosedReason = hookErr;
+                    return UpdateSnapshot(
+                        enabled: true,
+                        state: "preflight-blocked",
+                        reason: hookErr,
+                        loopbackActive: _loopbackActive,
+                        edidHooked: false,
+                        activePort: activePort,
+                        pmState: pmState,
+                        vermagic: _plan.Vermagic,
+                        failClosedReason: hookErr);
+                }
+                _lastTransientEdidErr = "";
+                _nextEdidRetryUtc = DateTime.MinValue;
             }
-            string? hookErr = InstallEdidHook(activePort);
-            if (!string.IsNullOrEmpty(hookErr))
+            else if (!string.IsNullOrEmpty(_lastTransientEdidErr))
             {
-                _failClosedReason = hookErr;
                 return UpdateSnapshot(
                     enabled: true,
-                    state: "preflight-blocked",
-                    reason: hookErr,
+                    state: "standby-wait",
+                    reason: _lastTransientEdidErr,
                     loopbackActive: _loopbackActive,
                     edidHooked: false,
                     activePort: activePort,
                     pmState: pmState,
                     vermagic: _plan.Vermagic,
-                    failClosedReason: hookErr);
+                    failClosedReason: "");
             }
         }
         else if (!cfg.HdmiPassthroughEdid && _edidHooked)
         {
+            _lastTransientEdidErr = "";
+            _nextEdidRetryUtc = DateTime.MinValue;
             if (onBeforeBlockingWork != null)
             {
                 var disarmSnap = UpdateSnapshot(
@@ -907,22 +959,27 @@ internal sealed class HdmiPassthroughController
             _sys.PersistStateFile(_edidHooked, _loopbackActive, activePort);
             return null;
         }
-        byte[] ko = KoHollower.BuildEdidModule(_plan);
-        int rc = _sys.FinitModule(KoHollower.ModNameEdid, ko, out int errno);
-        if (rc != 0 && errno != ERRNO_EEXIST)
+        if (!_sys.TryAcquireEdidLock(CrossShardLock.DefaultTimeoutMs, out IDisposable? edidLock, out string lockErr))
+            return string.IsNullOrEmpty(lockErr) ? "edid-lock-timeout" : lockErr;
+        using (edidLock)
         {
-            if (errno == ERRNO_ENODEV) return "one-connect-unsupported";
-            if (errno == ERRNO_EINVAL) return "edid-guard-mismatch";
-            if (errno == ERRNO_ERANGE) return "edid-bl-out-of-range";
-            return $"edid-insmod-failed(errno={errno})";
+            byte[] ko = KoHollower.BuildEdidModule(_plan);
+            int rc = _sys.FinitModule(KoHollower.ModNameEdid, ko, out int errno);
+            if (rc != 0 && errno != ERRNO_EEXIST)
+            {
+                if (errno == ERRNO_ENODEV) return "one-connect-unsupported";
+                if (errno == ERRNO_EINVAL) return "edid-guard-mismatch";
+                if (errno == ERRNO_ERANGE) return "edid-bl-out-of-range";
+                return $"edid-insmod-failed(errno={errno})";
+            }
+            _edidHooked = true;
+            ResetHpdTracking();
+            _sys.PersistStateFile(_edidHooked, _loopbackActive, activePort);
+            TriggerGuardedEdidReload(activePort, out bool hpdHandled, lockAlreadyHeld: true);
+            if (activePort.HasValue && hpdHandled)
+                _hpdRefreshedPorts.Add(activePort.Value);
+            return null;
         }
-        _edidHooked = true;
-        ResetHpdTracking();
-        _sys.PersistStateFile(_edidHooked, _loopbackActive, activePort);
-        TriggerGuardedEdidReload(activePort, out bool hpdHandled);
-        if (activePort.HasValue && hpdHandled)
-            _hpdRefreshedPorts.Add(activePort.Value);
-        return null;
     }
 
     private void ResetHpdTracking()
@@ -944,19 +1001,25 @@ internal sealed class HdmiPassthroughController
 
     private void UninstallEdidHook(int? pmState, int? activePort)
     {
-        if (_sys.IsModuleLoaded(KoHollower.ModNameEdid))
+        // Best-effort cross-shard lock so rmmod + DATA_RELOAD + HPD stay serialized with vetro-lldv-bridge
+        // without ever blocking disable/teardown indefinitely if a peer were wedged.
+        _ = _sys.TryAcquireEdidLock(CrossShardLock.RestoreTimeoutMs, out IDisposable? edidLock, out _);
+        using (edidLock)
         {
-            _sys.DeleteModule(KoHollower.ModNameEdid, out _);
-        }
-        _edidHooked = _sys.IsModuleLoaded(KoHollower.ModNameEdid);
-        ResetHpdTracking();
-        if (_edidHooked || _loopbackActive)
-            _sys.PersistStateFile(_edidHooked, _loopbackActive, activePort);
-        else
-            _sys.DeleteStateFileAndKmodDir();
+            if (_sys.IsModuleLoaded(KoHollower.ModNameEdid))
+            {
+                _sys.DeleteModule(KoHollower.ModNameEdid, out _);
+            }
+            _edidHooked = _sys.IsModuleLoaded(KoHollower.ModNameEdid);
+            ResetHpdTracking();
+            if (_edidHooked || _loopbackActive)
+                _sys.PersistStateFile(_edidHooked, _loopbackActive, activePort);
+            else
+                _sys.DeleteStateFileAndKmodDir();
 
-        if (!_edidHooked && pmState == 1)
-            TriggerGuardedEdidReload(activePort, out _);
+            if (!_edidHooked && pmState == 1)
+                TriggerGuardedEdidReload(activePort, out _, lockAlreadyHeld: true);
+        }
     }
 
     private static int? SourceTypeToPort(int? srcType) =>
@@ -1015,7 +1078,7 @@ internal sealed class HdmiPassthroughController
         return $"lp-insmod-failed(errno={errno})";
     }
 
-    // Guarded one-shot 1.5 s HPD pulse for a single HDMI port (1..4) inside sdp-hdmi/get..put.
+    // Guarded one-shot 1.5 s HPD pulse for a single HDMI port (1..4) inside cross-shard flock + sdp-hdmi/get..put.
     // Returns true if HPD pulsed (-ENOENT / 0) OR port was dynamically identified as earc_port_on_board (-EACCES).
     internal bool TriggerGuardedHpdPulse(int port, out int errno)
     {
@@ -1027,29 +1090,37 @@ internal sealed class HdmiPassthroughController
         if (_sys.GetPmState() != 1)
             return false;
 
-        if (!_sys.WriteSysfsOne(_sdpGetPath))
+        if (!_sys.TryAcquireEdidLock(CrossShardLock.DefaultTimeoutMs, out IDisposable? edidLock, out _))
+        {
+            errno = ERRNO_EBUSY;
             return false;
-        try
-        {
-            byte[] hpdKo = KoHollower.BuildHpdModule(_plan, port - 1, 1500);
-            int rc = _sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out errno);
-            return rc == 0 || errno == ERRNO_ENOENT || errno == ERRNO_EACCES;
         }
-        finally
+        using (edidLock)
         {
-            for (int attempt = 0; attempt < 3; attempt++)
+            if (!_sys.WriteSysfsOne(_sdpGetPath))
+                return false;
+            try
             {
-                if (_sys.WriteSysfsOne(_sdpPutPath)) break;
-                _sys.SleepMs(50);
+                byte[] hpdKo = KoHollower.BuildHpdModule(_plan, port - 1, 1500);
+                int rc = _sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out errno);
+                return rc == 0 || errno == ERRNO_ENOENT || errno == ERRNO_EACCES;
+            }
+            finally
+            {
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    if (_sys.WriteSysfsOne(_sdpPutPath)) break;
+                    _sys.SleepMs(50);
+                }
             }
         }
     }
 
-    // Strict try/finally around sdp-hdmi/get .. VIDIOC_S_CTRL DATA_RELOAD .. HPD pulse .. sdp-hdmi/put
+    // Strict try/finally around cross-shard flock + sdp-hdmi/get .. VIDIOC_S_CTRL DATA_RELOAD .. HPD pulse .. sdp-hdmi/put
     // Prevents any sdp-hdmi power refcount leak (which would cause SIGBUS / MICOM WDC reboot in standby!)
-    internal bool TriggerGuardedEdidReload(int? activePort) => TriggerGuardedEdidReload(activePort, out _);
+    internal bool TriggerGuardedEdidReload(int? activePort) => TriggerGuardedEdidReload(activePort, out _, lockAlreadyHeld: false);
 
-    internal bool TriggerGuardedEdidReload(int? activePort, out bool hpdHandled)
+    internal bool TriggerGuardedEdidReload(int? activePort, out bool hpdHandled, bool lockAlreadyHeld = false)
     {
         hpdHandled = false;
         if (string.IsNullOrEmpty(_videoDev) || string.IsNullOrEmpty(_sdpGetPath) || string.IsNullOrEmpty(_sdpPutPath))
@@ -1057,40 +1128,46 @@ internal sealed class HdmiPassthroughController
         if (_sys.GetPmState() != 1)
             return false;
 
-        bool acquired = _sys.WriteSysfsOne(_sdpGetPath);
-        if (!acquired) return false;
-        try
+        IDisposable? edidLock = null;
+        if (!lockAlreadyHeld && !_sys.TryAcquireEdidLock(CrossShardLock.DefaultTimeoutMs, out edidLock, out _))
+            return false;
+        using (edidLock)
         {
-            bool ioctlOk = _sys.IoctlEdidDataReload(_videoDev, out _);
-            if (ioctlOk)
+            bool acquired = _sys.WriteSysfsOne(_sdpGetPath);
+            if (!acquired) return false;
+            try
             {
-                _sys.SleepMs(EdidReloadSettleMs);
-            }
-            if (ioctlOk && _plan != null && _plan.Ok && activePort.HasValue)
-            {
-                if (!_plan.HasHpdToggleSym || !_plan.HasEarcPortGuard)
+                bool ioctlOk = _sys.IoctlEdidDataReload(_videoDev, out _);
+                if (ioctlOk)
                 {
-                    hpdHandled = true;
+                    _sys.SleepMs(EdidReloadSettleMs);
                 }
-                else
+                if (ioctlOk && _plan != null && _plan.Ok && activePort.HasValue)
                 {
-                    int portIdx = activePort.Value - 1;
-                    if (portIdx >= 0 && portIdx <= 3)
+                    if (!_plan.HasHpdToggleSym || !_plan.HasEarcPortGuard)
                     {
-                        byte[] hpdKo = KoHollower.BuildHpdModule(_plan, portIdx, 1500);
-                        int rc = _sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out int hpdErrno);
-                        hpdHandled = rc == 0 || hpdErrno == ERRNO_ENOENT || hpdErrno == ERRNO_EACCES;
+                        hpdHandled = true;
+                    }
+                    else
+                    {
+                        int portIdx = activePort.Value - 1;
+                        if (portIdx >= 0 && portIdx <= 3)
+                        {
+                            byte[] hpdKo = KoHollower.BuildHpdModule(_plan, portIdx, 1500);
+                            int rc = _sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out int hpdErrno);
+                            hpdHandled = rc == 0 || hpdErrno == ERRNO_ENOENT || hpdErrno == ERRNO_EACCES;
+                        }
                     }
                 }
+                return ioctlOk;
             }
-            return ioctlOk;
-        }
-        finally
-        {
-            for (int attempt = 0; attempt < 3; attempt++)
+            finally
             {
-                if (_sys.WriteSysfsOne(_sdpPutPath)) break;
-                _sys.SleepMs(50);
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    if (_sys.WriteSysfsOne(_sdpPutPath)) break;
+                    _sys.SleepMs(50);
+                }
             }
         }
     }
@@ -1125,10 +1202,14 @@ internal sealed class HdmiPassthroughController
 
         if (_edidHooked || _sys.IsModuleLoaded(KoHollower.ModNameEdid))
         {
-            _sys.DeleteModule(KoHollower.ModNameEdid, out _);
-            _edidHooked = _sys.IsModuleLoaded(KoHollower.ModNameEdid);
-            if (_edidHooked) ok = false;
-            else if (pmState == 1) TriggerGuardedEdidReload(activePort, out _);
+            _ = _sys.TryAcquireEdidLock(CrossShardLock.RestoreTimeoutMs, out IDisposable? edidLock, out _);
+            using (edidLock)
+            {
+                _sys.DeleteModule(KoHollower.ModNameEdid, out _);
+                _edidHooked = _sys.IsModuleLoaded(KoHollower.ModNameEdid);
+                if (_edidHooked) ok = false;
+                else if (pmState == 1) TriggerGuardedEdidReload(activePort, out _, lockAlreadyHeld: true);
+            }
         }
 
         ResetHpdTracking();
@@ -1180,38 +1261,42 @@ internal sealed class HdmiPassthroughController
 
         if (modLoaded)
         {
-            sys.DeleteModule(KoHollower.ModNameEdid, out _);
-            if (sys.IsModuleLoaded(KoHollower.ModNameEdid)) ok = false;
-            else if (pmState == 1)
+            _ = sys.TryAcquireEdidLock(CrossShardLock.RestoreTimeoutMs, out IDisposable? edidLock, out _);
+            using (edidLock)
             {
-                string? vid = sys.FindHdmiSwitchVideoDevice();
-                int? liveSrc = sys.GetSourceType();
-                int? activePort = liveSrc.HasValue ? SourceTypeToPort(liveSrc) : savedPort;
-                if (!string.IsNullOrEmpty(vid) && hasPmPaths && sys.WriteSysfsOne(getP))
+                sys.DeleteModule(KoHollower.ModNameEdid, out _);
+                if (sys.IsModuleLoaded(KoHollower.ModNameEdid)) ok = false;
+                else if (pmState == 1)
                 {
-                    try
+                    string? vid = sys.FindHdmiSwitchVideoDevice();
+                    int? liveSrc = sys.GetSourceType();
+                    int? activePort = liveSrc.HasValue ? SourceTypeToPort(liveSrc) : savedPort;
+                    if (!string.IsNullOrEmpty(vid) && hasPmPaths && sys.WriteSysfsOne(getP))
                     {
-                        bool ioctlOk = sys.IoctlEdidDataReload(vid, out _);
-                        // [H2]: Always hold sdp-hdmi/get across EdidReloadSettleMs (600 ms) so EdidTask finishes
-                        // stock WriteEDID before HPD pulse or sdp-hdmi/put!
-                        if (ioctlOk)
+                        try
                         {
-                            sys.SleepMs(EdidReloadSettleMs);
-                        }
-                        if (ioctlOk && activePort.HasValue)
-                        {
-                            plan ??= sys.TryLoadPersistedPlan() ?? sys.RunDiscovery();
-                            int portIdx = activePort.Value - 1;
-                            if (plan.Ok && plan.HasHpdToggleSym && plan.HasEarcPortGuard && portIdx >= 0 && portIdx <= 3)
+                            bool ioctlOk = sys.IoctlEdidDataReload(vid, out _);
+                            // [H2]: Always hold sdp-hdmi/get across EdidReloadSettleMs (600 ms) so EdidTask finishes
+                            // stock WriteEDID before HPD pulse or sdp-hdmi/put!
+                            if (ioctlOk)
                             {
-                                byte[] hpdKo = KoHollower.BuildHpdModule(plan, portIdx, 1500);
-                                sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out _);
+                                sys.SleepMs(EdidReloadSettleMs);
+                            }
+                            if (ioctlOk && activePort.HasValue)
+                            {
+                                plan ??= sys.TryLoadPersistedPlan() ?? sys.RunDiscovery();
+                                int portIdx = activePort.Value - 1;
+                                if (plan.Ok && plan.HasHpdToggleSym && plan.HasEarcPortGuard && portIdx >= 0 && portIdx <= 3)
+                                {
+                                    byte[] hpdKo = KoHollower.BuildHpdModule(plan, portIdx, 1500);
+                                    sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out _);
+                                }
                             }
                         }
-                    }
-                    finally
-                    {
-                        for (int a = 0; a < 3; a++) { if (sys.WriteSysfsOne(putP)) break; sys.SleepMs(50); }
+                        finally
+                        {
+                            for (int a = 0; a < 3; a++) { if (sys.WriteSysfsOne(putP)) break; sys.SleepMs(50); }
+                        }
                     }
                 }
             }

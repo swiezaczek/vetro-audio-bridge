@@ -164,7 +164,45 @@ public static partial class TestRunner
         public int PersistPlanCalls;
         public int LoadPlanCalls;
         public int IsModuleLoadedCalls;
+        public int EdidLockAcquires;
+        public int EdidLockReleases;
+        public int EdidLockDepth;
+        public int MaxEdidLockDepth;
+        public bool ForceEdidLockTimeout;
+        public readonly List<int> EdidLockTimeoutsRequested = new();
         public readonly List<int> SleepMsLog = new();
+        public bool TryAcquireEdidLock(int timeoutMs, out IDisposable? acquired, out string error)
+        {
+            EdidLockTimeoutsRequested.Add(timeoutMs);
+            if (ForceEdidLockTimeout)
+            {
+                acquired = null;
+                error = "edid-lock-timeout";
+                Events.Add("edid-lock:timeout");
+                return false;
+            }
+            EdidLockAcquires++;
+            EdidLockDepth++;
+            if (EdidLockDepth > MaxEdidLockDepth) MaxEdidLockDepth = EdidLockDepth;
+            Events.Add("edid-lock:acquire");
+            error = "";
+            acquired = new MockLockLease(this);
+            return true;
+        }
+        private sealed class MockLockLease : IDisposable
+        {
+            private readonly MockHdmiSysOps _owner;
+            private bool _disposed;
+            public MockLockLease(MockHdmiSysOps owner) { _owner = owner; }
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _owner.EdidLockDepth--;
+                _owner.EdidLockReleases++;
+                _owner.Events.Add("edid-lock:release");
+            }
+        }
         public void SleepMs(int ms) { SleepMsLog.Add(ms); Events.Add($"sleep:{ms}"); }
         public void PersistStateFile(bool edidHooked, bool loopbackActive, int? activePort)
         {
@@ -562,6 +600,117 @@ public static partial class TestRunner
             // eARC output after settle -> now reads GetSourceType once
             ctrlCm2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13));
             Assert(sysCm2.SourceTypeCalls == 1, $"[CM2] Settled eARC must read GetSourceType once, got {sysCm2.SourceTypeCalls}");
+        }
+
+        // E10: Cross-shard flock (/tmp/vetro-hdmi-edid.lock) coexistence with vetro-lldv-bridge
+        {
+            Assert(CrossShardLock.DefaultLockPath == "/tmp/vetro-hdmi-edid.lock", "CrossShardLock path must match vetro-lldv-bridge");
+            Assert(CrossShardLock.DefaultTimeoutMs == 10000, "CrossShardLock DefaultTimeoutMs must be 10000");
+
+            // 1. Real OS-level lock contention + handoff on temp path
+            string tmpLock = Path.Combine(Path.GetTempPath(), $"vab-cross-shard-test-{Guid.NewGuid():N}.lock");
+            try
+            {
+                Assert(CrossShardLock.TryAcquire(tmpLock, 500, out var lk1, out string err1) && lk1 != null && err1 == "",
+                    $"First CrossShardLock acquire must succeed: {err1}");
+                try
+                {
+                    Assert(!CrossShardLock.TryAcquire(tmpLock, 120, out var lkFail, out string errFail) && lkFail == null && errFail == "edid-lock-timeout",
+                        $"Contended CrossShardLock must time out with edid-lock-timeout, got '{errFail}'");
+
+                    // Release lk1 on background thread after 120 ms while lk2 waits up to 2000 ms
+                    var releaser = new System.Threading.Thread(() =>
+                    {
+                        System.Threading.Thread.Sleep(120);
+                        lk1?.Dispose();
+                    });
+                    releaser.Start();
+                    bool ok2 = CrossShardLock.TryAcquire(tmpLock, 2000, out var lk2, out string err2);
+                    releaser.Join();
+                    Assert(ok2 && lk2 != null && err2 == "", $"Waiting CrossShardLock must acquire once peer releases: {err2}");
+                    lk2?.Dispose();
+                }
+                finally
+                {
+                    lk1?.Dispose();
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tmpLock)) File.Delete(tmpLock); } catch { }
+            }
+
+            // 2. Controller serialization: InstallEdidHook + DATA_RELOAD + HPD, standalone HPD, RestoreAll, RestoreFromDiskStateIfNeeded
+            var sysLk = new MockHdmiSysOps { PmState = 1, SourceType = 13 }; // HDMI 1
+            var ctrlLk = new HdmiPassthroughController(sysLk);
+            ctrlLk.Update(cfgOn, earcOut, idleSinks, "idle", t0);
+            ctrlLk.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(11)); // installs vab_edid + DATA_RELOAD + HPD under single lock
+            Assert(sysLk.EdidLockAcquires == 1 && sysLk.EdidLockReleases == 1 && sysLk.MaxEdidLockDepth == 1 && sysLk.EdidLockDepth == 0,
+                $"InstallEdidHook+Reload+HPD must hold 1 non-reentrant lock: acq={sysLk.EdidLockAcquires} rel={sysLk.EdidLockReleases} maxD={sysLk.MaxEdidLockDepth}");
+            int iAcq = sysLk.Events.IndexOf("edid-lock:acquire");
+            int iIns = sysLk.Events.IndexOf("finit:vab_edid");
+            int iIoc = sysLk.Events.IndexOf("ioctl:reload");
+            int iHpd = sysLk.Events.IndexOf("finit:vab_hpd");
+            int iPut = sysLk.Events.IndexOf("pm:put");
+            int iRel = sysLk.Events.IndexOf("edid-lock:release");
+            Assert(iAcq >= 0 && iAcq < iIns && iIns < iIoc && iIoc < iHpd && iHpd < iPut && iPut < iRel,
+                $"Lock ordering invalid: {string.Join(" -> ", sysLk.Events)}");
+
+            // Standalone HPD pulse on switching to HDMI 2 acquires & releases lock cleanly
+            sysLk.Events.Clear();
+            sysLk.SourceType = 14; // HDMI 2
+            ctrlLk.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(12));
+            Assert(sysLk.MaxEdidLockDepth == 1 && sysLk.EdidLockDepth == 0 &&
+                   sysLk.Events.IndexOf("edid-lock:acquire") < sysLk.Events.IndexOf("finit:vab_hpd") &&
+                   sysLk.Events.IndexOf("finit:vab_hpd") < sysLk.Events.LastIndexOf("edid-lock:release"),
+                $"Standalone HPD pulse must execute inside cross-shard lock: {string.Join(" -> ", sysLk.Events)}");
+
+            // Exception inside direct TriggerGuardedEdidReload still releases both pm:put and edid-lock:release
+            sysLk.ThrowOnIoctl = true;
+            bool edidThrew = false;
+            try { ctrlLk.TriggerGuardedEdidReload(2); } catch (IOException) { edidThrew = true; }
+            sysLk.ThrowOnIoctl = false;
+            Assert(edidThrew && sysLk.EdidLockDepth == 0 && sysLk.GetWrites == sysLk.PutWrites,
+                $"Ioctl exception must release both pm refcount and cross-shard lock (depth={sysLk.EdidLockDepth}, get={sysLk.GetWrites}, put={sysLk.PutWrites})");
+
+            // RestoreAll wraps rmmod + DATA_RELOAD + HPD under single RestoreTimeoutMs lock
+            sysLk.Events.Clear();
+            ctrlLk.RestoreAll();
+            Assert(sysLk.MaxEdidLockDepth == 1 && sysLk.EdidLockDepth == 0 &&
+                   sysLk.Events.IndexOf("edid-lock:acquire") < sysLk.Events.IndexOf("rmmod:vab_edid") &&
+                   sysLk.Events.IndexOf("ioctl:reload") < sysLk.Events.LastIndexOf("edid-lock:release"),
+                $"RestoreAll must serialize rmmod+reload under cross-shard lock: {string.Join(" -> ", sysLk.Events)}");
+
+            // RestoreFromDiskStateIfNeeded wraps rmmod + DATA_RELOAD + HPD under cross-shard lock
+            var sysDiskLk = new MockHdmiSysOps { PmState = 1, SourceType = 13, PersistedExists = true, PersistedEdid = true, PersistedPort = 1 };
+            sysDiskLk.LoadedModules.Add(KoHollower.ModNameEdid);
+            Assert(HdmiPassthroughController.RestoreFromDiskStateIfNeeded(sysDiskLk), "RestoreFromDiskStateIfNeeded must succeed");
+            Assert(sysDiskLk.EdidLockAcquires == 1 && sysDiskLk.EdidLockReleases == 1 && sysDiskLk.EdidLockDepth == 0 &&
+                   sysDiskLk.Events.IndexOf("edid-lock:acquire") < sysDiskLk.Events.IndexOf("rmmod:vab_edid") &&
+                   sysDiskLk.Events.IndexOf("ioctl:reload") < sysDiskLk.Events.IndexOf("edid-lock:release"),
+                $"RestoreFromDiskStateIfNeeded must hold cross-shard lock across rmmod+reload: {string.Join(" -> ", sysDiskLk.Events)}");
+
+            // 3. Contention behavior: InstallEdidHook timeout is transient (retries after cooldown, never permanently preflight-blocked!)
+            var sysCont = new MockHdmiSysOps { PmState = 1, SourceType = 13, ForceEdidLockTimeout = true };
+            var ctrlCont = new HdmiPassthroughController(sysCont);
+            ctrlCont.Update(cfgOn, earcOut, idleSinks, "idle", t0);
+            var snapCont = ctrlCont.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(11));
+            Assert(snapCont.State == "standby-wait" && snapCont.Reason == "edid-lock-timeout" && snapCont.FailClosedReason == "" && !snapCont.EdidHooked,
+                $"Contended EDID install must be transient standby-wait(edid-lock-timeout), got {snapCont.State}/{snapCont.Reason}/{snapCont.FailClosedReason}");
+            Assert(ctrlCont.GetNextWaitMs(t0.AddSeconds(11)) == 5000, "Contended EDID install must schedule 5s retry deadline");
+            sysCont.ForceEdidLockTimeout = false;
+            var snapRecovered = ctrlCont.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(17));
+            Assert(snapRecovered.EdidHooked && snapRecovered.FailClosedReason == "",
+                $"EDID install must recover cleanly once cross-shard lock is free, got {snapRecovered.State}/{snapRecovered.Reason}");
+
+            // Contended standalone HPD returns false + EBUSY (16), never fatal
+            sysCont.ForceEdidLockTimeout = true;
+            Assert(!ctrlCont.TriggerGuardedHpdPulse(2, out int hpdBusyErrno) && hpdBusyErrno == 16,
+                $"Contended HPD pulse must return false with EBUSY(16), got errno={hpdBusyErrno}");
+
+            // RestoreAll still completes even if peer holds lock past RestoreTimeoutMs (never hangs teardown!)
+            Assert(ctrlCont.RestoreAll() && !sysCont.LoadedModules.Contains(KoHollower.ModNameEdid) && sysCont.EdidLockTimeoutsRequested.Last() == CrossShardLock.RestoreTimeoutMs,
+                "RestoreAll must still unload vab_edid cleanly on lock timeout without exceeding RestoreTimeoutMs");
         }
 
         // F. Multi-SoC HdmiKernelDiscovery verification (PontusM, RheaL, RheaM + fail-closed mismatches)
