@@ -11,6 +11,9 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug' OR '$(DevCli)' == 'true'">
+    <DefineConstants>$(DefineConstants);DEV_CLI</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>AudioBridge.Tests</_Parameter1>

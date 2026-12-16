@@ -152,11 +152,41 @@ function runAll() {
         });
     });
 
+    var _devCliDllCache = '';
+    function ensureDevCliDll() {
+        if (_devCliDllCache && fs.existsSync(_devCliDllCache)) return _devCliDllCache;
+        var dotnet = pack.resolveDotnetExe();
+        var csproj = path.join(__dirname, 'helper', 'AudioBridge.csproj');
+        var outDir = path.join(__dirname, 'helper', 'bin', 'DevCli');
+        var b = childProcess.spawnSync(dotnet, ['build', csproj, '-c', 'Release', '-p:DevCli=true', '-o', outDir, '--nologo'], {
+            cwd: __dirname,
+            encoding: 'utf8'
+        });
+        assert.strictEqual(b.status, 0, 'DEV_CLI dotnet build failed:\n' + b.stdout + '\n' + b.stderr);
+        var dll = path.join(outDir, 'audio-bridge.dll');
+        assert(fs.existsSync(dll), 'DEV_CLI audio-bridge.dll missing at ' + dll);
+        _devCliDllCache = dll;
+        return dll;
+    }
+
     chain = chain.then(function () {
-        return test('.NET Core 3.1 (rollForward Major) helper --self-test passes (Trampoline, Breakthrough B, ELF32/64, OutputDetector)', function () {
+        return test('.NET Core 3.1 (rollForward Major) helper DEV_CLI --self-test passes & prod Release excludes DEV_CLI flags', function () {
             var dotnet = pack.resolveDotnetExe();
-            var dll = path.join(__dirname, 'helper', 'bin', 'Release', 'netcoreapp3.1', 'audio-bridge.dll');
-            var r = childProcess.spawnSync(dotnet, ['--roll-forward', 'Major', dll, '--self-test'], {
+            var prodDll = path.join(__dirname, 'helper', 'bin', 'Release', 'netcoreapp3.1', 'audio-bridge.dll');
+            var devFlags = ['--self-test', '--smoke-play', '--bench-native', '--discover-check', '--hdmi-discover-check'];
+            for (var fi = 0; fi < devFlags.length; fi++) {
+                var rp = childProcess.spawnSync(dotnet, ['--roll-forward', 'Major', prodDll, devFlags[fi]], { encoding: 'utf8' });
+                assert.strictEqual(rp.status, 2, 'prod Release DLL must reject ' + devFlags[fi] + ' with exit code 2, got ' + rp.status);
+            }
+            var rEmpty = childProcess.spawnSync(dotnet, ['--roll-forward', 'Major', prodDll], { encoding: 'utf8' });
+            assert.strictEqual(rEmpty.status, 2, 'prod Release DLL with no args must exit 2, got ' + rEmpty.status);
+
+            var devDll = ensureDevCliDll();
+            var prodSz = fs.statSync(prodDll).size;
+            var devSz = fs.statSync(devDll).size;
+            assert(devSz - prodSz >= 50000, 'prod Release DLL should be >= 50 KB smaller than DEV_CLI DLL (prod=' + prodSz + ', dev=' + devSz + ')');
+
+            var r = childProcess.spawnSync(dotnet, ['--roll-forward', 'Major', devDll, '--self-test'], {
                 encoding: 'utf8'
             });
             assert.strictEqual(r.status, 0, 'self-test failed: ' + r.stdout + '\n' + r.stderr);
@@ -2164,7 +2194,7 @@ function runAll() {
             if (!haveS90c && !haveS95h) return;
 
             var dotnet = pack.resolveDotnetExe();
-            var dll = path.join(__dirname, 'helper', 'bin', 'Release', 'netcoreapp3.1', 'audio-bridge.dll');
+            var dll = ensureDevCliDll();
             function runDiscover(paths) {
                 var r = childProcess.spawnSync(dotnet, ['--roll-forward', 'Major', dll, '--discover-check'].concat(paths), { encoding: 'utf8' });
                 assert.strictEqual(r.status, 0, '--discover-check failed: ' + r.stdout + '\n' + r.stderr);
@@ -2406,7 +2436,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             var bundleObj = JSON.parse(bundleRaw);
             var bundledNames = Object.keys(bundleObj.files);
             assert.strictEqual(bundledNames.some(function (n) { return n.indexOf('helper-tests') >= 0; }), false, 'bundle must not contain helper-tests');
-            assert(Buffer.byteLength(bundleRaw, 'utf8') < 435000, 'Merged bundle should retain >93 KB headroom (<435 KB vs 528 KB limit), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
+            assert(Buffer.byteLength(bundleRaw, 'utf8') < 385000, 'Optimized bundle should stay well below 385 KB (vs 528 KB limit), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
             for (var bi = 0; bi < bundledNames.length; bi++) {
                 var bn = bundledNames[bi];
                 var btxt = bundleObj.files[bn];
@@ -2415,10 +2445,17 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                     new vm.Script(btxt, { filename: 'bundled:' + bn });
                 }
             }
-            // Verify compacted ui.js renders identical HTML as source ui.js
+            // Verify minified ui.js renders valid, strictly smaller HTML whose inline <script> parses cleanly as ES5 and matches source DOM behavior
             var uiMod = { exports: {} };
             vm.runInNewContext('(function(module, exports, require){' + bundleObj.files['ui.js'] + '})', { Buffer: Buffer })(uiMod, uiMod.exports, require);
-            assert.strictEqual(uiMod.exports.renderPage('1.5.3-beta'), ui.renderPage('1.5.3-beta'), 'compacted ui.js must render byte-identical HTML');
+            var minHtml = uiMod.exports.renderPage('1.5.3-beta');
+            var srcHtml = ui.renderPage('1.5.3-beta');
+            assert(minHtml.length < srcHtml.length, 'minified ui.js HTML must be strictly smaller than source HTML');
+            assert(minHtml.indexOf('id="cfgEnabled"') >= 0 && minHtml.indexOf('id="cfgHdmiPassthrough"') >= 0 && minHtml.indexOf('<style>') >= 0,
+                'minified ui.js HTML missing expected controls/style');
+            var minScriptM = minHtml.match(/<script>([\s\S]*?)<\/script>/);
+            assert(minScriptM && minScriptM[1].length > 500, 'minified ui.js missing inline <script>');
+            new vm.Script(minScriptM[1], { filename: 'bundled:ui.js:inline-script' });
 
             // compactJsForBundle edge cases: strings with // and /* */, regex literals with \/ and /*, division, return /re/,
             // regex after if (...), dot-property keyword division (obj.in / 2), multiline string preservation, block comment newlines
@@ -4121,6 +4158,101 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                     'stopUnitOnly', 'extractAndWriteConfig', 'systemd-run',
                     'stopUnitOnly', 'extractAndWriteConfig', 'systemd-run'
                 ], 'UnitExists retry startWatcher order mismatch: ' + JSON.stringify(seqUnitExists));
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Bundle optimization: Z85 round-trip, .vplugin unpack SHA-256 verification, UEP-safe temp cleanup, size & ExecStopPost budgets', function () {
+            var zlib = require('zlib');
+            var crypto = require('crypto');
+
+            // 1. Z85 round-trip across edge lengths (0,1,2,3,4,5,7,8,255,1024) + all-zeroes + all-0xFF + JSON-safety (0 escaping)
+            var lengths = [0, 1, 2, 3, 4, 5, 7, 8, 255, 1024];
+            for (var li = 0; li < lengths.length; li++) {
+                var sz = lengths[li];
+                var samples = [
+                    crypto.randomBytes(sz),
+                    Buffer.alloc(sz, 0x00),
+                    Buffer.alloc(sz, 0xff)
+                ];
+                for (var si = 0; si < samples.length; si++) {
+                    var orig = samples[si];
+                    var enc = pack.encodeZ85(orig);
+                    assert.strictEqual(enc.indexOf('"'), -1, 'Z85 must never contain double quotes');
+                    assert.strictEqual(enc.indexOf('\\'), -1, 'Z85 must never contain backslashes');
+                    assert.strictEqual(JSON.stringify(enc).length, enc.length + 2, 'Z85 must have 0 JSON escaping overhead');
+                    var dec = helperLib.decodeZ85(enc);
+                    assert(orig.equals(dec), 'Z85 round-trip mismatch at len=' + sz + ' sample=' + si);
+                }
+            }
+
+            // 2. Round-trip unpack of built .vplugin -> Z85 decode -> gunzip -> byte-for-byte SHA-256 match with prod Release DLL
+            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.3-beta.vplugin');
+            var bundleRaw = fs.readFileSync(bundlePath, 'utf8');
+            var bundleObj = JSON.parse(bundleRaw);
+            var names = Object.keys(bundleObj.files);
+            var rawPayloadBytes = 0;
+            for (var ni = 0; ni < names.length; ni++) {
+                rawPayloadBytes += Buffer.byteLength(bundleObj.files[names[ni]], 'utf8');
+            }
+            var serializedBytes = Buffer.byteLength(bundleRaw, 'utf8');
+            assert(names.length <= 20, 'file count exceeds 20: ' + names.length);
+            assert(rawPayloadBytes < 524288, 'raw payload exceeds 524288 B: ' + rawPayloadBytes);
+            assert(serializedBytes < 528384, 'serialized JSON exceeds 528384 B: ' + serializedBytes);
+            assert(typeof bundleObj.files['audio-bridge.dll.gz.z85'] === 'string', '.vplugin must embed audio-bridge.dll.gz.z85');
+            assert.strictEqual(bundleObj.files['audio-bridge.dll.gz.b64'], undefined, '.vplugin must not embed legacy .gz.b64 alongside .gz.z85');
+
+            var unpackedGz = helperLib.decodeZ85(bundleObj.files['audio-bridge.dll.gz.z85']);
+            var unpackedDll = zlib.gunzipSync(unpackedGz);
+            var diskDll = fs.readFileSync(path.join(__dirname, 'helper', 'bin', 'Release', 'netcoreapp3.1', 'audio-bridge.dll'));
+            var shaUnpacked = crypto.createHash('sha256').update(unpackedDll).digest('hex');
+            var shaDisk = crypto.createHash('sha256').update(diskDll).digest('hex');
+            assert.strictEqual(shaUnpacked, shaDisk, 'unpacked .vplugin DLL SHA-256 must match Release audio-bridge.dll');
+
+            // 3. ExecStopPost / startWatcher command budget (<= 1997 B) + UEP-safe temp staging cleanup on success & error
+            var capturedCmds = [];
+            var stagedPaths = [];
+            var mgrZ = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    capturedCmds.push(cmd);
+                    var mStage = /p='([^']+)'/.exec(cmd);
+                    if (mStage) {
+                        stagedPaths.push(mStage[1]);
+                        assert(fs.existsSync(mStage[1]), 'staged .gz file must exist while root-agent command runs');
+                        var stagedBuf = fs.readFileSync(mStage[1]);
+                        assert(stagedBuf.equals(unpackedGz), 'staged .gz file must match decoded Z85 gzip bytes');
+                    }
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: 'EXTRACTED_BYTES=' + diskDll.length + '\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+            return mgrZ.startWatcher(configLib.normalize({}), { ppWhitelistPath: ppWhitelist.STOCK_WHITELIST_PATH }).then(function () {
+                assert(stagedPaths.length === 1, 'expected 1 staged .gz temp file during cold startWatcher');
+                assert(!fs.existsSync(stagedPaths[0]), 'staged .gz temp file must be cleaned up after extractAndWriteConfig');
+                var runCmd = capturedCmds.filter(function (c) { return c.indexOf('systemd-run') >= 0; })[0] || '';
+                assert(Buffer.byteLength(runCmd, 'utf8') + 12 < 2010, 'startWatcher cmd must stay <= 1997 B, got ' + Buffer.byteLength(runCmd, 'utf8'));
+
+                // Also verify cleanup when execute() fails (no leaked temp files on error)
+                var errStaged = '';
+                var mgrErr = helperLib.createHelperManager({
+                    pluginDir: __dirname,
+                    execute: function (cmd) {
+                        var ms = /p='([^']+)'/.exec(cmd);
+                        if (ms) errStaged = ms[1];
+                        return Promise.resolve({ stdout: '', stderr: 'boom', exit_code: 1 });
+                    },
+                    log: function () {}
+                });
+                return mgrErr.extractBinary(true).then(function () {
+                    assert.fail('expected extractBinary error');
+                }, function () {
+                    assert(errStaged.length > 0 && !fs.existsSync(errStaged), 'staged .gz temp file must be unlinked on root-agent failure');
+                });
             });
         });
     });

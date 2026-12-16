@@ -59,22 +59,33 @@ def resolve_dotnet(explicit=None):
 def resolve_helper_dll(repo_root, explicit=None, auto_build=True, dotnet_exe=None):
     if explicit:
         return explicit
-    dll = os.path.join(repo_root, "helper", "bin", "Release", "netcoreapp3.1", "audio-bridge.dll")
+    out_dir = os.path.join(repo_root, "helper", "bin", "DevCli")
+    dll = os.path.join(out_dir, "audio-bridge.dll")
     if os.path.isfile(dll):
         return dll
     if auto_build:
         csproj = os.path.join(repo_root, "helper", "AudioBridge.csproj")
         if os.path.isfile(csproj):
             res = subprocess.run(
-                [dotnet_exe or resolve_dotnet(), "build", csproj, "-c", "Release", "--nologo"],
+                [
+                    dotnet_exe or resolve_dotnet(),
+                    "build",
+                    csproj,
+                    "-c",
+                    "Release",
+                    "-p:DevCli=true",
+                    "-o",
+                    out_dir,
+                    "--nologo",
+                ],
                 cwd=repo_root,
                 capture_output=True,
                 text=True,
             )
             if res.returncode == 0 and os.path.isfile(dll):
                 return dll
-            raise RuntimeError(f"dotnet build failed:\n{res.stdout}\n{res.stderr}")
-    raise FileNotFoundError(f"audio-bridge.dll not found at {dll} (run `node pack.cjs` or pass --dll)")
+            raise RuntimeError(f"dotnet build (DEV_CLI) failed:\n{res.stdout}\n{res.stderr}")
+    raise FileNotFoundError(f"DEV_CLI audio-bridge.dll not found at {dll} (pass --dll or build with -p:DevCli=true)")
 
 
 def safe_extract_tar(archive_path, dst_dir):

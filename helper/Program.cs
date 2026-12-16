@@ -16,8 +16,16 @@ public static class Program
 
     public static int Main(string[] args)
     {
+#if DEV_CLI
         if (args.Length == 0 || args[0] == "--self-test")
             return RunSelfTest();
+#else
+        if (args.Length == 0)
+        {
+            Console.Error.WriteLine("Usage: audio-bridge --watch|--restore-only|--verify-stock|--night-vol-guard");
+            return 2;
+        }
+#endif
 
         switch (args[0])
         {
@@ -25,28 +33,31 @@ public static class Program
                 return RunRestoreOnly();
             case "--verify-stock":
                 return RunVerifyStock();
+#if DEV_CLI
             case "--discover-check":
                 return RunDiscoverCheck(args);
             case "--hdmi-discover-check":
                 return RunHdmiDiscoverCheck(args);
+            case "--bench-native":
+                return RunBenchNative(args);
+            case "--smoke-play":
+                return RunSmokePlay(args);
+#endif
 #if HDMI_DIAG
             case "--hdmi-live-smoke":
                 return RunHdmiLiveSmoke();
 #endif
-            case "--bench-native":
-                return RunBenchNative(args);
             case "--watch":
                 return RunWatch(args);
             case "--night-vol-guard":
                 return NightVolumeGuard.RunCli(args);
-            case "--smoke-play":
-                return RunSmokePlay(args);
             default:
                 Console.Error.WriteLine($"Unknown mode: {args[0]}");
                 return 2;
         }
     }
 
+#if DEV_CLI
     // Compact on-device ARMv7 smoke self-test (full unit/mock suite lives in helper-tests/ to keep .vplugin slim).
     private static int RunSelfTest()
     {
@@ -228,6 +239,7 @@ public static class Program
         }, JsonOpts));
         return plan.Ok ? 0 : 1;
     }
+#endif
 
 #if HDMI_DIAG
     // Opt-in RAM-only live smoke test of LinuxHdmiSysOps (direct syscall finit_module/delete_module + guarded VIDIOC_S_CTRL DATA_RELOAD + 1:1 rollback)
@@ -340,6 +352,7 @@ public static class Program
     }
 #endif
 
+#if DEV_CLI
     private static int RunDiscoverCheck(string[] args)
     {
         if (args.Length < 4)
@@ -396,6 +409,7 @@ public static class Program
         }, JsonOpts));
         return plan.Ok ? 0 : 1;
     }
+#endif
 
     internal const string LAST_VERIFY_PATH = "/tmp/vetro-audio-bridge-last-verify.json";
 
@@ -494,6 +508,7 @@ public static class Program
         return report.Ok ? 0 : 1;
     }
 
+#if DEV_CLI
     private static int RunBenchNative(string[] args)
     {
         int alsaListenMs = 5000;
@@ -639,6 +654,7 @@ public static class Program
         NativeAvoc.Close();
         return 0;
     }
+#endif
 
     private static readonly byte[] SmackFloorBytes = { (byte)'_' };
 
@@ -1968,6 +1984,7 @@ public static class Program
         return null;
     }
 
+#if DEV_CLI
     // Minimal on-TV smoke playback verifier using signed libcapi-media-player.so.0 (only when --smoke-play is explicitly invoked)
     [DllImport("libcapi-media-player.so.0")] private static extern int player_create(out IntPtr player);
     [DllImport("libcapi-media-player.so.0")] private static extern int player_set_uri(IntPtr player, string uri);
@@ -2065,6 +2082,7 @@ public static class Program
             player_destroy(pl);
         }
     }
+#endif
 
     internal static int ComputeLoopWaitMs(
         DateTime nowUtc,

@@ -2,8 +2,59 @@
 
 var crypto = require('crypto');
 var fs = require('fs');
+var os = require('os');
 var path = require('path');
 var ppWhitelist = require('./pp-whitelist.js');
+
+var Z85_CHARS = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#';
+var Z85_DEC = null;
+
+function decodeZ85(str) {
+    if (!Z85_DEC) {
+        Z85_DEC = new Array(128);
+        for (var zi = 0; zi < 128; zi++) Z85_DEC[zi] = -1;
+        for (var zj = 0; zj < Z85_CHARS.length; zj++) Z85_DEC[Z85_CHARS.charCodeAt(zj)] = zj;
+    }
+    var clean = String(str || '').replace(/\s+/g, '');
+    var len = clean.length;
+    var rem = len % 5;
+    if (rem === 1) throw new Error('Invalid Z85 length: ' + len);
+    var full = (len - rem) / 5;
+    var outLen = full * 4 + (rem > 0 ? rem - 1 : 0);
+    var out = typeof Buffer.allocUnsafe === 'function' ? Buffer.allocUnsafe(outLen) : new Buffer(outLen);
+    var si = 0;
+    var di = 0;
+    for (var g = 0; g < full; g++) {
+        var v = 0;
+        for (var k = 0; k < 5; k++) {
+            var code = clean.charCodeAt(si++);
+            var d = code < 128 ? Z85_DEC[code] : -1;
+            if (d < 0) throw new Error('Invalid Z85 char at ' + (si - 1));
+            v = v * 85 + d;
+        }
+        if (v > 4294967295) throw new Error('Z85 32-bit overflow');
+        out[di++] = (v >>> 24) & 255;
+        out[di++] = (v >>> 16) & 255;
+        out[di++] = (v >>> 8) & 255;
+        out[di++] = v & 255;
+    }
+    if (rem > 0) {
+        var tv = 0;
+        for (var rk = 0; rk < rem; rk++) {
+            var rc = clean.charCodeAt(si++);
+            var rd = rc < 128 ? Z85_DEC[rc] : -1;
+            if (rd < 0) throw new Error('Invalid Z85 tail char at ' + (si - 1));
+            tv = tv * 85 + rd;
+        }
+        var tailBytes = rem - 1;
+        if (tv >= Math.pow(256, tailBytes)) throw new Error('Z85 tail overflow');
+        for (var tb = tailBytes - 1; tb >= 0; tb--) {
+            out[di + tb] = tv & 255;
+            tv = Math.floor(tv / 256);
+        }
+    }
+    return out;
+}
 
 var WORK_DIR = '/tmp/vetro-audio-bridge';
 var DLL_PATH = WORK_DIR + '/audio-bridge.dll';
@@ -192,20 +243,56 @@ function createHelperManager(opts) {
 
     var cachedAssetKey = '';
     var cachedAssetSha = '';
+    var stageSeq = 0;
 
-    function computeAssetSha(b64Path) {
-        var st = fs.statSync(b64Path);
+    function resolveHelperAsset() {
+        var z85Path = path.join(pluginDir, 'audio-bridge.dll.gz.z85');
+        if (fs.existsSync(z85Path)) return { path: z85Path, format: 'z85' };
+        var b64Path = path.join(pluginDir, 'audio-bridge.dll.gz.b64');
+        if (fs.existsSync(b64Path)) return { path: b64Path, format: 'b64' };
+        throw new Error('Missing helper asset: ' + z85Path);
+    }
+
+    function computeAssetSha(assetPath) {
+        var st = fs.statSync(assetPath);
         var mtime = st.mtime ? st.mtime.getTime() : 0;
-        var key = b64Path + '|' + st.size + '|' + mtime;
+        var key = assetPath + '|' + st.size + '|' + mtime;
         if (key === cachedAssetKey && cachedAssetSha) {
             return cachedAssetSha;
         }
         var h = crypto.createHash('sha256');
-        h.update(fs.readFileSync(b64Path));
+        h.update(fs.readFileSync(assetPath));
         h.update(toBuf(RUNTIME_CONFIG_JSON, 'utf8'));
         cachedAssetSha = h.digest('hex').slice(0, 32);
         cachedAssetKey = key;
         return cachedAssetSha;
+    }
+
+    function isExtractedCacheHit(assetSha) {
+        try {
+            if (!fs.existsSync(DLL_PATH) || !fs.existsSync(RUNTIME_CFG_PATH) || !fs.existsSync(DLL_SHA_PATH)) return false;
+            return String(fs.readFileSync(DLL_SHA_PATH, 'utf8')).replace(/^\s+|\s+$/g, '') === assetSha;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function writeStageGzTemp(gzBuf) {
+        var name = '.vab-dll-' + process.pid + '-' + Date.now() + '-' + (++stageSeq) + '.gz';
+        var tmpPath = path.join(os.tmpdir(), name);
+        try {
+            fs.writeFileSync(tmpPath, gzBuf, { mode: 384 });
+            return tmpPath;
+        } catch (e) {
+            var fallback = path.join(pluginDir, name);
+            fs.writeFileSync(fallback, gzBuf, { mode: 384 });
+            return fallback;
+        }
+    }
+
+    function cleanupStageTemp(stagePath) {
+        if (!stagePath) return;
+        try { if (fs.existsSync(stagePath)) fs.unlinkSync(stagePath); } catch (e) {}
     }
 
     var RUNTIME_CONFIG_MIN_JSON = JSON.stringify(JSON.parse(RUNTIME_CONFIG_JSON));
@@ -217,26 +304,52 @@ function createHelperManager(opts) {
         return 'printf %s ' + shellQuote(toBuf(json, 'utf8').toString('base64')) + ' | base64 -d > ' + destVar;
     }
 
-    function buildExtractSnippet() {
-        // Decode directly from the on-disk asset in pluginDir -> /tmp (RAM tmpfs)
-        // [N6]: Skip gzip decompression when WORK_DIR/.dll.sha already matches asset+runtimeconfig SHA.
-        // Uses short shell vars + direct single-quoted JSON write so batched extract+config fits in 1 FIFO (<1900 B).
-        var b64Path = path.join(pluginDir, 'audio-bridge.dll.gz.b64');
-        if (!fs.existsSync(b64Path)) {
-            throw new Error('Missing helper asset: ' + b64Path);
+    function prepareExtractPlan(forceStage) {
+        // Decode Z85 (primary) in Node into an atomic temp .gz file (os.tmpdir() with pluginDir fallback)
+        // so root-agent decompresses with signed `gzip -dc` (100% UEP-safe, zero unsigned scripts, 0 B ExecStopPost delta).
+        // [N6]: Skip Z85 decode + gzip decompression when WORK_DIR/.dll.sha already matches asset+runtimeconfig SHA.
+        var asset = resolveHelperAsset();
+        var assetSha = computeAssetSha(asset.path);
+        var instFn = 'w(){ chmod 0644 $1;chsmack -a _ $1 2>/dev/null||true;mv -f $1 $2;}; ';
+        if (asset.format === 'z85') {
+            if (!forceStage && isExtractedCacheHit(assetSha)) {
+                return {
+                    stagePath: '',
+                    canRetryStage: true,
+                    snippet: 'b=$d/audio-bridge.dll; r=$d/audio-bridge.runtimeconfig.json; h=' + DLL_SHA_PATH + '; s=' + assetSha + '; ' +
+                        'if [ -f $b ] && [ -f $r ] && [ "$(cat $h 2>/dev/null)" = "$s" ]; then ' +
+                        'echo EXTRACTED_CACHED=1; else echo VAB_CACHE_MISS; exit 43; fi'
+                };
+            }
+            var gzBuf = decodeZ85(fs.readFileSync(asset.path, 'utf8'));
+            var stagePath = writeStageGzTemp(gzBuf);
+            return {
+                stagePath: stagePath,
+                canRetryStage: false,
+                snippet: 'b=$d/audio-bridge.dll; r=$d/audio-bridge.runtimeconfig.json; h=' + DLL_SHA_PATH + '; s=' + assetSha + '; p=' + shellQuote(stagePath) + '; ' +
+                    'if [ -f $b ] && [ -f $r ] && [ "$(cat $h 2>/dev/null)" = "$s" ]; then ' +
+                    'rm -f "$p"; echo EXTRACTED_CACHED=1; ' +
+                    'else ' + instFn +
+                    buildJsonWriteExpr(RUNTIME_CONFIG_MIN_JSON, '$r.tmp') + '; w $r.tmp $r; ' +
+                    'gzip -dc < "$p" > $b.tmp; rm -f "$p"; w $b.tmp $b; ' +
+                    'printf %s "$s" > $h.tmp; w $h.tmp $h; ' +
+                    'echo "EXTRACTED_BYTES=$(wc -c < $b)"; ' +
+                    'fi'
+            };
         }
-        var assetSha = computeAssetSha(b64Path);
-        return 'b=$d/audio-bridge.dll; r=$d/audio-bridge.runtimeconfig.json; h=' + DLL_SHA_PATH + '; s=' + assetSha + '; ' +
-            'if [ -f $b ] && [ -f $r ] && [ "$(cat $h 2>/dev/null)" = "$s" ]; then ' +
-            'echo EXTRACTED_CACHED=1; ' +
-            'else ' +
-            buildJsonWriteExpr(RUNTIME_CONFIG_MIN_JSON, '$r.tmp') + '; ' +
-            'chsmack -a _ $r.tmp 2>/dev/null || true; mv -f $r.tmp $r; ' +
-            'base64 -d < ' + shellQuote(b64Path) + ' | gzip -dc > $b.tmp; ' +
-            'chmod 0644 $b.tmp; chsmack -a _ $b.tmp 2>/dev/null || true; mv -f $b.tmp $b; ' +
-            'printf %s "$s" > $h.tmp && mv -f $h.tmp $h; ' +
-            'echo "EXTRACTED_BYTES=$(wc -c < $b)"; ' +
-            'fi';
+        return {
+            stagePath: '',
+            canRetryStage: false,
+            snippet: 'b=$d/audio-bridge.dll; r=$d/audio-bridge.runtimeconfig.json; h=' + DLL_SHA_PATH + '; s=' + assetSha + '; ' +
+                'if [ -f $b ] && [ -f $r ] && [ "$(cat $h 2>/dev/null)" = "$s" ]; then ' +
+                'echo EXTRACTED_CACHED=1; ' +
+                'else ' + instFn +
+                buildJsonWriteExpr(RUNTIME_CONFIG_MIN_JSON, '$r.tmp') + '; w $r.tmp $r; ' +
+                'base64 -d < ' + shellQuote(asset.path) + ' | gzip -dc > $b.tmp; w $b.tmp $b; ' +
+                'printf %s "$s" > $h.tmp; w $h.tmp $h; ' +
+                'echo "EXTRACTED_BYTES=$(wc -c < $b)"; ' +
+                'fi'
+        };
     }
 
     function buildWriteConfigSnippet(cfg) {
@@ -274,14 +387,22 @@ function createHelperManager(opts) {
             ' && chmod 0644 $c && (chsmack -a _ $c 2>/dev/null || true) && mv -f $c $d/config.json';
     }
 
-    function extractBinary() {
+    function extractBinary(forceStage) {
         return ensureExec().then(function () {
+            var plan = prepareExtractPlan(Boolean(forceStage));
             var cmd = 'set -e; d=' + WORK_DIR + '; mkdir -p $d; chmod 0755 $d; ' +
                 'chsmack -a _ $d 2>/dev/null || true; ' +
-                buildExtractSnippet();
+                plan.snippet;
             return execChecked(cmd, 15000, 'extractBinary').then(function (r) {
+                cleanupStageTemp(plan.stagePath);
                 log('helper extracted: ' + String((r && r.stdout) || '').replace(/\s+/g, ' ').trim());
                 return true;
+            }, function (err) {
+                cleanupStageTemp(plan.stagePath);
+                if (plan.canRetryStage && /VAB_CACHE_MISS|rc=43/.test(String(err && err.message || err))) {
+                    return extractBinary(true);
+                }
+                throw err;
             });
         });
     }
@@ -293,20 +414,29 @@ function createHelperManager(opts) {
         return execChecked(cmd, 5000, 'writeHelperConfig');
     }
 
-    function extractAndWriteConfig(cfg) {
+    function extractAndWriteConfig(cfg, forceStage) {
         return ensureExec().then(function () {
             // [N6]: Batch extractBinary (.dll.sha cached) + writeHelperConfig into 1 FIFO when within safe command budget.
+            var plan = prepareExtractPlan(Boolean(forceStage));
             var combined = 'set -e; d=' + WORK_DIR + '; mkdir -p $d; chmod 0755 $d; ' +
                 'chsmack -a _ $d 2>/dev/null || true; ' +
-                buildExtractSnippet() + '; ' +
+                plan.snippet + '; ' +
                 buildWriteConfigSnippet(cfg);
             if (Buffer.byteLength(combined, 'utf8') < 1950) {
                 return execChecked(combined, 15000, 'extractAndWriteConfig').then(function (r) {
+                    cleanupStageTemp(plan.stagePath);
                     log('helper prepared: ' + String((r && r.stdout) || '').replace(/\s+/g, ' ').trim());
                     return r;
+                }, function (err) {
+                    cleanupStageTemp(plan.stagePath);
+                    if (plan.canRetryStage && /VAB_CACHE_MISS|rc=43/.test(String(err && err.message || err))) {
+                        return extractAndWriteConfig(cfg, true);
+                    }
+                    throw err;
                 });
             }
-            return extractBinary().then(function () {
+            cleanupStageTemp(plan.stagePath);
+            return extractBinary(forceStage).then(function () {
                 return writeHelperConfig(cfg);
             });
         });
@@ -519,5 +649,6 @@ module.exports = {
     buildStopUnitCommand: buildStopUnitCommand,
     buildStopCleanupCommand: buildStopCleanupCommand,
     buildNightVolumeGuardCommand: buildNightVolumeGuardCommand,
+    decodeZ85: decodeZ85,
     createHelperManager: createHelperManager
 };

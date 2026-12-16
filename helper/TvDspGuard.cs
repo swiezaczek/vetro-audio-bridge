@@ -1323,6 +1323,7 @@ public static class TvDspGuard
         }
     }
 
+#if DEV_CLI
     internal static (AvocBatchState State, double ElapsedMs) BenchmarkReadAvocBatch()
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -1330,6 +1331,7 @@ public static class TvDspGuard
         sw.Stop();
         return (st, sw.Elapsed.TotalMilliseconds);
     }
+#endif
 
     private static AvocBatchState ReadAvocBatchNative()
     {
