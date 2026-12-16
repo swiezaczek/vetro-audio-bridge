@@ -564,16 +564,19 @@ module.exports = function (ctx) {
             var next = saveConfig(patch);
             lastError = null;
             var watcherRestarted = false;
+            var prevNeedsHelper = configLib.needsHelper(prev);
+            var nextNeedsHelper = configLib.needsHelper(next);
             var prevWantHttp = Boolean(prev.enabled && prev.routeHttpToMuse);
             var nextWantHttp = Boolean(next.enabled && next.routeHttpToMuse);
             var httpKnownUnavailable = lastHttpStatus.available === false;
             var needsHttpMount = nextWantHttp && !httpKnownUnavailable && !lastHttpStatus.mounted && lastHttpStatus.ppAllowAllHttpApps !== false;
             var httpChangeNeeded = prevWantHttp !== nextWantHttp || needsHttpMount || (!nextWantHttp && lastHttpStatus.mounted);
             var wrtChangeNeeded = prev.wrtDeviceProfile !== next.wrtDeviceProfile;
-            // [N3]: Fast path for pure live DSP/preset changes when watcher is already active and no mount toggles changed.
+            // [N3]: Fast path for pure live DSP/preset/HDMI changes when watcher is already active and no mount toggles changed.
             // Cuts 5 root FIFOs down to 1 (writeHelperConfig) + 0-FIFO RAM disk status.json fingerprint sync.
             var isFastDspPath = Boolean(
-                running && prev.enabled && next.enabled &&
+                running && prevNeedsHelper && nextNeedsHelper &&
+                prev.enabled === next.enabled &&
                 lastHelperStatus.unitState === 'active' &&
                 !httpChangeNeeded && !wrtChangeNeeded
             );
@@ -581,7 +584,7 @@ module.exports = function (ctx) {
                 invalidateStatusCache();
             }
             var p = runNightVolumeGuardIfNeeded(prev, next).then(function () {
-                if (!next.enabled) {
+                if (!nextNeedsHelper) {
                     return stopAndRestoreIfNeeded({
                         tag: 'disable',
                         between: function () {
@@ -604,7 +607,7 @@ module.exports = function (ctx) {
                     }
                     return helper.writeHelperConfig(next);
                 }).then(function () {
-                    if (httpChangeNeeded || watcherRestarted) {
+                    if (httpChangeNeeded || (watcherRestarted && nextWantHttp)) {
                         return syncHttpRouting(nextWantHttp).catch(function (hErr) {
                             if (nextWantHttp) {
                                 saveConfig({ routeHttpToMuse: false });
@@ -629,7 +632,7 @@ module.exports = function (ctx) {
                 log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' nightStyle=' + next.nightStyle + ' nightVolGuard=' + next.nightVolumeGuard + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' hdmiPt=' + next.hdmiPassthrough + ' hdmiEdid=' + next.hdmiPassthroughEdid + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
                 var expectedFp = expectedHelperFingerprint(next);
                 function waitHelperSync(live, left) {
-                    if (!next.enabled || !running || typeof ctx.execute !== 'function' || left <= 0) {
+                    if (!nextNeedsHelper || !running || typeof ctx.execute !== 'function' || left <= 0) {
                         return live;
                     }
                     if (live.unitState !== 'active' || !live.helper || typeof live.helper.configFingerprint !== 'string' || live.helper.configFingerprint === expectedFp) {
@@ -690,11 +693,15 @@ module.exports = function (ctx) {
 
     function bootRuntime() {
         var cfg = getConfig();
+        var wantHelper = configLib.needsHelper(cfg);
         var p;
-        if (cfg.enabled) {
+        if (wantHelper) {
             // [N6]: ALWAYS keep startWatcher BEFORE syncHttpRouting (ExecStopPost safety net must arm first).
             p = helper.startWatcher(cfg, { parentGraceSec: PARENT_GRACE_SEC, ppWhitelistPath: lastHttpStatus.path || '' }).then(function () {
-                return syncHttpRouting(Boolean(cfg.routeHttpToMuse));
+                if (cfg.enabled) {
+                    return syncHttpRouting(Boolean(cfg.routeHttpToMuse));
+                }
+                return syncHttpRouting(false).catch(function () {});
             });
         } else {
             p = stopAndRestoreIfNeeded({
@@ -748,7 +755,8 @@ module.exports = function (ctx) {
             return refreshLiveStatus(true).then(function (live) {
                 var cfg = getConfig();
                 var unitActive = live.unitState === 'active';
-                var needsWatcher = cfg.enabled ? !unitActive : unitActive;
+                var wantHelper = configLib.needsHelper(cfg);
+                var needsWatcher = wantHelper ? !unitActive : unitActive;
                 var wantHttp = Boolean(cfg.enabled && cfg.routeHttpToMuse);
                 var httpSt = live.httpRouting || lastHttpStatus;
                 var needsHttp = wantHttp ? (httpSt.available !== false && !httpSt.mounted && httpSt.ppAllowAllHttpApps !== false) : Boolean(httpSt.mounted);
@@ -761,7 +769,7 @@ module.exports = function (ctx) {
                 log('root agent connected — syncing runtime (watcher=' + needsWatcher + ' http=' + needsHttp + ' wrt=' + needsWrt + ')');
                 var step = Promise.resolve();
                 if (needsWatcher) {
-                    if (cfg.enabled) {
+                    if (wantHelper) {
                         step = step.then(function () { return helper.startWatcher(cfg, { parentGraceSec: PARENT_GRACE_SEC, ppWhitelistPath: httpSt.path || '' }); });
                     } else {
                         step = step.then(function () {
@@ -769,7 +777,7 @@ module.exports = function (ctx) {
                         });
                     }
                 }
-                if (needsHttp || (needsWatcher && cfg.enabled)) {
+                if (needsHttp || (needsWatcher && wantHttp)) {
                     step = step.then(function () { return syncHttpRouting(wantHttp); });
                 }
                 if (needsWrt) {
@@ -1043,6 +1051,20 @@ module.exports = function (ctx) {
         var outShort = formatShortOutput(outputName);
 
         if (!cfg.enabled) {
+            if (cfg.hdmiPassthrough) {
+                var hp = h.hdmiPassthrough || null;
+                var hpState = hp && hp.state ? String(hp.state) : 'starting';
+                var hpVal = hpState === 'loopback-active'
+                    ? (hp.activePort ? ('HDMI ' + hp.activePort + ' eARC') : 'Active')
+                    : (hpState === 'armed-idle' ? 'Armed' : hpState);
+                return {
+                    note: 'HDMI-IN Only',
+                    choosable: false,
+                    rows: [
+                        { id: 'status.hdmi', label: 'HDMI-IN Passthrough', value: hpVal.slice(0, 24), ticked: hpState === 'loopback-active' || hpState === 'armed-idle' }
+                    ]
+                };
+            }
             return {
                 note: 'Open Web UI',
                 choosable: false,

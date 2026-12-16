@@ -1303,5 +1303,70 @@ public static partial class TestRunner
             Assert(HdmiPassthroughController.RestoreFromDiskStateIfNeeded(sysFallback), "[H2] crash recovery fallback must succeed");
             Assert(sysFallback.DiscoveryCalls == 1, $"[H2] missing plan cache must fall back to RunDiscovery once (got {sysFallback.DiscoveryCalls})");
         }
+
+        // 8. Decoupled HdmiPassthrough: pure HDMI-IN mode (Enabled=false, HdmiPassthrough=true)
+        //    must work independently without patching muse-server or activating TV DSP Guard.
+        {
+            Assert(!Program.ShouldScanMuseServer(cfgEnabled: false, trackedPid: 0, corePatched: false),
+                "Pure HDMI-only mode must not scan/touch muse-server when never patched");
+            Assert(Program.ShouldScanMuseServer(cfgEnabled: false, trackedPid: 1234, corePatched: true),
+                "Transitioning Enabled true->false must still resolve muse-server to restore stock");
+            Assert(Program.ShouldScanMuseServer(cfgEnabled: true, trackedPid: 0, corePatched: false),
+                "Enabled=true must scan muse-server");
+            Assert(Program.ResolveDisabledWatchState(hdmiPassthrough: true) == "hdmi-only" &&
+                   Program.ResolveDisabledWatchState(hdmiPassthrough: false) == "bypassed-stock",
+                "Disabled watch state must distinguish hdmi-only vs bypassed-stock");
+
+            var earcOut = new AudioOutputState(true, 2, true, false, false, false, false, true, "MCH PCM", "off", 10);
+            var tvSpkOut = new AudioOutputState(true, 0, false, false, false, false, false, false);
+            var idleSinks = new MuseSinkSnapshot(false, false);
+            var cfgHdmiOnly = new DspConfig { Enabled = false, HdmiPassthrough = true, HdmiPassthroughEdid = true };
+            var cfgBothOn = new DspConfig { Enabled = true, HdmiPassthrough = true, HdmiPassthroughEdid = true };
+            var cfgBothOff = new DspConfig { Enabled = false, HdmiPassthrough = false, HdmiPassthroughEdid = true };
+
+            // 8a. Internal-app DSP plan stays bypassed when Enabled=false even if HdmiPassthrough=true
+            var dspPlan = Trampoline.ComputeEffectiveDsp(cfgHdmiOnly, tvSpkOut);
+            Assert(!dspPlan.EnableDsp && !dspPlan.ForceSwAc3 && !dspPlan.ForceSwEac3,
+                "Enabled=false + HdmiPassthrough=true must keep internal-app DSP and SW AC3/EAC3 off");
+
+            // 8b. HdmiPassthroughController arms & activates loopback purely with Enabled=false
+            var sysOnly = new MockHdmiSysOps { PmState = 1, SourceType = 16 }; // HDMI 4
+            var ctrlOnly = new HdmiPassthroughController(sysOnly);
+            DateTime t0 = new DateTime(2026, 12, 16, 12, 0, 0, DateTimeKind.Utc);
+            var s0 = ctrlOnly.Update(cfgHdmiOnly, earcOut, idleSinks, "idle", t0);
+            Assert(s0.Enabled && s0.State == "standby-wait" && s0.Reason == "wake-settle" && sysOnly.DiscoveryCalls == 1,
+                $"Enabled=false + HdmiPassthrough=true must enter wake-settle (got {s0.State}/{s0.Reason})");
+
+            var s1 = ctrlOnly.Update(cfgHdmiOnly, earcOut, idleSinks, "idle", t0.AddSeconds(12));
+            Assert(s1.Enabled && s1.State == "loopback-active" && s1.EdidHooked && s1.LoopbackActive && s1.ActivePort == 4 &&
+                   sysOnly.IsModuleLoaded(KoHollower.ModNameEdid) && sysOnly.EdidLockAcquires >= 1 &&
+                   sysOnly.EdidLockAcquires == sysOnly.EdidLockReleases && sysOnly.GetWrites == sysOnly.PutWrites,
+                $"Pure HDMI-only mode must reach loopback-active on HDMI 4 with EDID hook & balanced locks/PM (got {s1.State}, edid={s1.EdidHooked}, lp={s1.LoopbackActive})");
+
+            // 8c. Live toggle Enabled: false -> true -> false must NOT disturb active HDMI EDID hook or loopback!
+            int delBefore = sysOnly.DeleteCalls;
+            var s2 = ctrlOnly.Update(cfgBothOn, earcOut, idleSinks, "idle", t0.AddSeconds(14));
+            var s3 = ctrlOnly.Update(cfgHdmiOnly, earcOut, idleSinks, "idle", t0.AddSeconds(16));
+            Assert(s2.State == "loopback-active" && s3.State == "loopback-active" && s3.EdidHooked && s3.LoopbackActive &&
+                   sysOnly.DeleteCalls == delBefore,
+                "Toggling Enabled must not disrupt active HdmiPassthrough (0 spurious rmmod/EDID reloads)");
+
+            // 8d. Disabling HdmiPassthrough while Enabled=false performs full 1:1 rollback
+            var sOff = ctrlOnly.Update(cfgBothOff, earcOut, idleSinks, "idle", t0.AddSeconds(18));
+            Assert(ReferenceEquals(sOff, HdmiPassthroughSnapshot.Disabled) &&
+                   !sysOnly.IsModuleLoaded(KoHollower.ModNameEdid) &&
+                   sysOnly.CleanCalls >= 1 &&
+                   sysOnly.GetWrites == sysOnly.PutWrites &&
+                   sysOnly.EdidLockAcquires == sysOnly.EdidLockReleases,
+                "Disabling HdmiPassthrough while Enabled=false must fully unload vab_edid, clear loopback, and clean disk state");
+
+            // 8e. Enabled=false + HdmiPassthrough=false from start stays zero-cost
+            var sysZero = new MockHdmiSysOps();
+            var ctrlZero = new HdmiPassthroughController(sysZero);
+            var sZero = ctrlZero.Update(cfgBothOff, earcOut, idleSinks, "idle", t0);
+            Assert(ReferenceEquals(sZero, HdmiPassthroughSnapshot.Disabled) &&
+                   sysZero.DiscoveryCalls == 0 && sysZero.FinitCalls == 0 && sysZero.GetWrites == 0 && !ctrlZero.NeedsRestore,
+                "Both Enabled=false & HdmiPassthrough=false must perform zero work");
+        }
     }
 }

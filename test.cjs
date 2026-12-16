@@ -4257,6 +4257,179 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
         });
     });
 
+    chain = chain.then(function () {
+        return test('Decoupled HdmiPassthrough lifecycle: (enabled=false, hdmi=true), (false, false), (true, false) & UI independence', function () {
+            // 1. configLib.needsHelper truth table
+            assert.strictEqual(configLib.needsHelper({ enabled: false, hdmiPassthrough: false }), false);
+            assert.strictEqual(configLib.needsHelper({ enabled: false, hdmiPassthrough: true }), true);
+            assert.strictEqual(configLib.needsHelper({ enabled: true, hdmiPassthrough: false }), true);
+            assert.strictEqual(configLib.needsHelper({ enabled: true, hdmiPassthrough: true }), true);
+
+            var stockPp = JSON.stringify({ version: 'local5.5.01', pp_allow_all_HTTP_apps: true, pp_allow_all_HLS_apps: true });
+            function makeMockPlugin(initialCfg) {
+                var savedCfg = configLib.normalize(initialCfg);
+                var cmds = [];
+                var unitActive = false;
+                var ppMounted = false;
+                var pl = pluginFactory({
+                    id: 'audio-bridge',
+                    dir: __dirname,
+                    config: {
+                        get: function () { return savedCfg; },
+                        set: function (v) { savedCfg = v; }
+                    },
+                    execute: function (cmd) {
+                        cmds.push(cmd);
+                        if (cmd.indexOf('systemd-run') >= 0) {
+                            unitActive = true;
+                            return Promise.resolve({ stdout: 'Running as unit: vetro-audio-bridge.service\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                            var was = unitActive;
+                            unitActive = false;
+                            return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=' + (was ? '1' : '0') + '\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('UNIT=') >= 0 && cmd.indexOf('NATIVE=') >= 0) {
+                            var stObj = {
+                                state: savedCfg.enabled ? 'active' : (savedCfg.hdmiPassthrough ? 'hdmi-only' : 'bypassed-stock'),
+                                output: 'earc',
+                                hdmiPassthrough: savedCfg.hdmiPassthrough
+                                    ? { enabled: true, state: 'loopback-active', reason: 'hdmi4', loopbackActive: true, edidHooked: true, activePort: 4, pmState: 1, vermagic: '5.4.77', failClosedReason: '' }
+                                    : { enabled: false, state: 'disabled', reason: 'off', loopbackActive: false, edidHooked: false, activePort: null, pmState: null, vermagic: '', failClosedReason: '' }
+                            };
+                            return Promise.resolve({ stdout: 'UNIT=' + (unitActive ? 'active' : 'inactive') + '\nNATIVE=inactive\n' + JSON.stringify(stObj) + '\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('PP_MOUNTED_OK=1') >= 0) {
+                            ppMounted = true;
+                            return Promise.resolve({ stdout: 'PP_PATH=' + ppWhitelist.STOCK_WHITELIST_PATH + '\nPP_MOUNTED_OK=1\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('PP_JSON_BEGIN') >= 0 && cmd.indexOf('umount') >= 0 && cmd.indexOf('PP_MOUNTED=') >= 0) {
+                            ppMounted = false;
+                            return Promise.resolve({ stdout: 'PP_PATH=' + ppWhitelist.STOCK_WHITELIST_PATH + '\nPP_MOUNTED=0\nPP_JSON_BEGIN\n' + stockPp + '\nPP_JSON_END\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('PP_JSON_BEGIN') >= 0) {
+                            return Promise.resolve({ stdout: 'PP_PATH=' + ppWhitelist.STOCK_WHITELIST_PATH + '\nPP_MOUNTED=' + (ppMounted ? '1' : '0') + '\nPP_JSON_BEGIN\n' + stockPp + '\nPP_JSON_END\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('MOUNTED=') >= 0) {
+                            return Promise.resolve({ stdout: 'MOUNTED=0\nSHA=' + wrtProfile.STOCK_RUNTIME_SHA256 + '\n', exit_code: 0 });
+                        }
+                        return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                    }
+                });
+                function postCfg(body) {
+                    return new Promise(function (resolve, reject) {
+                        var req = new EventEmitter();
+                        req.method = 'POST';
+                        var res = {
+                            statusCode: 0, body: '', writableEnded: false,
+                            writeHead: function (c) { res.statusCode = c; },
+                            end: function (b) {
+                                res.body = String(b || '');
+                                res.writableEnded = true;
+                                if (res.statusCode >= 400) reject(new Error(res.body));
+                                else resolve(JSON.parse(res.body));
+                            }
+                        };
+                        pl.route(req, res, 'config');
+                        req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+                        req.emit('end');
+                    });
+                }
+                return { pl: pl, cmds: cmds, postCfg: postCfg, getUnit: function () { return unitActive; }, getPp: function () { return ppMounted; } };
+            }
+
+            // 2. Pure HDMI-IN mode: enabled=false, hdmiPassthrough=true -> starts watcher, does NOT mount pp-whitelist, card shows HDMI-IN Only
+            var mHdmi = makeMockPlugin({ enabled: false, hdmiPassthrough: true, hdmiPassthroughEdid: true, routeHttpToMuse: true });
+            return mHdmi.pl.start().then(function () {
+                assert.strictEqual(mHdmi.getUnit(), true, '(false, true) start() must launch helper watcher');
+                assert.strictEqual(mHdmi.getPp(), false, '(false, true) start() must NOT mount pp-whitelist');
+                assert(mHdmi.cmds.some(function (c) { return c.indexOf('systemd-run') >= 0; }), '(false, true) must run systemd-run');
+                assert(!mHdmi.cmds.some(function (c) { return c.indexOf('PP_MOUNTED_OK=1') >= 0; }), '(false, true) must never install pp-whitelist');
+                var cfgWrite = mHdmi.cmds.filter(function (c) { return c.indexOf('config.json.tmp') >= 0; })[0] || '';
+                assert(cfgWrite.indexOf('"enabled":false') >= 0 && cfgWrite.indexOf('"hdmiPassthrough":true') >= 0,
+                    '(false, true) must write enabled:false & hdmiPassthrough:true to helper config');
+                var cardHdmi = mHdmi.pl.card();
+                assert.strictEqual(cardHdmi.note, 'HDMI-IN Only');
+                assert.strictEqual(cardHdmi.rows[0].id, 'status.hdmi');
+
+                // Disabling hdmiPassthrough -> (false, false) cleanly stops watcher & restores stock
+                mHdmi.cmds.length = 0;
+                return mHdmi.postCfg({ hdmiPassthrough: false });
+            }).then(function () {
+                assert.strictEqual(mHdmi.getUnit(), false, '(false, true) -> (false, false) must stop watcher');
+                assert(mHdmi.cmds.some(function (c) { return c.indexOf('UNIT_STOPPED=') >= 0; }), 'must run stopUnitOnly on (false, false)');
+                assert.strictEqual(mHdmi.pl.card().rows[0].label, 'Engine Off');
+
+                // 3. Both off from start: (enabled=false, hdmiPassthrough=false) -> never launches systemd-run
+                var mOff = makeMockPlugin({ enabled: false, hdmiPassthrough: false });
+                return mOff.pl.start().then(function () {
+                    assert.strictEqual(mOff.getUnit(), false, '(false, false) start() must NOT start watcher');
+                    assert(!mOff.cmds.some(function (c) { return c.indexOf('systemd-run') >= 0; }), '(false, false) must never invoke systemd-run');
+                });
+            }).then(function () {
+                // 4. Classic internal-app mode (enabled=true, hdmiPassthrough=false) + live switch to (enabled=false, hdmiPassthrough=true)
+                var mClassic = makeMockPlugin({ enabled: true, hdmiPassthrough: false, routeHttpToMuse: true });
+                return mClassic.pl.start().then(function () {
+                    assert.strictEqual(mClassic.getUnit(), true, '(true, false) must start watcher');
+                    assert.strictEqual(mClassic.getPp(), true, '(true, false) with routeHttpToMuse=true must mount pp-whitelist');
+                    // Enable hdmiPassthrough while keeping enabled=true, then turn off enabled -> watcher stays running without restart, pp-whitelist unmounted!
+                    return mClassic.postCfg({ hdmiPassthrough: true });
+                }).then(function () {
+                    mClassic.cmds.length = 0;
+                    return mClassic.postCfg({ enabled: false });
+                }).then(function () {
+                    assert.strictEqual(mClassic.getUnit(), true, '(true, true) -> (false, true) must keep watcher running without stopping it');
+                    assert.strictEqual(mClassic.getPp(), false, '(true, true) -> (false, true) must unmount pp-whitelist');
+                    assert(!mClassic.cmds.some(function (c) { return c.indexOf('systemd-run') >= 0; }), 'must update config in-place without restarting watcher');
+                    return mClassic.pl.stop();
+                }).then(function () {
+                    assert.strictEqual(mClassic.getUnit(), false, 'stop() must cleanly stop watcher');
+                });
+            }).then(function () {
+                // 5. UI independence check: enabled=false, hdmiPassthrough=true keeps HDMI toggle interactive & shows hdmi-only status
+                var html = ui.renderPage('1.5.3-beta');
+                var scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+                var els = {};
+                function mkEl(id) {
+                    if (!els[id]) els[id] = { id: id, value: '', textContent: '', title: '', checked: false, disabled: false, className: '', style: { display: '' }, addEventListener: function () {} };
+                    return els[id];
+                }
+                var mockSt = {
+                    version: '1.5.3-beta',
+                    running: true,
+                    config: configLib.normalize({ enabled: false, hdmiPassthrough: true, hdmiPassthroughEdid: true }),
+                    unitState: 'active',
+                    helper: {
+                        state: 'hdmi-only',
+                        musePid: 0,
+                        output: 'earc',
+                        hdmiPassthrough: { enabled: true, state: 'loopback-active', reason: 'hdmi4', loopbackActive: true, edidHooked: true, activePort: 4, pmState: 1, vermagic: '5.4.77', failClosedReason: '' }
+                    },
+                    logs: []
+                };
+                var sandbox = {
+                    document: { getElementById: mkEl, execCommand: function () { return true; } },
+                    window: { location: { href: 'http://tv.local:8099/plugins/audio-bridge/s/test/api/ui' } },
+                    fetch: function () {
+                        return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify(mockSt)); } });
+                    },
+                    setInterval: null, clearInterval: null, Promise: Promise
+                };
+                vm.runInNewContext(scriptMatch[1], sandbox);
+                return new Promise(function (resolve) { setTimeout(resolve, 20); }).then(function () {
+                    assert.strictEqual(els.cfgEnabled.checked, false);
+                    assert.strictEqual(els.cfgHdmiPassthrough.checked, true);
+                    assert.strictEqual(els.cfgHdmiPassthrough.disabled, false, 'HDMI passthrough toggle must remain enabled when Layer 0A Engine is off');
+                    assert.strictEqual(els.cfgHdmiPassthroughEdid.disabled, false, 'HDMI EDID toggle must remain enabled when hdmiPassthrough is on');
+                    assert.strictEqual(els.stState.textContent, 'hdmi-only');
+                    assert.strictEqual(els.stState.className, 'chip ok');
+                    assert.strictEqual(els.stDsp.textContent, 'Stock TV Apps (HDMI-IN Only)');
+                    assert(els.modeHint.textContent.indexOf('standalone') >= 0, 'modeHint must explain standalone HDMI-IN mode: ' + els.modeHint.textContent);
+                });
+            });
+        });
+    });
+
     chain.then(function () {
         console.log('\nTEST SUMMARY: ' + passed + ' passed, ' + failed + ' failed');
         process.exit(failed > 0 ? 1 : 0);

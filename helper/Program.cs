@@ -1167,19 +1167,22 @@ public static class Program
 
                 int curMusePid = 0;
                 long curMuseStart = -1;
-                if (trackedPid > 1)
+                if (ShouldScanMuseServer(cfgEnabled, trackedPid, corePatched))
                 {
-                    long st = MusePatcher.ReadProcessStartTime(trackedPid);
-                    if (st > 0 && (trackedStart <= 0 || st == trackedStart))
+                    if (trackedPid > 1)
                     {
-                        curMusePid = trackedPid;
-                        curMuseStart = st;
+                        long st = MusePatcher.ReadProcessStartTime(trackedPid);
+                        if (st > 0 && (trackedStart <= 0 || st == trackedStart))
+                        {
+                            curMusePid = trackedPid;
+                            curMuseStart = st;
+                        }
                     }
-                }
-                if (curMusePid <= 1)
-                {
-                    curMusePid = MusePatcher.FindMuseServerPid();
-                    curMuseStart = curMusePid > 1 ? MusePatcher.ReadProcessStartTime(curMusePid) : -1;
+                    if (curMusePid <= 1)
+                    {
+                        curMusePid = MusePatcher.FindMuseServerPid();
+                        curMuseStart = curMusePid > 1 ? MusePatcher.ReadProcessStartTime(curMusePid) : -1;
+                    }
                 }
 
                 var plan = GetCachedPlan(cfgSnap, outSnap);
@@ -1418,31 +1421,17 @@ public static class Program
                     hdmiSnap = nextHdmi;
                 }
 
-                if (curMusePid <= 1)
+                if (!cfgEnabled)
                 {
                     waitingMmfPid = 0;
                     waitingMmfStart = -1;
-                    lock (stateLock)
-                    {
-                        if (patchedPid != 0 || state != "waiting-muse-server" || guardChanged || telChanged || cfgChanged)
-                        {
-                            patchedPid = 0; patchedMuseStart = -1; mmfBase = 0; hdrAddr = 0; syms = null; mmpcmPatched = false; corePatched = false;
-                            state = "waiting-muse-server";
-                            lastMsg = "muse-server not running";
-                            WriteStatusUnlocked();
-                        }
-                    }
-                }
-                else if (!cfgEnabled)
-                {
-                    waitingMmfPid = 0;
-                    waitingMmfStart = -1;
+                    string targetState = ResolveDisabledWatchState(cfgSnap.HdmiPassthrough);
                     bool needBypass;
                     bool needRestore;
                     lock (stateLock)
                     {
-                        needBypass = patchedPid != 0 || state != "bypassed-stock" || guardChanged || telChanged || cfgChanged;
-                        needRestore = corePatched || MusePatcher.HasAppliedPlanForPid(curMusePid);
+                        needBypass = patchedPid != 0 || state != targetState || guardChanged || hdmiChanged || telChanged || cfgChanged;
+                        needRestore = curMusePid > 1 && (corePatched || MusePatcher.HasAppliedPlanForPid(curMusePid));
                     }
                     if (needBypass)
                     {
@@ -1450,10 +1439,25 @@ public static class Program
                         lock (stateLock)
                         {
                             patchedPid = 0; patchedMuseStart = -1; mmfBase = 0; hdrAddr = 0; swChAddr = 0; syms = null; mmpcmPatched = false; corePatched = false; otaBlocked = false;
-                            state = "bypassed-stock";
+                            state = targetState;
                             lastMsg = rr == null
-                                ? "disabled-by-config"
-                                : (rr.Ok ? "disabled-by-config (" + rr.Message + ")" : rr.Message);
+                                ? (cfgSnap.HdmiPassthrough ? "hdmi-passthrough-only (muse-server untouched)" : "disabled-by-config")
+                                : (rr.Ok ? targetState + " (" + rr.Message + ")" : rr.Message);
+                            WriteStatusUnlocked();
+                        }
+                    }
+                }
+                else if (curMusePid <= 1)
+                {
+                    waitingMmfPid = 0;
+                    waitingMmfStart = -1;
+                    lock (stateLock)
+                    {
+                        if (patchedPid != 0 || state != "waiting-muse-server" || guardChanged || hdmiChanged || telChanged || cfgChanged)
+                        {
+                            patchedPid = 0; patchedMuseStart = -1; mmfBase = 0; hdrAddr = 0; syms = null; mmpcmPatched = false; corePatched = false;
+                            state = "waiting-muse-server";
+                            lastMsg = "muse-server not running";
                             WriteStatusUnlocked();
                         }
                     }
@@ -2083,6 +2087,12 @@ public static class Program
         }
     }
 #endif
+
+    internal static bool ShouldScanMuseServer(bool cfgEnabled, int trackedPid, bool corePatched) =>
+        cfgEnabled || trackedPid > 1 || corePatched;
+
+    internal static string ResolveDisabledWatchState(bool hdmiPassthrough) =>
+        hdmiPassthrough ? "hdmi-only" : "bypassed-stock";
 
     internal static int ComputeLoopWaitMs(
         DateTime nowUtc,

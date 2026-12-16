@@ -591,8 +591,9 @@ internal sealed class HdmiPassthroughController
         Action<HdmiPassthroughSnapshot>? onBeforeBlockingWork = null,
         Func<bool>? isStopping = null)
     {
-        // Strict zero-overhead / zero-ring-0 fast path when opt-in feature is disabled and never active
-        if (!cfg.Enabled || !cfg.HdmiPassthrough)
+        // Strict zero-overhead / zero-ring-0 fast path when opt-in feature is disabled and never active.
+        // Intentionally decoupled from cfg.Enabled so pure HDMI-IN passthrough works without patching muse-server.
+        if (!cfg.HdmiPassthrough)
         {
             if (!_everActive && !_edidHooked && !_loopbackActive)
             {

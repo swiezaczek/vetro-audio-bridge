@@ -90,7 +90,7 @@ function renderPage(version) {
         '    <div id="rowNightStyle" class="row"><div><div class="lbl">Night Style <span class="chip ok">Live</span></div><div class="hint">Night Deep uses SM=1 + AutoVolume AGC (AV=1) + Soft Night EQ for max bass cut &amp; late-night control; Night Spatial keeps full Amplify + AI=1 spatiality + AV=1 AGC + vocal/treble filter (smaller loudness gap); Night Gentle keeps AV=0 for matched loudness with Cinema/Dialog</div></div><select id="cfgNightStyle"><option value="deep">Night Deep (AV=1 AGC + Soft Night EQ, Recommended)</option><option value="spatial">Night Spatial (SM=5 + AI=1 + AV=1 + Vocal Filter)</option><option value="gentle">Night Gentle (Matched Loudness, AV=0)</option></select></div>\n' +
         '    <div id="rowNightVolGuard" class="row"><div><div class="lbl">Night Volume Guard <span class="chip ok">Live</span></div><div class="hint">Automatically steps TV Master Volume downward (TV speakers only, works during pause/idle, never raises 0) right before exiting Night Deep (AV=1) so switching to Cinema, Dialog, or Original never blasts</div></div><input type="checkbox" id="cfgNightVolGuard"></div>\n' +
         '    <div class="sep">Advanced &amp; Layer 0A Engine</div>\n' +
-        '    <div class="row"><div><div class="lbl">Enable Layer 0A Engine</div><div class="hint">Independent of Original mode · Disabling stops watcher &amp; restores stock (0 MB RAM)</div></div><input type="checkbox" id="cfgEnabled"></div>\n' +
+        '    <div class="row"><div><div class="lbl">Enable Layer 0A Engine (TV Apps)</div><div class="hint">Controls internal TV apps (muse-server, DTS/TrueHD unlock, Sound Modes &amp; TV DSP Guard) · Independent of HDMI-IN Passthrough</div></div><input type="checkbox" id="cfgEnabled"></div>\n' +
         '    <div class="row"><div><div class="lbl">Dolby Digital (AC-3) Dialog Boost <span class="chip warn">Next stream</span></div><div class="hint">Enabled by default on TV speakers (outside Original mode) and opt-in on wired eARC / eARC Q-Symphony with Keep DSP: decodes plain Dolby Digital (AC-3, zero Atmos metadata) via Audio Bridge for true discrete Center-channel boost (+6/+9 dB). Keeps Original (TV Stock), Pass-Through, Optical, Wi-Fi Q-Symphony, ARC-only, and Soundframe on stock HW.</div></div><input type="checkbox" id="cfgAc3Boost"></div>\n' +
         '    <div class="row"><div><div class="lbl">Dolby Digital Plus (E-AC-3) Dialog Boost <span class="chip warn">Next stream</span></div><div class="hint">Opt-in (TV speakers only, default Off, never active in Original mode): decodes E-AC-3 / Atmos via ffdec_eac3 &rarr; mmpcmsink for discrete +6/+9 dB Center-channel boost (trades native Atmos JOC object rendering on TV speakers; never active on eARC/ARC/Optical/Pass-Through or DRM).</div></div><input type="checkbox" id="cfgEac3Boost"></div>\n' +
         '    <div id="rowGuard" class="row"><div><div class="lbl">TV DSP Guard (Spatial AI &amp; EQ) <span class="chip ok">Live</span></div><div class="hint">Full manages TV Sound Mode, AI Scene &amp; RAM-only vocal filter automatically: Spatial Amplify (AI=1) for Cinema, Clear Dialog &amp; SW 3.0–7.1 Dialog; Standard + 7-band EQ (AI=0) for Max Dialog HW/2.0/4.0, Warm Cinema &amp; Night</div></div><select id="cfgGuard"><option value="full">Auto TV Mode &amp; Spatial AI (Recommended)</option><option value="keep-tone">Keep Samsung Sound Mode</option><option value="off">Off — Leave Samsung TV Sound 100% untouched</option></select></div>\n' +
@@ -103,8 +103,8 @@ function renderPage(version) {
         '    <div class="row"><div><div class="lbl">VOD Ring Buffer (MB) <span class="chip warn">Next stream</span></div><div class="hint">5 .. 128 MB (default 64 MB, next stream start)</div></div><input type="number" id="cfgRingMb" min="5" max="128" step="1" value="64"></div>\n' +
         '    <div class="row"><div><div class="lbl">VOD Buffering Time (s) <span class="chip warn">Next stream</span></div><div class="hint">1.0 .. 15.0 s (default 5.0 s, next stream start)</div></div><input type="number" id="cfgBufSec" min="1" max="15" step="0.5" value="5.0"></div>\n' +
         '    <div class="row"><div><div class="lbl">WRT 28.1.0 DeviceProfile CDP</div><div class="hint">Optional RAM runtime.js hook for WebApps</div></div><input type="checkbox" id="cfgWrt"></div>\n' +
-        '    <div class="sep">Experimental — HDMI-IN eARC Passthrough</div>\n' +
-        '    <div class="row"><div><div class="lbl">HDMI-IN DTS / TrueHD Passthrough <span class="chip warn">Experimental</span></div><div class="hint">Opt-in (default Off, 100% RAM-only, fail-closed): routes external HDMI 1&#8211;4 bitstream (DTS, DTS-HD MA, DTS:X, TrueHD) directly to eARC soundbar/AVR. While an HDMI-IN source is active, TV UI sounds are muted on eARC until switching back to TV apps.</div></div><input type="checkbox" id="cfgHdmiPassthrough"></div>\n' +
+        '    <div class="sep">HDMI-IN eARC Passthrough (Independent)</div>\n' +
+        '    <div class="row"><div><div class="lbl">HDMI-IN DTS / TrueHD Passthrough <span class="chip warn">Experimental</span></div><div class="hint">Independent of Layer 0A Engine (TV Apps) — works standalone without patching muse-server. Opt-in (default Off, 100% RAM-only, fail-closed): routes external HDMI 1&#8211;4 bitstream (DTS, DTS-HD MA, DTS:X, TrueHD) directly to eARC soundbar/AVR. While an HDMI-IN source is active, TV UI sounds are muted on eARC until switching back to TV apps.</div></div><input type="checkbox" id="cfgHdmiPassthrough"></div>\n' +
         '    <div id="rowHdmiEdid" class="row"><div><div class="lbl">Inject DTS / DTS-HD into HDMI 2.0 &amp; 2.1 EDID</div><div class="hint">Default On when HDMI-IN Passthrough is enabled: dynamically adds DTS 6ch, DTS-HD MA &amp; DTS:X SADs into HDMI 2.0 &amp; 2.1FS EDIDs in RAM (restored on disable/stop). Disable for EDID spoofers (HDfury).</div></div><input type="checkbox" id="cfgHdmiPassthroughEdid"></div>\n' +
         '    <div class="row"><span class="lbl">HDMI-IN Passthrough Status</span><span id="stHdmiPtDetail" class="chip">off · stock</span></div>\n' +
         '    <div id="hdrNote" class="hint" style="margin-top:8px">Live vs Next Stream: Sound modes, Cinema Style, Night Style, Dialog Boost, Limiter, Samsung Amplify handling, 7-Band EQ, and SW Output Mode apply live mid-stream (0 ms); VOD HTTP buffer and Fast Rendering apply on next stream start.</div>\n' +
@@ -210,7 +210,7 @@ function renderPage(version) {
         '    var st=h.state||d.unitState||"idle";\n' +
         '    var chip=$("stState");\n' +
         '    chip.textContent=st;\n' +
-        '    chip.className="chip "+(st==="active"?"ok":(st==="ota-blocked"||st==="error"?"err":"warn"));\n' +
+        '    chip.className="chip "+((st==="active"||st==="hdmi-only")?"ok":(st==="ota-blocked"||st==="error"?"err":"warn"));\n' +
         '    var wl=$("warnLegacy");\n' +
         '    if(wl){wl.className=d.nativeAudioConflict?"banner show":"banner";}\n' +
         '    $("stPid").textContent=h.musePid?String(h.musePid)+(h.reapplyCount?" (reapplied "+h.reapplyCount+"x)":""):"-";\n' +
@@ -264,7 +264,7 @@ function renderPage(version) {
         '    var ap=h.activePath||(h.mmpcmActive?"sw-mmpcmsink":"idle");\n' +
         '    var ext=isExtOutput(lastOutput);\n' +
         '    var dspText="-";\n' +
-        '    if(c.enabled===false){dspText="Stock (Engine Off)";}\n' +
+        '    if(c.enabled===false){dspText=c.hdmiPassthrough?"Stock TV Apps (HDMI-IN Only)":"Stock (Engine Off)";}\n' +
         '    else if(lastSoundMode==="original"){dspText="Original (TV Stock) (24-bit Bypass / Stock TV)";}\n' +
         '    else if(d.helper){\n' +
         '      if(ap==="hw-mmaudiosink"||ap==="plusplayer"){\n' +
@@ -372,7 +372,7 @@ function renderPage(version) {
         '      setRowDisabled("rowNightVolGuard","cfgNightVolGuard",c.enabled===false);\n' +
         '      var mh=$("modeHint");\n' +
         '      if(mh){\n' +
-        '        if(c.enabled===false)mh.textContent="Layer 0A Engine is Off — enable it below to use sound modes or DTS/TrueHD.";\n' +
+        '        if(c.enabled===false)mh.textContent=c.hdmiPassthrough?"Layer 0A Engine (TV Apps) is Off — HDMI-IN eARC Passthrough is running standalone without patching muse-server.":"Layer 0A Engine is Off — enable it below to use sound modes or DTS/TrueHD.";\n' +
         '        else if(isPtOut)mh.textContent="Digital Pass-Through active — TV sends raw bitstream directly to your AVR/soundbar.";\n' +
         '        else if(lastSoundMode==="original")mh.textContent="Original (TV Stock) active — unlocks DTS / TrueHD / FLAC in 24-bit bit-exact bypass while leaving all Samsung TV sound modes, AI Sound+, AutoVolume, and EQ untouched.";\n' +
         '        else{\n' +

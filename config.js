@@ -165,6 +165,10 @@ function presetForId(id, opts) {
     return null;
 }
 
+function needsHelper(cfg) {
+    return Boolean(cfg && (cfg.enabled || cfg.hdmiPassthrough));
+}
+
 function activePresetId(cfg) {
     cfg = normalize(cfg);
     if (!cfg.enabled) return 'preset.off';
@@ -186,6 +190,7 @@ module.exports = {
     VALID_OUTPUT_MODES: VALID_OUTPUT_MODES,
     VALID_GUARD_MODES: VALID_GUARD_MODES,
     isExternalOutput: isExternalOutput,
+    needsHelper: needsHelper,
     normalize: normalize,
     presetForId: presetForId,
     activePresetId: activePresetId
