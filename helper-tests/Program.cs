@@ -2085,8 +2085,166 @@ public static partial class TestRunner
             }
         }
 
-            // 16. HdmiPassthrough foundation self-tests (KoElfParser, CtaEdidRewriter, KoHollower, HdmiPassthroughController, PontusM/RheaL/RheaM)
+        // 16. HdmiPassthrough foundation self-tests (KoElfParser, CtaEdidRewriter, KoHollower, HdmiPassthroughController, PontusM/RheaL/RheaM)
         RunHdmiPassthroughSelfTests(Assert);
+
+        // === Krok 3A Host Unit Tests ([D4], [D8], [D9], [D10], [CM2]) ===
+        // 17. [D4] NativeAvoc remote D-Bus error vs transport disconnect classification
+        {
+            Assert(!NativeAvoc.ShouldResetBusOnError(-22, "org.freedesktop.DBus.Error.UnknownMethod"),
+                "[D4] UnknownMethod on healthy D-Bus socket must NOT reset/reconnect bus");
+            Assert(!NativeAvoc.ShouldResetBusOnError(-1, "org.freedesktop.DBus.Error.InvalidArgs"),
+                "[D4] InvalidArgs on healthy D-Bus socket must NOT reset/reconnect bus");
+            Assert(NativeAvoc.ShouldResetBusOnError(-110, "org.freedesktop.DBus.Error.NoReply"),
+                "[D4] NoReply must reset bus");
+            Assert(NativeAvoc.ShouldResetBusOnError(-104, "org.freedesktop.DBus.Error.Disconnected"),
+                "[D4] Disconnected must reset bus");
+            Assert(NativeAvoc.ShouldResetBusOnError(-32, null),
+                "[D4] Negative transport errno (-EPIPE) without remote error name must reset bus");
+            Assert(NativeAvoc.IsUnknownMethodError("org.freedesktop.DBus.Error.UnknownMethod"),
+                "[D4] IsUnknownMethodError must detect .UnknownMethod");
+            Assert(!NativeAvoc.IsUnknownMethodError("org.freedesktop.DBus.Error.NoReply") && !NativeAvoc.IsUnknownMethodError(null),
+                "[D4] IsUnknownMethodError must reject non-UnknownMethod errors");
+        }
+
+        // 18. [D8] MusePatcher zero-alloc /proc/<pid>/stat & /proc/<pid>/comm byte parsers
+        {
+            Assert(MusePatcher.ParseProcStatState(Encoding.ASCII.GetBytes("1234 (muse-server) S 1 1234")) == 'S', "[D8] normal stat S");
+            Assert(MusePatcher.ParseProcStatState(Encoding.ASCII.GetBytes("1234 (muse-server) T 1 1234")) == 'T', "[D8] stopped stat T");
+            Assert(MusePatcher.ParseProcStatState(Encoding.ASCII.GetBytes("1234 (weird (comm) name) t 1 2")) == 't', "[D8] nested-paren comm stat t");
+            Assert(MusePatcher.ParseProcStatState(Encoding.ASCII.GetBytes("1234 (muse-server) Z 1")) == 'Z', "[D8] zombie stat Z");
+            Assert(MusePatcher.ParseProcStatState(Encoding.ASCII.GetBytes("truncated")) == '\0', "[D8] malformed stat returns NUL");
+            byte[] targetComm = Encoding.ASCII.GetBytes("muse-server");
+            Assert(MusePatcher.MatchesCommName(Encoding.ASCII.GetBytes("muse-server\n"), targetComm), "[D8] comm LF trim match");
+            Assert(MusePatcher.MatchesCommName(Encoding.ASCII.GetBytes("muse-server\r\n"), targetComm), "[D8] comm CRLF trim match");
+            Assert(!MusePatcher.MatchesCommName(Encoding.ASCII.GetBytes("muse-server2\n"), targetComm), "[D8] comm rejects suffix mismatch");
+            Assert(!MusePatcher.MatchesCommName(ReadOnlySpan<byte>.Empty, targetComm), "[D8] comm rejects empty");
+        }
+
+        // 19. [D9] TvDspGuard BuildApplyPlan(buildScript: false) tracks HasWork with zero StringBuilder script allocation
+        {
+            var stDiff = new AvocBatchState(
+                Sm0Ok: true, LiveSm: 5, Sm1Ok: true, DbSm: 5,
+                Av0Ok: true, LiveAv: 0, Av1Ok: true, DbAv: 0,
+                AiOk: true, DbAi: 1, LiveScene: 1,
+                EqLiveOk: new[] { true, true, true, true, true, true, true },
+                LiveEq: new[] { 50, 50, 50, 50, 50, 50, 50 },
+                EqDbOk: new[] { true, true, true, true, true, true, true },
+                DbEq: new[] { 50, 50, 50, 50, 50, 50, 50 },
+                D3dOk: true, Live3d: false, AiSoundOk: true, LiveAiSound: TvDspGuard.StockAiSoundValue,
+                AlsaAvOk: true, AlsaAv: 0, AlsaSmOk: true, AlsaSm: 5, ShellOk: true);
+            var pWithScript = TvDspGuard.BuildApplyPlan(
+                TvDspGuardMode.Full, targetSm: 1, targetAv: 1, target3d: false, targetEqDeltas: null, targetAi: 0, targetAiSound: null,
+                stDiff, false, false, false, false, false, false, eqPreviouslyActive: false, buildScript: true);
+            var pNative = TvDspGuard.BuildApplyPlan(
+                TvDspGuardMode.Full, targetSm: 1, targetAv: 1, target3d: false, targetEqDeltas: null, targetAi: 0, targetAiSound: null,
+                stDiff, false, false, false, false, false, false, eqPreviouslyActive: false, buildScript: false);
+            Assert(pWithScript.HasWork && pWithScript.Script.Length > 0, "[D9] buildScript=true must emit shell script");
+            Assert(pNative.HasWork && pNative.Script.Length == 0 &&
+                   pNative.TouchedSm == pWithScript.TouchedSm &&
+                   pNative.TouchedAi == pWithScript.TouchedAi &&
+                   pNative.SoundModeForced == pWithScript.SoundModeForced &&
+                   pNative.AutoVolModified == pWithScript.AutoVolModified,
+                "[D9] buildScript=false must report HasWork=true & identical metadata with empty Script");
+
+            var stMatch = stDiff with { LiveSm = 1, AlsaSm = 1, LiveAv = 1, AlsaAv = 1, LiveScene = 0 };
+            var pNoop = TvDspGuard.BuildApplyPlan(
+                TvDspGuardMode.Full, targetSm: 1, targetAv: 1, target3d: false, targetEqDeltas: null, targetAi: 0, targetAiSound: null,
+                stMatch, true, true, true, false, false, false, eqPreviouslyActive: false, buildScript: false);
+            Assert(!pNoop.HasWork && pNoop.Script.Length == 0, "[D9] already-matching state must report HasWork=false");
+        }
+
+        // 20. [D10] ElfInspector.ProbeLibAvCodec skips SHF_EXECINSTR (.text), caches by (path, len, mtime), & falls back on raw non-ELF
+        {
+            string tmpElf = Path.Combine(Path.GetTempPath(), $"vab-d10-elf-{Compat.ProcessId}-{DateTime.UtcNow.Ticks}.so");
+            string tmpRaw = Path.Combine(Path.GetTempPath(), $"vab-d10-raw-{Compat.ProcessId}-{DateTime.UtcNow.Ticks}.bin");
+            try
+            {
+                // Build synthetic ELF32 LE with .text (SHF_EXECINSTR=0x6 containing "truehd\0") and .rodata (SHF_ALLOC=0x2 containing ac3/eac3/dca/XLL)
+                byte[] textPayload = Encoding.ASCII.GetBytes("truehd\0ff_truehd_decoder\0");
+                byte[] roPayload = Encoding.ASCII.GetBytes("ac3\0eac3\0dca\0XLL\0");
+                const int textOff = 64;
+                const int roOff = 128;
+                const int shOff = 192;
+                byte[] elf = new byte[shOff + 3 * 40];
+                elf[0] = 0x7f; elf[1] = (byte)'E'; elf[2] = (byte)'L'; elf[3] = (byte)'F';
+                elf[4] = 1; elf[5] = 1; // ELF32 LE
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(32, 4), shOff);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(46, 2), 40);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(48, 2), 3);
+                Buffer.BlockCopy(textPayload, 0, elf, textOff, textPayload.Length);
+                Buffer.BlockCopy(roPayload, 0, elf, roOff, roPayload.Length);
+                // Section 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+                int s1 = shOff + 40;
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(s1 + 4, 4), 1);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(s1 + 8, 4), 6);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(s1 + 16, 4), textOff);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(s1 + 20, 4), (uint)textPayload.Length);
+                // Section 2: .rodata (SHT_PROGBITS=1, SHF_ALLOC=2)
+                int s2 = shOff + 80;
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(s2 + 4, 4), 1);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(s2 + 8, 4), 2);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(s2 + 16, 4), roOff);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(s2 + 20, 4), (uint)roPayload.Length);
+                File.WriteAllBytes(tmpElf, elf);
+
+                ElfInspector.ClearProbeLibAvCodecCacheForTest();
+                var c1 = ElfInspector.ProbeLibAvCodec(Array.Empty<ProcVma>(), tmpElf);
+                Assert(c1.Probed && !c1.HasTrueHd && c1.HasAc3 && c1.HasEac3 && c1.HasDca && c1.HasDcaXll,
+                    $"[D10] ELF section filter must skip SHF_EXECINSTR (.text) while scanning .rodata (truehd={c1.HasTrueHd} ac3={c1.HasAc3} dcaXll={c1.HasDcaXll})");
+                Assert(ElfInspector.CodecProbeDiskScanCountForTest == 1, "[D10] first probe must scan disk once");
+
+                var c2 = ElfInspector.ProbeLibAvCodec(Array.Empty<ProcVma>(), tmpElf);
+                Assert(ReferenceEquals(c1, c2) && ElfInspector.CodecProbeDiskScanCountForTest == 1,
+                    "[D10] second probe on unchanged file must hit (path, len, mtime) cache with 0 disk scans");
+
+                // Non-ELF raw fallback must scan entire file
+                File.WriteAllBytes(tmpRaw, Encoding.ASCII.GetBytes("truehd\0dca\0XLL\0ac3\0eac3\0"));
+                var cRaw = ElfInspector.ProbeLibAvCodec(Array.Empty<ProcVma>(), tmpRaw);
+                Assert(cRaw.Probed && cRaw.HasTrueHd && cRaw.HasDcaXll && cRaw.HasAc3 && cRaw.HasEac3 && ElfInspector.CodecProbeDiskScanCountForTest == 2,
+                    "[D10] non-ELF file must fall back to full scan");
+            }
+            finally
+            {
+                ElfInspector.ClearProbeLibAvCodecCacheForTest();
+                try { if (File.Exists(tmpElf)) File.Delete(tmpElf); } catch { }
+                try { if (File.Exists(tmpRaw)) File.Delete(tmpRaw); } catch { }
+            }
+        }
+
+        // 21. [CM2] Unified deadline-driven ComputeLoopWaitMs & TvDspGuard.GetNextWaitMs (eliminates 4 Hz 250 ms spin)
+        {
+            var tBase = new DateTime(2026, 12, 16, 0, 0, 0, DateTimeKind.Utc);
+            // Idle with Night 15s hysteresis -> sleeps 2500 ms (not 250 ms!)
+            Assert(Program.ComputeLoopWaitMs(tBase, true, false, false, null, guardWaitMs: 15000, hdmiWaitMs: null, deferredAlsaWaitMs: null) == 2500,
+                "[CM2] 15 s Night hysteresis must sleep 2500 ms idle cap (not 250 ms)");
+            // Exact deadline hit when hysteresis < 2500 ms (e.g. 600 ms remaining)
+            Assert(Program.ComputeLoopWaitMs(tBase, true, false, false, null, guardWaitMs: 600, hdmiWaitMs: null, deferredAlsaWaitMs: null) == 600,
+                "[CM2] 600 ms guard deadline must sleep exact 600 ms");
+            // 1.5 s pending HTTP boost -> sleeps 1200 ms instead of 250 ms
+            Assert(Program.ComputeLoopWaitMs(tBase, true, true, false, tBase.AddMilliseconds(1200), null, null, null) == 1200,
+                "[CM2] pendingHttpBoostUtc +1200 ms must sleep 1200 ms");
+            // 10 s HDMI wake-settle -> sleeps 2500 ms idle cap, then exact 400 ms near end
+            Assert(Program.ComputeLoopWaitMs(tBase, true, false, false, null, null, hdmiWaitMs: 9500, deferredAlsaWaitMs: null) == 2500,
+                "[CM2] 9.5 s HDMI wake-settle must sleep 2500 ms idle cap");
+            Assert(Program.ComputeLoopWaitMs(tBase, true, false, false, null, null, hdmiWaitMs: 400, deferredAlsaWaitMs: null) == 400,
+                "[CM2] 400 ms HDMI wake-settle tail must sleep exact 400 ms");
+            // Urgent fast-poll (probeTask/HasPendingDsp/starting) stays at 250 ms
+            Assert(Program.ComputeLoopWaitMs(tBase, true, false, urgentFastPoll: true, null, 15000, 9500, 4000) == 250,
+                "[CM2] urgentFastPoll must still use 250 ms");
+
+            // Exercise live TvDspGuard.GetNextWaitMs during Night 15 s hysteresis hold
+            TvDspGuard.ResetForTest();
+            var nightHoldCfg = new DspConfig { Enabled = true, SoundMode = "night", NightMode = true, TvDspGuardMode = "full" };
+            var tvPlayOut = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, Dec0Locked: true, MainOutMuted: false);
+            var tvIdleOut = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, Dec0Locked: false, MainOutMuted: true);
+            TvDspGuard.Update(nightHoldCfg, tvPlayOut, Trampoline.ComputeEffectiveDsp(nightHoldCfg, tvPlayOut), new MuseSinkSnapshot(true, false), nowUtc: tBase);
+            TvDspGuard.Update(nightHoldCfg, tvIdleOut, Trampoline.ComputeEffectiveDsp(nightHoldCfg, tvIdleOut), new MuseSinkSnapshot(false, false), nowUtc: tBase.AddSeconds(1));
+            int? wHold = TvDspGuard.GetNextWaitMs(tBase.AddSeconds(1));
+            Assert(wHold.HasValue && wHold.Value >= 14900 && wHold.Value <= 15000,
+                $"[CM2] TvDspGuard.GetNextWaitMs during Night hold must be ~15000 ms, got {wHold}");
+            TvDspGuard.ResetForTest();
+        }
 
         Console.WriteLine(JsonSerializer.Serialize(new
         {

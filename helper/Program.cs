@@ -1131,7 +1131,7 @@ public static class Program
                 }
                 bool isIdleWatch = !prevMmpcmOpen && !prevHwComprOpen && activePath == "idle";
                 int periodicProbeMs = isIdleWatch
-                    ? (alsaMonitor.IsActive ? 45000 : 3000)
+                    ? (alsaMonitor.IsActive ? 60000 : 3000)
                     : (alsaMonitor.IsActive ? 15000 : 3000);
 
                 // 4. Watch muse-server PID + starttime & apply/re-apply or update live HDR via 3-step seqlock
@@ -1199,7 +1199,7 @@ public static class Program
                     fastSpkChanged = true;
                 }
 
-                int fullSinkIntervalMs = (prevMmpcmOpen || prevHwComprOpen) ? 15000 : (alsaMonitor.IsActive ? 45000 : 1000);
+                int fullSinkIntervalMs = (prevMmpcmOpen || prevHwComprOpen) ? 15000 : (alsaMonitor.IsActive ? 60000 : 1000);
                 bool needFullSinkScan = alsaDecision.ShouldFullSinkScan ||
                     fastSrcChanged ||
                     fastLockChanged ||
@@ -1625,27 +1625,22 @@ public static class Program
                     }
                 }
 
-                int loopWaitMs;
-                if (parentGoneSinceUtc.HasValue || waitingMmfPid > 1 || alsaCoalescer.HasPendingDsp ||
-                    pendingHttpBoostUtc.HasValue || TvDspGuard.HasPendingFastWork || (hdmiCtrl != null && hdmiCtrl.HasPendingFastWork) || probeTask != null ||
-                    state == "error" || state == "starting")
-                {
-                    loopWaitMs = 250;
-                }
-                else if (prevMmpcmOpen || prevHwComprOpen || activePath != "idle")
-                {
-                    loopWaitMs = alsaMonitor.IsActive ? 1500 : 250;
-                }
-                else
-                {
-                    loopWaitMs = alsaMonitor.IsActive ? 2500 : 500;
-                }
-                // [QS1]: Do not spin at 4 Hz (250 ms) while waiting for a deferred Telemetry coalesce window; sleep until its deadline.
-                if (alsaDecision.HasPendingDeferred && !alsaCoalescer.HasPendingDsp)
-                {
-                    int telRemMs = alsaCoalescer.GetNextDeferredWaitMs(tickNowUtc);
-                    if (telRemMs < loopWaitMs) loopWaitMs = telRemMs;
-                }
+                // [CM2]: Unified deadline-driven wait calculation (eliminates 4 Hz 250 ms spin during 15 s Night hysteresis,
+                // 10 s HDMI wake-settle, 1.5 s HTTP boost, and 5 s retry backoffs; ALSA/config/stop events still wake in <1 ms).
+                bool urgentFastPoll = parentGoneSinceUtc.HasValue || waitingMmfPid > 1 || alsaCoalescer.HasPendingDsp ||
+                    probeTask != null || state == "error" || state == "starting";
+                int? deferredAlsaWaitMs = (alsaDecision.HasPendingDeferred && !alsaCoalescer.HasPendingDsp)
+                    ? alsaCoalescer.GetNextDeferredWaitMs(tickNowUtc)
+                    : (int?)null;
+                int loopWaitMs = ComputeLoopWaitMs(
+                    tickNowUtc,
+                    alsaMonitor.IsActive,
+                    mediaActive: prevMmpcmOpen || prevHwComprOpen || activePath != "idle",
+                    urgentFastPoll: urgentFastPoll,
+                    pendingHttpBoostUtc: pendingHttpBoostUtc,
+                    guardWaitMs: TvDspGuard.GetNextWaitMs(tickNowUtc),
+                    hdmiWaitMs: hdmiCtrl?.GetNextWaitMs(tickNowUtc),
+                    deferredAlsaWaitMs: deferredAlsaWaitMs);
 
                 try
                 {
@@ -2069,5 +2064,33 @@ public static class Program
         {
             player_destroy(pl);
         }
+    }
+
+    internal static int ComputeLoopWaitMs(
+        DateTime nowUtc,
+        bool alsaMonitorActive,
+        bool mediaActive,
+        bool urgentFastPoll,
+        DateTime? pendingHttpBoostUtc,
+        int? guardWaitMs,
+        int? hdmiWaitMs,
+        int? deferredAlsaWaitMs)
+    {
+        if (urgentFastPoll) return 250;
+        int waitMs = mediaActive
+            ? (alsaMonitorActive ? 1500 : 250)
+            : (alsaMonitorActive ? 2500 : 500);
+        if (pendingHttpBoostUtc.HasValue)
+        {
+            int rem = Math.Max(50, (int)Math.Ceiling((pendingHttpBoostUtc.Value - nowUtc).TotalMilliseconds));
+            if (rem < waitMs) waitMs = rem;
+        }
+        if (guardWaitMs.HasValue && guardWaitMs.Value < waitMs)
+            waitMs = Math.Max(50, guardWaitMs.Value);
+        if (hdmiWaitMs.HasValue && hdmiWaitMs.Value < waitMs)
+            waitMs = Math.Max(50, hdmiWaitMs.Value);
+        if (deferredAlsaWaitMs.HasValue && deferredAlsaWaitMs.Value < waitMs)
+            waitMs = Math.Max(50, deferredAlsaWaitMs.Value);
+        return waitMs;
     }
 }

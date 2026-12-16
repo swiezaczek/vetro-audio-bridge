@@ -85,6 +85,73 @@ public static unsafe class MusePatcher
     [DllImport("libc", SetLastError = true)]
     private static extern int poll([In, Out] PollFd[] fds, uint nfds, int timeoutMs);
 
+    private const int DIRENT64_NAME_OFFSET = 19;
+
+    [DllImport("libc", EntryPoint = "opendir", SetLastError = true)]
+    private static extern IntPtr NativeOpendir([MarshalAs(UnmanagedType.LPUTF8Str)] string name);
+
+    [DllImport("libc", EntryPoint = "readdir64", SetLastError = true)]
+    private static extern byte* NativeReaddir64(IntPtr dirp);
+
+    [DllImport("libc", EntryPoint = "closedir", SetLastError = true)]
+    private static extern int NativeClosedir(IntPtr dirp);
+
+    [DllImport("libc", EntryPoint = "dirfd", SetLastError = true)]
+    private static extern int NativeDirfd(IntPtr dirp);
+
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int NativeOpenAt(int dirfd, byte* pathname, int flags);
+
+    private static readonly byte[] MuseServerCommBytes = System.Text.Encoding.ASCII.GetBytes("muse-server");
+
+    // [D8]: Zero-alloc parsers for /proc/<pid>/stat and /proc/<pid>/comm (safe under SIGSTOP!)
+    internal static char ParseProcStatState(ReadOnlySpan<byte> statBytes)
+    {
+        for (int i = statBytes.Length - 1; i >= 0; i--)
+        {
+            if (statBytes[i] == (byte)')')
+                return i + 2 < statBytes.Length ? (char)statBytes[i + 2] : '\0';
+        }
+        return '\0';
+    }
+
+    internal static bool MatchesCommName(ReadOnlySpan<byte> commBytes, ReadOnlySpan<byte> target)
+    {
+        int len = commBytes.Length;
+        while (len > 0 && (commBytes[len - 1] == (byte)'\n' || commBytes[len - 1] == (byte)'\r' || commBytes[len - 1] == (byte)' '))
+            len--;
+        return len == target.Length && commBytes.Slice(0, len).SequenceEqual(target);
+    }
+
+    private static bool TryParsePositiveIntAscii(byte* p, out int val, out int len)
+    {
+        val = 0; len = 0;
+        if (p == null || p[0] < (byte)'0' || p[0] > (byte)'9') return false;
+        while (true)
+        {
+            byte c = p[len];
+            if (c == 0) break;
+            if (c < (byte)'0' || c > (byte)'9') return false;
+            if (len >= 9) return false;
+            val = val * 10 + (c - (byte)'0');
+            len++;
+        }
+        return len > 0 && val > 1;
+    }
+
+    private static char ReadProcStatStateNative(int dirFd, byte* relPath)
+    {
+        int fd = NativeOpenAt(dirFd, relPath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return '\0';
+        try
+        {
+            byte* buf = stackalloc byte[256];
+            int n = (int)read(fd, buf, (IntPtr)256).ToInt64();
+            return n > 0 ? ParseProcStatState(new ReadOnlySpan<byte>(buf, n)) : '\0';
+        }
+        finally { close(fd); }
+    }
+
     public sealed class FileOpenMonitor : IDisposable
     {
         private int _fd = -1;
@@ -181,19 +248,74 @@ public static unsafe class MusePatcher
     public static bool IsLiveMuseServer(int pid)
     {
         if (pid <= 1) return false;
+        if (Compat.IsLinux())
+        {
+            int fd = open($"/proc/{pid}/comm", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return false;
+            try
+            {
+                byte* buf = stackalloc byte[64];
+                int n = (int)read(fd, buf, (IntPtr)64).ToInt64();
+                if (n <= 0 || !MatchesCommName(new ReadOnlySpan<byte>(buf, n), MuseServerCommBytes))
+                    return false;
+            }
+            catch { return false; }
+            finally { close(fd); }
+            char st = ReadProcessStateChar(pid);
+            return st != '\0' && st != 'Z' && st != 'X';
+        }
         try
         {
             string comm = File.ReadAllText($"/proc/{pid}/comm").Trim();
             return comm == "muse-server" && !IsProcessState(pid, 'Z') && !IsProcessState(pid, 'X');
         }
-        catch
-        {
-            return false;
-        }
+        catch { return false; }
     }
 
     public static int FindMuseServerPid()
     {
+        if (Compat.IsLinux())
+        {
+            IntPtr dirp = NativeOpendir("/proc");
+            if (dirp != IntPtr.Zero)
+            {
+                try
+                {
+                    int dfd = NativeDirfd(dirp);
+                    byte* rel = stackalloc byte[32];
+                    byte* buf = stackalloc byte[64];
+                    while (true)
+                    {
+                        byte* ent = NativeReaddir64(dirp);
+                        if (ent == null) break;
+                        byte* dname = ent + DIRENT64_NAME_OFFSET;
+                        if (!TryParsePositiveIntAscii(dname, out int pid, out int dlen)) continue;
+                        // Build "<pid>/comm\0" on stack (zero heap alloc!)
+                        for (int i = 0; i < dlen; i++) rel[i] = dname[i];
+                        rel[dlen] = (byte)'/'; rel[dlen + 1] = (byte)'c'; rel[dlen + 2] = (byte)'o';
+                        rel[dlen + 3] = (byte)'m'; rel[dlen + 4] = (byte)'m'; rel[dlen + 5] = 0;
+                        int fd = NativeOpenAt(dfd, rel, O_RDONLY | O_CLOEXEC);
+                        if (fd < 0) continue;
+                        bool matched = false;
+                        try
+                        {
+                            int n = (int)read(fd, buf, (IntPtr)64).ToInt64();
+                            matched = n > 0 && MatchesCommName(new ReadOnlySpan<byte>(buf, n), MuseServerCommBytes);
+                        }
+                        finally { close(fd); }
+                        if (!matched) continue;
+                        // Verify non-zombie via "<pid>/stat\0" on same stack buffer
+                        rel[dlen + 1] = (byte)'s'; rel[dlen + 2] = (byte)'t';
+                        rel[dlen + 3] = (byte)'a'; rel[dlen + 4] = (byte)'t'; rel[dlen + 5] = 0;
+                        char st = ReadProcStatStateNative(dfd, rel);
+                        if (st != '\0' && st != 'Z' && st != 'X') return pid;
+                    }
+                    return 0;
+                }
+                catch { }
+                finally { NativeClosedir(dirp); }
+            }
+        }
         try
         {
             foreach (var dir in Directory.EnumerateDirectories("/proc"))
@@ -1729,6 +1851,39 @@ public static unsafe class MusePatcher
 
     public static bool AreAllThreadsStopped(int pid)
     {
+        if (Compat.IsLinux() && pid > 1)
+        {
+            // [D8]: Zero-alloc opendir/readdir64/openat/read on /proc/<pid>/task so SIGSTOP polling allocates 0 bytes!
+            IntPtr dirp = NativeOpendir($"/proc/{pid}/task");
+            if (dirp != IntPtr.Zero)
+            {
+                try
+                {
+                    int dfd = NativeDirfd(dirp);
+                    byte* rel = stackalloc byte[32];
+                    bool sawAny = false;
+                    while (true)
+                    {
+                        byte* ent = NativeReaddir64(dirp);
+                        if (ent == null) break;
+                        byte* dname = ent + DIRENT64_NAME_OFFSET;
+                        if (!TryParsePositiveIntAscii(dname, out _, out int dlen)) continue;
+                        for (int i = 0; i < dlen; i++) rel[i] = dname[i];
+                        rel[dlen] = (byte)'/'; rel[dlen + 1] = (byte)'s'; rel[dlen + 2] = (byte)'t';
+                        rel[dlen + 3] = (byte)'a'; rel[dlen + 4] = (byte)'t'; rel[dlen + 5] = 0;
+                        char st = ReadProcStatStateNative(dfd, rel);
+                        if (st == '\0' || st == 'Z' || st == 'X') continue;
+                        sawAny = true;
+                        if (st != 'T' && st != 't') return false;
+                    }
+                    return sawAny;
+                }
+                catch { }
+                finally { NativeClosedir(dirp); }
+            }
+            char procSt = ReadProcessStateChar(pid);
+            return procSt == 'T' || procSt == 't';
+        }
         try
         {
             string taskDir = $"/proc/{pid}/task";
@@ -1748,10 +1903,7 @@ public static unsafe class MusePatcher
                     sawAny = true;
                     if (st != 'T' && st != 't') return false;
                 }
-                catch
-                {
-                    // Vanished TID during enumeration is safe to skip
-                }
+                catch { }
             }
             return sawAny;
         }
@@ -1823,17 +1975,33 @@ public static unsafe class MusePatcher
         return best >= 2u ? best + 2u : 2u;
     }
 
-    public static bool IsProcessState(int pid, char stateChar)
+    private static char ReadProcessStateChar(int pid)
     {
+        if (pid <= 1) return '\0';
+        if (Compat.IsLinux())
+        {
+            int fd = open($"/proc/{pid}/stat", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return '\0';
+            try
+            {
+                byte* buf = stackalloc byte[256];
+                int n = (int)read(fd, buf, (IntPtr)256).ToInt64();
+                return n > 0 ? ParseProcStatState(new ReadOnlySpan<byte>(buf, n)) : '\0';
+            }
+            catch { return '\0'; }
+            finally { close(fd); }
+        }
         try
         {
             string stat = File.ReadAllText($"/proc/{pid}/stat");
             int rp = stat.LastIndexOf(')');
-            if (rp < 0 || rp + 2 >= stat.Length) return false;
-            return stat[rp + 2] == stateChar;
+            return (rp >= 0 && rp + 2 < stat.Length) ? stat[rp + 2] : '\0';
         }
-        catch { return false; }
+        catch { return '\0'; }
     }
+
+    public static bool IsProcessState(int pid, char stateChar)
+        => ReadProcessStateChar(pid) == stateChar;
 
     // #4 Atomic Rollback: applied-plan.json (mutable DTO for System.Text.Json 3.1)
     public sealed class AppliedPatchEntry

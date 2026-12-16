@@ -590,7 +590,104 @@ internal static class ElfInspector
         return null;
     }
 
-    // #75: Per-codec libavcodec.so* availability probe (truehd, dca, ac3, eac3) — 64 KiB streaming scan (0 LOH)
+    // [D10]: Precomputed ASCII needles + (path, len, mtime) cache + ELF non-exec section filtering (skips 70-85% .text!).
+    private static readonly byte[] NeedleTrueHd = Encoding.ASCII.GetBytes("truehd\0");
+    private static readonly byte[] NeedleFfTrueHd = Encoding.ASCII.GetBytes("ff_truehd_decoder");
+    private static readonly byte[] NeedleDca = Encoding.ASCII.GetBytes("dca\0");
+    private static readonly byte[] NeedleFfDca = Encoding.ASCII.GetBytes("ff_dca_decoder");
+    private static readonly byte[] NeedleXllUpper = Encoding.ASCII.GetBytes("XLL");
+    private static readonly byte[] NeedleXllLower = Encoding.ASCII.GetBytes("xll");
+    private static readonly byte[] NeedleAc3 = Encoding.ASCII.GetBytes("ac3\0");
+    private static readonly byte[] NeedleFfAc3 = Encoding.ASCII.GetBytes("ff_ac3_decoder");
+    private static readonly byte[] NeedleEac3 = Encoding.ASCII.GetBytes("eac3\0");
+    private static readonly byte[] NeedleFfEac3 = Encoding.ASCII.GetBytes("ff_eac3_decoder");
+    private static readonly object _codecCacheLock = new();
+    private static string _cachedCodecKey = "";
+    private static CodecAvailability? _cachedCodecResult;
+    internal static int CodecProbeDiskScanCountForTest;
+
+    internal static void ClearProbeLibAvCodecCacheForTest()
+    {
+        lock (_codecCacheLock)
+        {
+            _cachedCodecKey = "";
+            _cachedCodecResult = null;
+            CodecProbeDiskScanCountForTest = 0;
+        }
+    }
+
+    private static List<(long Offset, long Length)>? TryGetNonExecElfRanges(FileStream fs)
+    {
+        long fileLen = fs.Length;
+        if (fileLen < 64) return null;
+        byte[] ehdr = ArrayPool<byte>.Shared.Rent(64);
+        try
+        {
+            if (ReadExactAt(fs, 0, ehdr, 64) < 64) return null;
+            if (ehdr[0] != 0x7f || ehdr[1] != (byte)'E' || ehdr[2] != (byte)'L' || ehdr[3] != (byte)'F') return null;
+            if (ehdr[5] != 1) return null; // LE only
+            bool is64 = ehdr[4] == 2;
+            if (!is64 && ehdr[4] != 1) return null;
+
+            ulong shoff = is64 ? BinaryPrimitives.ReadUInt64LittleEndian(ehdr.AsSpan(40, 8)) : BinaryPrimitives.ReadUInt32LittleEndian(ehdr.AsSpan(32, 4));
+            ushort shentsize = BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(is64 ? 58 : 46, 2));
+            ushort shnum = BinaryPrimitives.ReadUInt16LittleEndian(ehdr.AsSpan(is64 ? 60 : 48, 2));
+            int minEnt = is64 ? 64 : 40;
+            if (shoff == 0 || shnum == 0 || shnum > 4096 || shentsize < minEnt) return null;
+            ulong shBytes = (ulong)shnum * shentsize;
+            if (shoff + shBytes > (ulong)fileLen || shBytes > 512 * 1024) return null;
+
+            byte[] shTable = ArrayPool<byte>.Shared.Rent((int)shBytes);
+            try
+            {
+                if (ReadExactAt(fs, (long)shoff, shTable, (int)shBytes) < (int)shBytes) return null;
+                var ranges = new List<(long Offset, long Length)>();
+                for (int i = 0; i < shnum; i++)
+                {
+                    int o = i * shentsize;
+                    uint shType = BinaryPrimitives.ReadUInt32LittleEndian(shTable.AsSpan(o + 4, 4));
+                    if (shType == 0 || shType == 8) continue; // SHT_NULL / SHT_NOBITS (.bss)
+                    ulong shFlags = is64 ? BinaryPrimitives.ReadUInt64LittleEndian(shTable.AsSpan(o + 8, 8)) : BinaryPrimitives.ReadUInt32LittleEndian(shTable.AsSpan(o + 8, 4));
+                    if ((shFlags & 0x4UL) != 0) continue; // Skip SHF_EXECINSTR (.text/.plt/.init/.fini)
+                    ulong sOff = is64 ? BinaryPrimitives.ReadUInt64LittleEndian(shTable.AsSpan(o + 24, 8)) : BinaryPrimitives.ReadUInt32LittleEndian(shTable.AsSpan(o + 16, 4));
+                    ulong sSize = is64 ? BinaryPrimitives.ReadUInt64LittleEndian(shTable.AsSpan(o + 32, 8)) : BinaryPrimitives.ReadUInt32LittleEndian(shTable.AsSpan(o + 20, 4));
+                    if (sSize == 0 || sOff + sSize > (ulong)fileLen) continue;
+                    ranges.Add(((long)sOff, (long)sSize));
+                }
+                if (ranges.Count == 0) return null;
+                ranges.Sort((a, b) => a.Offset.CompareTo(b.Offset));
+                var merged = new List<(long Offset, long Length)>(ranges.Count);
+                var cur = ranges[0];
+                for (int i = 1; i < ranges.Count; i++)
+                {
+                    var next = ranges[i];
+                    long curEnd = cur.Offset + cur.Length;
+                    if (next.Offset <= curEnd + 4096)
+                    {
+                        long newEnd = Math.Max(curEnd, next.Offset + next.Length);
+                        cur = (cur.Offset, newEnd - cur.Offset);
+                    }
+                    else
+                    {
+                        merged.Add(cur);
+                        cur = next;
+                    }
+                }
+                merged.Add(cur);
+                return merged;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(shTable);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(ehdr);
+        }
+    }
+
+    // #75 / [D10]: Per-codec libavcodec.so* availability probe — cached by (path, len, mtime), zero-alloc needles, skips ELF .text
     public static CodecAvailability ProbeLibAvCodec(IReadOnlyList<ProcVma> maps, string? explicitPath = null)
     {
         var result = new CodecAvailability();
@@ -612,42 +709,77 @@ internal static class ElfInspector
         }
         if (string.IsNullOrEmpty(path) || !File.Exists(path)) return result;
 
-        result.LibAvCodecPath = path;
+        string cacheKey = "";
         try
         {
-            const int chunkSize = 65536;
-            const int overlap = 64;
-            byte[] buf = new byte[chunkSize + overlap];
+            var fi = new FileInfo(path);
+            cacheKey = $"{path}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
+            lock (_codecCacheLock)
+            {
+                if (_cachedCodecResult != null && _cachedCodecKey == cacheKey)
+                    return _cachedCodecResult;
+            }
+        }
+        catch { }
+
+        result.LibAvCodecPath = path;
+        const int chunkSize = 65536;
+        const int overlap = 64;
+        byte[] buf = ArrayPool<byte>.Shared.Rent(chunkSize + overlap);
+        try
+        {
             bool sawXll = false;
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, chunkSize);
-            int carry = 0;
-            while (true)
+            CodecProbeDiskScanCountForTest++;
+            var ranges = TryGetNonExecElfRanges(fs) ?? new List<(long Offset, long Length)> { (0L, fs.Length) };
+            for (int ri = 0; ri < ranges.Count; ri++)
             {
-                int n = fs.Read(buf, carry, chunkSize);
-                if (n <= 0) break;
-                int total = carry + n;
-                ReadOnlySpan<byte> span = buf.AsSpan(0, total);
-                if (!result.HasTrueHd && (ContainsAsciiToken(span, "truehd\0") || ContainsAsciiToken(span, "ff_truehd_decoder")))
-                    result.HasTrueHd = true;
-                if (!result.HasDca && (ContainsAsciiToken(span, "dca\0") || ContainsAsciiToken(span, "ff_dca_decoder")))
-                    result.HasDca = true;
-                if (!sawXll && (ContainsAsciiToken(span, "XLL") || ContainsAsciiToken(span, "xll")))
-                    sawXll = true;
-                if (!result.HasAc3 && (ContainsAsciiToken(span, "ac3\0") || ContainsAsciiToken(span, "ff_ac3_decoder")))
-                    result.HasAc3 = true;
-                if (!result.HasEac3 && (ContainsAsciiToken(span, "eac3\0") || ContainsAsciiToken(span, "ff_eac3_decoder")))
-                    result.HasEac3 = true;
-                if (result.HasTrueHd && result.HasDca && sawXll && result.HasAc3 && result.HasEac3)
-                    break;
-                carry = Math.Min(overlap, total);
-                Buffer.BlockCopy(buf, total - carry, buf, 0, carry);
+                long remaining = ranges[ri].Length;
+                fs.Position = ranges[ri].Offset;
+                int carry = 0;
+                while (remaining > 0)
+                {
+                    int toRead = (int)Math.Min(chunkSize, remaining);
+                    int n = fs.Read(buf, carry, toRead);
+                    if (n <= 0) break;
+                    remaining -= n;
+                    int total = carry + n;
+                    ReadOnlySpan<byte> span = buf.AsSpan(0, total);
+                    if (!result.HasTrueHd && (span.IndexOf(NeedleTrueHd) >= 0 || span.IndexOf(NeedleFfTrueHd) >= 0))
+                        result.HasTrueHd = true;
+                    if (!result.HasDca && (span.IndexOf(NeedleDca) >= 0 || span.IndexOf(NeedleFfDca) >= 0))
+                        result.HasDca = true;
+                    if (!sawXll && (span.IndexOf(NeedleXllUpper) >= 0 || span.IndexOf(NeedleXllLower) >= 0))
+                        sawXll = true;
+                    if (!result.HasAc3 && (span.IndexOf(NeedleAc3) >= 0 || span.IndexOf(NeedleFfAc3) >= 0))
+                        result.HasAc3 = true;
+                    if (!result.HasEac3 && (span.IndexOf(NeedleEac3) >= 0 || span.IndexOf(NeedleFfEac3) >= 0))
+                        result.HasEac3 = true;
+                    if (result.HasTrueHd && result.HasDca && sawXll && result.HasAc3 && result.HasEac3)
+                        goto DoneScan;
+                    carry = Math.Min(overlap, total);
+                    Buffer.BlockCopy(buf, total - carry, buf, 0, carry);
+                }
             }
+        DoneScan:
             result.Probed = true;
             result.HasDcaXll = result.HasDca && sawXll;
+            if (!string.IsNullOrEmpty(cacheKey))
+            {
+                lock (_codecCacheLock)
+                {
+                    _cachedCodecKey = cacheKey;
+                    _cachedCodecResult = result;
+                }
+            }
         }
         catch
         {
             // fail-closed
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
         }
         return result;
     }

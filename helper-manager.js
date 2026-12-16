@@ -1,11 +1,13 @@
 'use strict';
 
+var crypto = require('crypto');
 var fs = require('fs');
 var path = require('path');
 var ppWhitelist = require('./pp-whitelist.js');
 
 var WORK_DIR = '/tmp/vetro-audio-bridge';
 var DLL_PATH = WORK_DIR + '/audio-bridge.dll';
+var DLL_SHA_PATH = WORK_DIR + '/.dll.sha';
 var RUNTIME_CFG_PATH = WORK_DIR + '/audio-bridge.runtimeconfig.json';
 var HELPER_CFG_PATH = WORK_DIR + '/config.json';
 var STATUS_PATH = WORK_DIR + '/status.json';
@@ -188,33 +190,56 @@ function createHelperManager(opts) {
         });
     }
 
-    function extractBinary() {
-        return ensureExec().then(function () {
-            // Decode directly from the on-disk asset in pluginDir -> /tmp (RAM tmpfs)
-            // Keeps the root command tiny (~320 B instead of >100 KB argv!) with zero flash writes.
-            var b64Path = path.join(pluginDir, 'audio-bridge.dll.gz.b64');
-            if (!fs.existsSync(b64Path)) {
-                throw new Error('Missing helper asset: ' + b64Path);
-            }
-            var rtB64 = toBuf(RUNTIME_CONFIG_JSON, 'utf8').toString('base64');
-            var cmd = 'set -e; mkdir -p ' + WORK_DIR + '; chmod 0755 ' + WORK_DIR + '; ' +
-                'chsmack -a "_" ' + WORK_DIR + ' >/dev/null 2>&1 || true; ' +
-                'printf %s ' + shellQuote(rtB64) + ' | base64 -d > ' + RUNTIME_CFG_PATH + '.tmp; ' +
-                'chsmack -a "_" ' + RUNTIME_CFG_PATH + '.tmp >/dev/null 2>&1 || true; ' +
-                'mv -f ' + RUNTIME_CFG_PATH + '.tmp ' + RUNTIME_CFG_PATH + '; ' +
-                'base64 -d < ' + shellQuote(b64Path) + ' | gzip -dc > ' + DLL_PATH + '.tmp; ' +
-                'chmod 0644 ' + DLL_PATH + '.tmp; ' +
-                'chsmack -a "_" ' + DLL_PATH + '.tmp >/dev/null 2>&1 || true; ' +
-                'mv -f ' + DLL_PATH + '.tmp ' + DLL_PATH + '; ' +
-                'echo "EXTRACTED_BYTES=$(wc -c < ' + DLL_PATH + ')"';
-            return execChecked(cmd, 15000, 'extractBinary').then(function (r) {
-                log('helper extracted: ' + String((r && r.stdout) || '').replace(/\s+/g, ' ').trim());
-                return true;
-            });
-        });
+    var cachedAssetKey = '';
+    var cachedAssetSha = '';
+
+    function computeAssetSha(b64Path) {
+        var st = fs.statSync(b64Path);
+        var mtime = st.mtime ? st.mtime.getTime() : 0;
+        var key = b64Path + '|' + st.size + '|' + mtime;
+        if (key === cachedAssetKey && cachedAssetSha) {
+            return cachedAssetSha;
+        }
+        var h = crypto.createHash('sha256');
+        h.update(fs.readFileSync(b64Path));
+        h.update(toBuf(RUNTIME_CONFIG_JSON, 'utf8'));
+        cachedAssetSha = h.digest('hex').slice(0, 32);
+        cachedAssetKey = key;
+        return cachedAssetSha;
     }
 
-    function writeHelperConfig(cfg) {
+    var RUNTIME_CONFIG_MIN_JSON = JSON.stringify(JSON.parse(RUNTIME_CONFIG_JSON));
+
+    function buildJsonWriteExpr(json, destVar) {
+        if (json.indexOf("'") < 0 && json.indexOf('\\') < 0) {
+            return 'printf %s ' + shellQuote(json) + ' > ' + destVar;
+        }
+        return 'printf %s ' + shellQuote(toBuf(json, 'utf8').toString('base64')) + ' | base64 -d > ' + destVar;
+    }
+
+    function buildExtractSnippet() {
+        // Decode directly from the on-disk asset in pluginDir -> /tmp (RAM tmpfs)
+        // [N6]: Skip gzip decompression when WORK_DIR/.dll.sha already matches asset+runtimeconfig SHA.
+        // Uses short shell vars + direct single-quoted JSON write so batched extract+config fits in 1 FIFO (<1900 B).
+        var b64Path = path.join(pluginDir, 'audio-bridge.dll.gz.b64');
+        if (!fs.existsSync(b64Path)) {
+            throw new Error('Missing helper asset: ' + b64Path);
+        }
+        var assetSha = computeAssetSha(b64Path);
+        return 'b=$d/audio-bridge.dll; r=$d/audio-bridge.runtimeconfig.json; h=' + DLL_SHA_PATH + '; s=' + assetSha + '; ' +
+            'if [ -f $b ] && [ -f $r ] && [ "$(cat $h 2>/dev/null)" = "$s" ]; then ' +
+            'echo EXTRACTED_CACHED=1; ' +
+            'else ' +
+            buildJsonWriteExpr(RUNTIME_CONFIG_MIN_JSON, '$r.tmp') + '; ' +
+            'chsmack -a _ $r.tmp 2>/dev/null || true; mv -f $r.tmp $r; ' +
+            'base64 -d < ' + shellQuote(b64Path) + ' | gzip -dc > $b.tmp; ' +
+            'chmod 0644 $b.tmp; chsmack -a _ $b.tmp 2>/dev/null || true; mv -f $b.tmp $b; ' +
+            'printf %s "$s" > $h.tmp && mv -f $h.tmp $h; ' +
+            'echo "EXTRACTED_BYTES=$(wc -c < $b)"; ' +
+            'fi';
+    }
+
+    function buildWriteConfigSnippet(cfg) {
         var json = JSON.stringify({
             enabled: cfg.enabled !== false,
             soundMode: cfg.soundMode,
@@ -237,19 +262,54 @@ function createHelperManager(opts) {
             hdmiPassthrough: cfg.hdmiPassthrough === true,
             hdmiPassthroughEdid: cfg.hdmiPassthroughEdid !== false
         });
-        var b64 = toBuf(json, 'utf8').toString('base64');
         var ppid = process.pid;
         var pstart = readParentStartTicks(ppid);
         var pstartInit = pstart > 0
             ? ('ps=' + String(pstart) + '; ')
             : ('ps=$(awk -F") " \'{split($2,a);print a[20]}\' /proc/' + ppid + '/stat 2>/dev/null); ps=${ps:--1}; ');
-        var cmd = 'set -e; mkdir -p ' + WORK_DIR + '; chmod 0755 ' + WORK_DIR + '; ' +
-            'chsmack -a "_" ' + WORK_DIR + ' >/dev/null 2>&1 || true; ' +
-            pstartInit +
+        return pstartInit +
             'printf "%s %s" ' + String(ppid) + ' "$ps" > ' + PARENT_PID_PATH + '; ' +
-            'printf %s ' + shellQuote(b64) +
-            ' | base64 -d > ' + HELPER_CFG_PATH + '.tmp && chmod 0644 ' + HELPER_CFG_PATH + '.tmp && (chsmack -a _ ' + HELPER_CFG_PATH + '.tmp 2>/dev/null || true) && mv -f ' + HELPER_CFG_PATH + '.tmp ' + HELPER_CFG_PATH;
+            'c=$d/config.json.tmp; ' +
+            buildJsonWriteExpr(json, '$c') +
+            ' && chmod 0644 $c && (chsmack -a _ $c 2>/dev/null || true) && mv -f $c $d/config.json';
+    }
+
+    function extractBinary() {
+        return ensureExec().then(function () {
+            var cmd = 'set -e; d=' + WORK_DIR + '; mkdir -p $d; chmod 0755 $d; ' +
+                'chsmack -a _ $d 2>/dev/null || true; ' +
+                buildExtractSnippet();
+            return execChecked(cmd, 15000, 'extractBinary').then(function (r) {
+                log('helper extracted: ' + String((r && r.stdout) || '').replace(/\s+/g, ' ').trim());
+                return true;
+            });
+        });
+    }
+
+    function writeHelperConfig(cfg) {
+        var cmd = 'set -e; d=' + WORK_DIR + '; mkdir -p $d; chmod 0755 $d; ' +
+            'chsmack -a _ $d 2>/dev/null || true; ' +
+            buildWriteConfigSnippet(cfg);
         return execChecked(cmd, 5000, 'writeHelperConfig');
+    }
+
+    function extractAndWriteConfig(cfg) {
+        return ensureExec().then(function () {
+            // [N6]: Batch extractBinary (.dll.sha cached) + writeHelperConfig into 1 FIFO when within safe command budget.
+            var combined = 'set -e; d=' + WORK_DIR + '; mkdir -p $d; chmod 0755 $d; ' +
+                'chsmack -a _ $d 2>/dev/null || true; ' +
+                buildExtractSnippet() + '; ' +
+                buildWriteConfigSnippet(cfg);
+            if (Buffer.byteLength(combined, 'utf8') < 1950) {
+                return execChecked(combined, 15000, 'extractAndWriteConfig').then(function (r) {
+                    log('helper prepared: ' + String((r && r.stdout) || '').replace(/\s+/g, ' ').trim());
+                    return r;
+                });
+            }
+            return extractBinary().then(function () {
+                return writeHelperConfig(cfg);
+            });
+        });
     }
 
     function stopUnitOnly() {
@@ -268,9 +328,7 @@ function createHelperManager(opts) {
     function startWatcher(cfg, startOpts) {
         startOpts = startOpts || {};
         var graceSec = Math.max(DEFAULT_PARENT_GRACE_SEC, parseInt(startOpts.parentGraceSec, 10) || DEFAULT_PARENT_GRACE_SEC);
-        return extractBinary().then(function () {
-            return writeHelperConfig(cfg);
-        }).then(function () {
+        return extractAndWriteConfig(cfg).then(function () {
             return stopUnitOnly().catch(function (stopErr) {
                 var sm = String(stopErr && stopErr.message || stopErr);
                 if (!/timed out/i.test(sm)) throw stopErr;
@@ -443,6 +501,8 @@ function createHelperManager(opts) {
 
 module.exports = {
     WORK_DIR: WORK_DIR,
+    DLL_PATH: DLL_PATH,
+    DLL_SHA_PATH: DLL_SHA_PATH,
     STATUS_PATH: STATUS_PATH,
     LAST_VERIFY_PATH: LAST_VERIFY_PATH,
     UNIT_NAME: UNIT_NAME,

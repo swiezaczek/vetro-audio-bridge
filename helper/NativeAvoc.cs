@@ -31,8 +31,19 @@ public static class NativeAvoc
     [DllImport(LibSystemd, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sd_bus_message_append_basic")]
     private static extern int sd_bus_message_append_i32(IntPtr m, byte type, ref int val);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SdBusError
+    {
+        public IntPtr Name;
+        public IntPtr Message;
+        public int NeedFree;
+    }
+
     [DllImport(LibSystemd, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int sd_bus_call(IntPtr bus, IntPtr m, ulong usec, IntPtr retError, out IntPtr reply);
+    private static extern int sd_bus_call(IntPtr bus, IntPtr m, ulong usec, ref SdBusError retError, out IntPtr reply);
+
+    [DllImport(LibSystemd, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void sd_bus_error_free(ref SdBusError e);
 
     [DllImport(LibSystemd, CallingConvention = CallingConvention.Cdecl)]
     private static extern int sd_bus_message_peek_type(IntPtr m, out byte type, out IntPtr contents);
@@ -49,6 +60,53 @@ public static class NativeAvoc
     private static readonly object _busLock = new();
     private static IntPtr _bus = IntPtr.Zero;
     private static bool _probeFailed;
+    private static readonly HashSet<string> _unsupportedMembers = new(StringComparer.Ordinal);
+
+    internal static bool IsUnknownMethodError(string? errorName)
+        => !string.IsNullOrEmpty(errorName) &&
+           (errorName.EndsWith(".UnknownMethod", StringComparison.Ordinal) ||
+            errorName.EndsWith(".UnknownObject", StringComparison.Ordinal) ||
+            errorName.EndsWith(".UnknownInterface", StringComparison.Ordinal) ||
+            errorName.EndsWith(".UnknownProperty", StringComparison.Ordinal));
+
+    // [D4]: Distinguish remote D-Bus errors (e.g. UnknownMethod on healthy socket) from transport/disconnect failures.
+    internal static bool ShouldResetBusOnError(int rc, string? errorName)
+    {
+        if (!string.IsNullOrEmpty(errorName))
+        {
+            return errorName.EndsWith(".NoReply", StringComparison.Ordinal) ||
+                   errorName.EndsWith(".Disconnected", StringComparison.Ordinal) ||
+                   errorName.EndsWith(".TimedOut", StringComparison.Ordinal) ||
+                   errorName.EndsWith(".ServiceUnknown", StringComparison.Ordinal);
+        }
+        return rc < 0;
+    }
+
+    private static int CallBusLocked(string member, IntPtr msg, out IntPtr reply, out bool shouldRetry)
+    {
+        reply = IntPtr.Zero;
+        shouldRetry = false;
+        SdBusError err = default;
+        try
+        {
+            int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, ref err, out reply);
+            if (rc >= 0 && reply != IntPtr.Zero) return rc;
+            string? errName = err.Name != IntPtr.Zero ? Marshal.PtrToStringUTF8(err.Name) : null;
+            if (IsUnknownMethodError(errName))
+                _unsupportedMembers.Add(member);
+            if (ShouldResetBusOnError(rc, errName))
+            {
+                ResetBusLocked();
+                shouldRetry = true;
+            }
+            return rc < 0 ? rc : -1;
+        }
+        finally
+        {
+            if (err.Name != IntPtr.Zero || err.Message != IntPtr.Zero || err.NeedFree != 0)
+                sd_bus_error_free(ref err);
+        }
+    }
 
     public static bool IsAvailable
     {
@@ -97,6 +155,7 @@ public static class NativeAvoc
         lock (_busLock)
         {
             ResetBusLocked();
+            _unsupportedMembers.Clear();
         }
     }
 
@@ -138,11 +197,11 @@ public static class NativeAvoc
     private static bool TryCallNoArgGetLocked(string member, bool strictI32, out int value)
     {
         value = strictI32 ? 0 : -1;
+        if (_unsupportedMembers.Contains(member)) return false;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             if (!EnsureOpenLocked()) return false;
-            IntPtr msg = IntPtr.Zero;
-            IntPtr reply = IntPtr.Zero;
+            IntPtr msg = IntPtr.Zero, reply = IntPtr.Zero;
             try
             {
                 if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
@@ -150,20 +209,14 @@ public static class NativeAvoc
                     ResetBusLocked();
                     continue;
                 }
-                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
-                if (rc < 0 || reply == IntPtr.Zero)
+                if (CallBusLocked(member, msg, out reply, out bool retry) < 0)
                 {
-                    ResetBusLocked();
-                    continue;
+                    if (retry) continue;
+                    return false;
                 }
                 return strictI32 ? TryReadI32AndZeroRc(reply, out value) : TryReadValAndZeroRc(reply, out value);
             }
-            catch
-            {
-                _probeFailed = true;
-                ResetBusLocked();
-                return false;
-            }
+            catch { _probeFailed = true; ResetBusLocked(); return false; }
             finally
             {
                 if (reply != IntPtr.Zero) sd_bus_message_unref(reply);
@@ -176,11 +229,11 @@ public static class NativeAvoc
     private static bool TryCallU32GetLocked(string member, uint a0, bool singleI32Reply, out int value)
     {
         value = singleI32Reply ? 0 : -1;
+        if (_unsupportedMembers.Contains(member)) return false;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             if (!EnsureOpenLocked()) return false;
-            IntPtr msg = IntPtr.Zero;
-            IntPtr reply = IntPtr.Zero;
+            IntPtr msg = IntPtr.Zero, reply = IntPtr.Zero;
             try
             {
                 if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
@@ -190,22 +243,16 @@ public static class NativeAvoc
                 }
                 uint arg0 = a0;
                 if (sd_bus_message_append_u32(msg, (byte)'u', ref arg0) < 0) return false;
-                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
-                if (rc < 0 || reply == IntPtr.Zero)
+                if (CallBusLocked(member, msg, out reply, out bool retry) < 0)
                 {
-                    ResetBusLocked();
-                    continue;
+                    if (retry) continue;
+                    return false;
                 }
                 return singleI32Reply
                     ? sd_bus_message_read_i32(reply, (byte)'i', out value) > 0
                     : TryReadValAndZeroRc(reply, out value);
             }
-            catch
-            {
-                _probeFailed = true;
-                ResetBusLocked();
-                return false;
-            }
+            catch { _probeFailed = true; ResetBusLocked(); return false; }
             finally
             {
                 if (reply != IntPtr.Zero) sd_bus_message_unref(reply);
@@ -218,11 +265,11 @@ public static class NativeAvoc
     private static bool TryCallU32U32GetLocked(string member, uint a0, uint a1, out int value)
     {
         value = -1;
+        if (_unsupportedMembers.Contains(member)) return false;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             if (!EnsureOpenLocked()) return false;
-            IntPtr msg = IntPtr.Zero;
-            IntPtr reply = IntPtr.Zero;
+            IntPtr msg = IntPtr.Zero, reply = IntPtr.Zero;
             try
             {
                 if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
@@ -234,20 +281,14 @@ public static class NativeAvoc
                 if (sd_bus_message_append_u32(msg, (byte)'u', ref arg0) < 0 ||
                     sd_bus_message_append_u32(msg, (byte)'u', ref arg1) < 0)
                     return false;
-                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
-                if (rc < 0 || reply == IntPtr.Zero)
+                if (CallBusLocked(member, msg, out reply, out bool retry) < 0)
                 {
-                    ResetBusLocked();
-                    continue;
+                    if (retry) continue;
+                    return false;
                 }
                 return TryReadValAndZeroRc(reply, out value);
             }
-            catch
-            {
-                _probeFailed = true;
-                ResetBusLocked();
-                return false;
-            }
+            catch { _probeFailed = true; ResetBusLocked(); return false; }
             finally
             {
                 if (reply != IntPtr.Zero) sd_bus_message_unref(reply);
@@ -259,11 +300,11 @@ public static class NativeAvoc
 
     private static bool TryCallSetU32U32Locked(string member, uint a0, uint a1)
     {
+        if (_unsupportedMembers.Contains(member)) return false;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             if (!EnsureOpenLocked()) return false;
-            IntPtr msg = IntPtr.Zero;
-            IntPtr reply = IntPtr.Zero;
+            IntPtr msg = IntPtr.Zero, reply = IntPtr.Zero;
             try
             {
                 if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
@@ -275,20 +316,14 @@ public static class NativeAvoc
                 if (sd_bus_message_append_u32(msg, (byte)'u', ref arg0) < 0 ||
                     sd_bus_message_append_u32(msg, (byte)'u', ref arg1) < 0)
                     return false;
-                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
-                if (rc < 0 || reply == IntPtr.Zero)
+                if (CallBusLocked(member, msg, out reply, out bool retry) < 0)
                 {
-                    ResetBusLocked();
-                    continue;
+                    if (retry) continue;
+                    return false;
                 }
                 return sd_bus_message_read_i32(reply, (byte)'i', out int callRc) > 0 && callRc == 0;
             }
-            catch
-            {
-                _probeFailed = true;
-                ResetBusLocked();
-                return false;
-            }
+            catch { _probeFailed = true; ResetBusLocked(); return false; }
             finally
             {
                 if (reply != IntPtr.Zero) sd_bus_message_unref(reply);
@@ -300,11 +335,11 @@ public static class NativeAvoc
 
     private static bool TryCallSetI32Locked(string member, int a0, int a1, bool hasA2 = false, int a2 = 0)
     {
+        if (_unsupportedMembers.Contains(member)) return false;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             if (!EnsureOpenLocked()) return false;
-            IntPtr msg = IntPtr.Zero;
-            IntPtr reply = IntPtr.Zero;
+            IntPtr msg = IntPtr.Zero, reply = IntPtr.Zero;
             try
             {
                 if (sd_bus_message_new_method_call(_bus, out msg, AvocDest, AvocPath, AvocIface, member) < 0 || msg == IntPtr.Zero)
@@ -317,20 +352,14 @@ public static class NativeAvoc
                     sd_bus_message_append_i32(msg, (byte)'i', ref arg1) < 0 ||
                     (hasA2 && sd_bus_message_append_i32(msg, (byte)'i', ref arg2) < 0))
                     return false;
-                int rc = sd_bus_call(_bus, msg, CallTimeoutUsec, IntPtr.Zero, out reply);
-                if (rc < 0 || reply == IntPtr.Zero)
+                if (CallBusLocked(member, msg, out reply, out bool retry) < 0)
                 {
-                    ResetBusLocked();
-                    continue;
+                    if (retry) continue;
+                    return false;
                 }
                 return sd_bus_message_read_i32(reply, (byte)'i', out int callRc) > 0 && callRc == 0;
             }
-            catch
-            {
-                _probeFailed = true;
-                ResetBusLocked();
-                return false;
-            }
+            catch { _probeFailed = true; ResetBusLocked(); return false; }
             finally
             {
                 if (reply != IntPtr.Zero) sd_bus_message_unref(reply);

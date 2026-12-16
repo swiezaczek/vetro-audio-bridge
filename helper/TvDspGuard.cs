@@ -71,7 +71,8 @@ internal sealed record ApplyCommandPlan(
     bool AutoVolModified,
     bool AiSceneForced,
     bool AiSoundForced,
-    bool ThreeDForced);
+    bool ThreeDForced,
+    bool HasWork = false);
 
 public static class TvDspGuard
 {
@@ -96,6 +97,7 @@ public static class TvDspGuard
     // Cuts 100 Hz bass -2.46 dB, boosts 1 kHz vocal core +4.13 dB (+6.6 dB FC-Bas lift), tames 5k-1k to +0.9 dB
     // while keeping 100% of Original's AI=1 spatiality and native Dolby Atmos JOC intact!
     public const string StockAiSoundValue = "0,0,0,0,0,0,0,0";
+    private static readonly int[] StockAiSoundInts = new int[8];
     public const string VocalAiSoundValue = "1,0,100,2000,5000,-10,10,-10";
 
     // 7-band EQ frequencies on Samsung Tizen AVOC: 100 Hz, 200 Hz, 500 Hz, 1 kHz, 2 kHz, 5 kHz, 10 kHz
@@ -109,8 +111,9 @@ public static class TvDspGuard
     private static readonly int[] SoftNightMaxVocalDeltasDb    = { -10, -9, -2, 10, 10, 6, -5 };    // [0, 5, 40, 100, 100, 80, 25]
     private static readonly int[] SoftNightBassCutDeltasDb     = { -10, -8, 0, 0, 0, 0, -7 };       // [0, 10, 50, 50, 50, 50, 15]
 
-    private static readonly Regex AvocTwoIntRe = new(@"^\s*[ui]{2}\s+(-?\d+)\s+(-?\d+)\b", RegexOptions.Compiled);
-    private static readonly Regex AvocOneIntRe = new(@"^\s*[ui]\s+(-?\d+)\b", RegexOptions.Compiled);
+    // [D6]: Avoid RegexOptions.Compiled (eliminates Reflection.Emit + JIT on cold boot; only used on shell fallback).
+    private static readonly Regex AvocTwoIntRe = new(@"^\s*[ui]{2}\s+(-?\d+)\s+(-?\d+)\b", RegexOptions.None);
+    private static readonly Regex AvocOneIntRe = new(@"^\s*[ui]\s+(-?\d+)\b", RegexOptions.None);
     private static readonly object _guardLock = new();
 
     private static bool _engaged;
@@ -169,6 +172,8 @@ public static class TvDspGuard
     private static TvDspGuardSnapshot? _cachedSnapshot;
     private static int[]? _cachedSnapEqRef;
 
+    private static string _lastSoundMode = "";
+
     public static bool HasPendingFastWork
     {
         get
@@ -181,6 +186,32 @@ public static class TvDspGuard
                        _applyDirty ||
                        _restoreDirty;
             }
+        }
+    }
+
+    // [CM2]: Exact deadline computation (replaces blunt 250 ms 4 Hz spin during 15 s Night hysteresis / 3 s pre-roll / retries).
+    public static int? GetNextWaitMs(DateTime nowUtc)
+    {
+        lock (_guardLock)
+        {
+            int? best = null;
+            void Consider(DateTime deadlineUtc)
+            {
+                int rem = Math.Max(50, (int)Math.Ceiling((deadlineUtc - nowUtc).TotalMilliseconds));
+                if (!best.HasValue || rem < best.Value) best = rem;
+            }
+            if (_inactiveSinceUtc.HasValue)
+            {
+                int holdMs = string.Equals(_lastSoundMode, "night", StringComparison.OrdinalIgnoreCase)
+                    ? NightHysteresisMs
+                    : HysteresisMs;
+                Consider(_inactiveSinceUtc.Value.AddMilliseconds(holdMs));
+            }
+            if (_preRollActiveUntilUtc.HasValue) Consider(_preRollActiveUntilUtc.Value);
+            if (_pendingStreamRecheckUtc.HasValue) Consider(_pendingStreamRecheckUtc.Value);
+            if (_applyDirty) Consider(_retryApplyAfterUtc > nowUtc ? _retryApplyAfterUtc : nowUtc.AddMilliseconds(100));
+            if (_restoreDirty) Consider(_retryRestoreAfterUtc > nowUtc ? _retryRestoreAfterUtc : nowUtc.AddMilliseconds(100));
+            return best;
         }
     }
 
@@ -940,6 +971,7 @@ public static class TvDspGuard
         lock (_guardLock)
         {
             _configuredMode = mode;
+            _lastSoundMode = cfg.SoundMode;
             _lastMmpcmActive = sinks.MmpcmOpen;
             bool effectiveAtmos = output.AtmosPresent && !sinks.MmpcmOpen;
             _lastAtmosPresent = effectiveAtmos;
@@ -970,7 +1002,7 @@ public static class TvDspGuard
             bool liveAiCollision = standalone && outputFresh && output.DnseScene.HasValue && output.DnseScene.Value > 0 && output.Dnse3dOn == true;
             if (liveAiCollision && UseShellPath)
             {
-                bool ilOk = UseNativePath && NativeAlsa.IsAvailable
+                bool ilOk = UseNativeAlsaPath
                     ? NativeAlsa.TryWriteBool("dnse 3d sound enable", false)
                     : RunGuardShell("amixer -c 0 cset 'name=dnse 3d sound enable' off >/dev/null 2>&1 || true", 2000).Ok;
                 RecordEventLocked(now, "interlock", $"killed-3d scn={output.DnseScene} ok={ilOk}");
@@ -1549,11 +1581,14 @@ public static class TvDspGuard
         bool aiSoundForced,
         bool threeDForced,
         bool needLiveEq,
-        bool eqPreviouslyActive = false)
+        bool eqPreviouslyActive = false,
+        bool buildScript = true)
     {
         if (targetAi != 0) target3d = false;
 
-        var sb = new StringBuilder();
+        // [D9]: Skip StringBuilder & interpolated busctl/amixer shell script allocations when executing natively.
+        var sb = buildScript ? new StringBuilder() : null;
+        bool hasWork = false;
         bool nextSoundModeForced = soundModeForced;
         bool nextAutoVolModified = autoVolModified;
         bool nextAiSceneForced = aiSceneForced;
@@ -1571,8 +1606,12 @@ public static class TvDspGuard
             : (soundModeForced && st.Sm1Ok && st.DbSm >= 0 && (!st.Sm0Ok || st.LiveSm != st.DbSm || alsaSmRestoreDesync));
         if ((!target3d || willTouchSm || targetAi != 0) && (st.Live3d || !st.D3dOk || threeDForced))
         {
-            string d3dFail = st.D3dOk ? "err=1" : "true";
-            sb.Append($"amixer -c 0 cset 'name=dnse 3d sound enable' off >/dev/null 2>&1 || {d3dFail}; ");
+            hasWork = true;
+            if (sb != null)
+            {
+                string d3dFail = st.D3dOk ? "err=1" : "true";
+                sb.Append($"amixer -c 0 cset 'name=dnse 3d sound enable' off >/dev/null 2>&1 || {d3dFail}; ");
+            }
             if (!target3d) next3dForced = false;
         }
 
@@ -1584,15 +1623,20 @@ public static class TvDspGuard
         {
             if (!st.Sm0Ok || st.LiveSm != targetSm)
             {
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {targetSm} 0 >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {targetSm} 0 >/dev/null 2>&1 || err=1; ");
                 touchedSm = true;
             }
             else if (alsaSmTargetDesync)
             {
-                int bounceSm = targetSm == 1 ? 5 : 1;
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {bounceSm} 0 >/dev/null 2>&1 || err=1; ");
-                sb.Append("sleep 0.2; ");
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {targetSm} 0 >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null)
+                {
+                    int bounceSm = targetSm == 1 ? 5 : 1;
+                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {bounceSm} 0 >/dev/null 2>&1 || err=1; ");
+                    sb.Append("sleep 0.2; ");
+                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {targetSm} 0 >/dev/null 2>&1 || err=1; ");
+                }
                 touchedSm = true;
                 bouncedSm = true;
             }
@@ -1604,15 +1648,20 @@ public static class TvDspGuard
             {
                 if (!st.Sm0Ok || st.LiveSm != st.DbSm)
                 {
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {st.DbSm} 0 >/dev/null 2>&1 || err=1; ");
+                    hasWork = true;
+                    if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {st.DbSm} 0 >/dev/null 2>&1 || err=1; ");
                     touchedSm = true;
                 }
                 else if (alsaSmRestoreDesync)
                 {
-                    int bounceSm = st.DbSm == 1 ? 5 : 1;
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {bounceSm} 0 >/dev/null 2>&1 || err=1; ");
-                    sb.Append("sleep 0.2; ");
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {st.DbSm} 0 >/dev/null 2>&1 || err=1; ");
+                    hasWork = true;
+                    if (sb != null)
+                    {
+                        int bounceSm = st.DbSm == 1 ? 5 : 1;
+                        sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {bounceSm} 0 >/dev/null 2>&1 || err=1; ");
+                        sb.Append("sleep 0.2; ");
+                        sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {st.DbSm} 0 >/dev/null 2>&1 || err=1; ");
+                    }
                     touchedSm = true;
                     bouncedSm = true;
                 }
@@ -1624,7 +1673,8 @@ public static class TvDspGuard
         bool settledSm = false;
         if (touchedSm)
         {
-            sb.Append("sleep 0.35; ");
+            hasWork = true;
+            if (sb != null) sb.Append("sleep 0.35; ");
             settledSm = true;
         }
 
@@ -1634,7 +1684,8 @@ public static class TvDspGuard
         {
             if (touchedSm || st.LiveScene > 0 || (st.LiveScene < 0 && (!st.AiOk || st.DbAi != 0)))
             {
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAiAudioSceneBased ii 0 0 >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAiAudioSceneBased ii 0 0 >/dev/null 2>&1 || err=1; ");
                 touchedAi = true;
             }
             nextAiSceneForced = true;
@@ -1643,7 +1694,8 @@ public static class TvDspGuard
         {
             if (touchedSm || st.LiveScene == 0 || (st.LiveScene < 0 && (!st.AiOk || st.DbAi != 1)))
             {
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAiAudioSceneBased ii 1 0 >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAiAudioSceneBased ii 1 0 >/dev/null 2>&1 || err=1; ");
                 touchedAi = true;
             }
             nextAiSceneForced = true;
@@ -1652,12 +1704,14 @@ public static class TvDspGuard
         {
             if (st.AiOk && st.DbAi == 1 && (st.LiveScene <= 0 || touchedSm))
             {
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAiAudioSceneBased ii 1 0 >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAiAudioSceneBased ii 1 0 >/dev/null 2>&1 || err=1; ");
                 touchedAi = true;
             }
             else if (st.AiOk && st.DbAi == 0 && (st.LiveScene > 0 || touchedSm))
             {
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAiAudioSceneBased ii 0 0 >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAiAudioSceneBased ii 0 0 >/dev/null 2>&1 || err=1; ");
                 touchedAi = true;
             }
             nextAiSceneForced = false;
@@ -1672,15 +1726,20 @@ public static class TvDspGuard
             bool alsaAvTargetDesync = st.AlsaAvOk && st.AlsaAv != targetAv;
             if (alsaAvTargetDesync && st.Av0Ok && st.LiveAv == targetAv)
             {
-                int bounceAv = targetAv == 0 ? 1 : 0;
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {bounceAv} 0 >/dev/null 2>&1 || err=1; ");
-                sb.Append("sleep 0.15; ");
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {targetAv} 0 >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null)
+                {
+                    int bounceAv = targetAv == 0 ? 1 : 0;
+                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {bounceAv} 0 >/dev/null 2>&1 || err=1; ");
+                    sb.Append("sleep 0.15; ");
+                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {targetAv} 0 >/dev/null 2>&1 || err=1; ");
+                }
                 bouncedAv = true;
             }
             else if (touchedSm || !st.Av0Ok || st.LiveAv != targetAv || alsaAvTargetDesync)
             {
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {targetAv} 0 >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {targetAv} 0 >/dev/null 2>&1 || err=1; ");
             }
             nextAutoVolModified = true;
         }
@@ -1689,15 +1748,20 @@ public static class TvDspGuard
             bool alsaAvRestoreDesync = st.AlsaAvOk && st.AlsaAv != st.DbAv;
             if (alsaAvRestoreDesync && st.Av0Ok && st.LiveAv == st.DbAv)
             {
-                int bounceAv = st.DbAv == 0 ? 1 : 0;
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {bounceAv} 0 >/dev/null 2>&1 || err=1; ");
-                sb.Append("sleep 0.15; ");
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {st.DbAv} 0 >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null)
+                {
+                    int bounceAv = st.DbAv == 0 ? 1 : 0;
+                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {bounceAv} 0 >/dev/null 2>&1 || err=1; ");
+                    sb.Append("sleep 0.15; ");
+                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {st.DbAv} 0 >/dev/null 2>&1 || err=1; ");
+                }
                 bouncedAv = true;
             }
             else if (touchedSm || !st.Av0Ok || st.LiveAv != st.DbAv || alsaAvRestoreDesync)
             {
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {st.DbAv} 0 >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {st.DbAv} 0 >/dev/null 2>&1 || err=1; ");
             }
             nextAutoVolModified = false;
         }
@@ -1707,7 +1771,8 @@ public static class TvDspGuard
         //    so skip unused EQ writes and avoid falsely reporting tvEqActive.
         if (touchedSm && !settledSm)
         {
-            sb.Append("sleep 0.35; ");
+            hasWork = true;
+            if (sb != null) sb.Append("sleep 0.35; ");
             settledSm = true;
         }
         int effectiveSm = targetSm >= 0
@@ -1725,7 +1790,8 @@ public static class TvDspGuard
                 int targetVal = appliedBands[b];
                 if (touchedSm || !st.EqLiveOk[b] || st.LiveEq[b] != targetVal)
                 {
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} Set7bandEqualizer iii {b} {targetVal} 0 >/dev/null 2>&1 || err=1; ");
+                    hasWork = true;
+                    if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} Set7bandEqualizer iii {b} {targetVal} 0 >/dev/null 2>&1 || err=1; ");
                 }
             }
         }
@@ -1736,7 +1802,8 @@ public static class TvDspGuard
             {
                 if (st.EqDbOk[b] && (!st.EqLiveOk[b] || st.LiveEq[b] != st.DbEq[b]))
                 {
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} Set7bandEqualizer iii {b} {st.DbEq[b]} 0 >/dev/null 2>&1 || err=1; ");
+                    hasWork = true;
+                    if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} Set7bandEqualizer iii {b} {st.DbEq[b]} 0 >/dev/null 2>&1 || err=1; ");
                 }
             }
         }
@@ -1746,14 +1813,19 @@ public static class TvDspGuard
         {
             if (touchedSm || touchedAi || !st.AiSoundOk || st.LiveAiSound != targetAiSound)
             {
-                sb.Append($"amixer -c 0 cset 'name=dnse ai sound' {targetAiSound} >/dev/null 2>&1 || err=1; ");
+                hasWork = true;
+                if (sb != null) sb.Append($"amixer -c 0 cset 'name=dnse ai sound' {targetAiSound} >/dev/null 2>&1 || err=1; ");
             }
             nextAiSoundForced = true;
         }
         else if (aiSoundForced || (st.AiSoundOk && st.LiveAiSound != StockAiSoundValue))
         {
-            string aiSoundFail = st.AiSoundOk ? "err=1" : "true";
-            sb.Append($"amixer -c 0 cset 'name=dnse ai sound' {StockAiSoundValue} >/dev/null 2>&1 || {aiSoundFail}; ");
+            hasWork = true;
+            if (sb != null)
+            {
+                string aiSoundFail = st.AiSoundOk ? "err=1" : "true";
+                sb.Append($"amixer -c 0 cset 'name=dnse ai sound' {StockAiSoundValue} >/dev/null 2>&1 || {aiSoundFail}; ");
+            }
             nextAiSoundForced = false;
         }
 
@@ -1761,17 +1833,21 @@ public static class TvDspGuard
         //    and ONLY after re-confirming live dnse scene info == 0 (0|0,*)!
         if (target3d && targetAi == 0)
         {
-            string d3dOnFail = st.D3dOk ? "err=1" : "true";
-            sb.Append("SCN3=$(amixer -c 0 cget 'name=dnse scene info' 2>/dev/null | grep ': *values=' | tail -n 1); ");
-            sb.Append("case \"$SCN3\" in *values=0|*values=0,*) ;; *) sleep 0.15; SCN3=$(amixer -c 0 cget 'name=dnse scene info' 2>/dev/null | grep ': *values=' | tail -n 1) ;; esac; ");
-            sb.Append($"case \"$SCN3\" in *values=0|*values=0,*) amixer -c 0 cset 'name=dnse 3d sound enable' on >/dev/null 2>&1 || {d3dOnFail} ;; *) amixer -c 0 cset 'name=dnse 3d sound enable' off >/dev/null 2>&1 || true ;; esac; ");
+            hasWork = true;
+            if (sb != null)
+            {
+                string d3dOnFail = st.D3dOk ? "err=1" : "true";
+                sb.Append("SCN3=$(amixer -c 0 cget 'name=dnse scene info' 2>/dev/null | grep ': *values=' | tail -n 1); ");
+                sb.Append("case \"$SCN3\" in *values=0|*values=0,*) ;; *) sleep 0.15; SCN3=$(amixer -c 0 cget 'name=dnse scene info' 2>/dev/null | grep ': *values=' | tail -n 1) ;; esac; ");
+                sb.Append($"case \"$SCN3\" in *values=0|*values=0,*) amixer -c 0 cset 'name=dnse 3d sound enable' on >/dev/null 2>&1 || {d3dOnFail} ;; *) amixer -c 0 cset 'name=dnse 3d sound enable' off >/dev/null 2>&1 || true ;; esac; ");
+            }
             next3dForced = true;
         }
 
-        string script = sb.Length > 0 ? ("err=0; " + sb.ToString() + "exit $err") : "";
+        string script = (sb != null && sb.Length > 0) ? ("err=0; " + sb.ToString() + "exit $err") : "";
         return new ApplyCommandPlan(
             script, appliedBands, touchedSm, bouncedSm, bouncedAv, touchedAi,
-            nextSoundModeForced, nextAutoVolModified, nextAiSceneForced, nextAiSoundForced, next3dForced);
+            nextSoundModeForced, nextAutoVolModified, nextAiSceneForced, nextAiSoundForced, next3dForced, hasWork);
     }
 
     private static bool ApplyGuardLocked(
@@ -1867,9 +1943,10 @@ public static class TvDspGuard
 
             var plan = BuildApplyPlan(
                 mode, targetSm, targetAv, target3d, targetEqDeltas, targetAi, targetAiSound,
-                st, _soundModeForced, _autoVolModified, _aiSceneForced, _aiSoundForced, _3dForced, needLiveEq, _eqActive);
+                st, _soundModeForced, _autoVolModified, _aiSceneForced, _aiSoundForced, _3dForced, needLiveEq, _eqActive,
+                buildScript: !UseNativePath);
 
-            if (plan.Script.Length > 0)
+            if (plan.HasWork)
             {
                 _anyWriteAttempted = true;
                 bool execOk;
@@ -2042,18 +2119,18 @@ public static class TvDspGuard
             {
                 if (_3dForced || _aiSoundForced)
                 {
-                    var extSb = new StringBuilder();
-                    if (_3dForced)
+                    if (UseNativeAlsaPath)
                     {
-                        extSb.Append("amixer -c 0 cset 'name=dnse 3d sound enable' off >/dev/null 2>&1 || true; ");
-                        _3dForced = false;
+                        if (_3dForced) { NativeAlsa.TryWriteBool("dnse 3d sound enable", false); _3dForced = false; }
+                        if (_aiSoundForced) { NativeAlsa.TryWriteIntVector("dnse ai sound", StockAiSoundInts); _aiSoundForced = false; }
                     }
-                    if (_aiSoundForced)
+                    else
                     {
-                        extSb.Append($"amixer -c 0 cset 'name=dnse ai sound' {StockAiSoundValue} >/dev/null 2>&1 || true; ");
-                        _aiSoundForced = false;
+                        var extSb = new StringBuilder();
+                        if (_3dForced) { extSb.Append("amixer -c 0 cset 'name=dnse 3d sound enable' off >/dev/null 2>&1 || true; "); _3dForced = false; }
+                        if (_aiSoundForced) { extSb.Append($"amixer -c 0 cset 'name=dnse ai sound' {StockAiSoundValue} >/dev/null 2>&1 || true; "); _aiSoundForced = false; }
+                        RunGuardShell(extSb.ToString(), 2000);
                     }
-                    RunGuardShell(extSb.ToString(), 2000);
                 }
                 ClearEngagedStateLocked();
                 RecordEventLocked(nowUtc, "restore", $"reason={reason} external");
@@ -2099,7 +2176,9 @@ public static class TvDspGuard
                 return false;
             }
 
-            var sb = new StringBuilder();
+            // [D9]: Skip StringBuilder allocations when UseNativePath executes ExecuteRestoreNative directly.
+            var sb = UseNativePath ? null : new StringBuilder();
+            bool hasRestoreWork = false;
             bool touchedSm = false;
             bool bouncedSm = false;
             bool bouncedAv = false;
@@ -2107,8 +2186,12 @@ public static class TvDspGuard
             // Hard Safety Interlock: ALWAYS force dnse 3d sound enable OFF FIRST before restoring DB SoundMode / AI=1!
             if (st.Live3d || !st.D3dOk || _3dForced)
             {
-                string d3dFail = st.D3dOk ? "err=1" : "true";
-                sb.Append($"amixer -c 0 cset 'name=dnse 3d sound enable' off >/dev/null 2>&1 || {d3dFail}; ");
+                hasRestoreWork = true;
+                if (sb != null)
+                {
+                    string d3dFail = st.D3dOk ? "err=1" : "true";
+                    sb.Append($"amixer -c 0 cset 'name=dnse 3d sound enable' off >/dev/null 2>&1 || {d3dFail}; ");
+                }
             }
 
             if (st.Sm1Ok && st.DbSm >= 0)
@@ -2116,61 +2199,78 @@ public static class TvDspGuard
                 bool alsaSmDesync = st.AlsaSmOk && st.AlsaSm != st.DbSm;
                 if (!st.Sm0Ok || st.LiveSm != st.DbSm)
                 {
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {st.DbSm} 0 >/dev/null 2>&1 || err=1; ");
+                    hasRestoreWork = true;
+                    if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {st.DbSm} 0 >/dev/null 2>&1 || err=1; ");
                     touchedSm = true;
                 }
                 else if (alsaSmDesync)
                 {
-                    int bounceSm = st.DbSm == 1 ? 5 : 1;
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {bounceSm} 0 >/dev/null 2>&1 || err=1; ");
-                    sb.Append("sleep 0.2; ");
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {st.DbSm} 0 >/dev/null 2>&1 || err=1; ");
+                    hasRestoreWork = true;
+                    if (sb != null)
+                    {
+                        int bounceSm = st.DbSm == 1 ? 5 : 1;
+                        sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {bounceSm} 0 >/dev/null 2>&1 || err=1; ");
+                        sb.Append("sleep 0.2; ");
+                        sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetSoundMode uu {st.DbSm} 0 >/dev/null 2>&1 || err=1; ");
+                    }
                     touchedSm = true;
                     bouncedSm = true;
                 }
             }
             if (touchedSm)
             {
-                sb.Append("sleep 0.35; ");
+                hasRestoreWork = true;
+                if (sb != null) sb.Append("sleep 0.35; ");
             }
             if (st.Av1Ok && st.DbAv >= 0 && st.DbAv <= 2)
             {
                 bool alsaAvDesync = st.AlsaAvOk && st.AlsaAv != st.DbAv;
                 if (alsaAvDesync && st.Av0Ok && st.LiveAv == st.DbAv)
                 {
-                    int bounceAv = st.DbAv == 0 ? 1 : 0;
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {bounceAv} 0 >/dev/null 2>&1 || err=1; ");
-                    sb.Append("sleep 0.15; ");
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {st.DbAv} 0 >/dev/null 2>&1 || err=1; ");
+                    hasRestoreWork = true;
+                    if (sb != null)
+                    {
+                        int bounceAv = st.DbAv == 0 ? 1 : 0;
+                        sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {bounceAv} 0 >/dev/null 2>&1 || err=1; ");
+                        sb.Append("sleep 0.15; ");
+                        sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {st.DbAv} 0 >/dev/null 2>&1 || err=1; ");
+                    }
                     bouncedAv = true;
                 }
                 else if (touchedSm || !st.Av0Ok || st.LiveAv != st.DbAv || alsaAvDesync)
                 {
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {st.DbAv} 0 >/dev/null 2>&1 || err=1; ");
+                    hasRestoreWork = true;
+                    if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAutoVolume uu {st.DbAv} 0 >/dev/null 2>&1 || err=1; ");
                 }
             }
             if (st.AiOk && ((st.DbAi == 1 && (st.LiveScene <= 0 || touchedSm)) || (st.DbAi == 0 && (st.LiveScene > 0 || touchedSm))))
             {
-                sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAiAudioSceneBased ii {st.DbAi} 0 >/dev/null 2>&1 || err=1; ");
+                hasRestoreWork = true;
+                if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} SetAiAudioSceneBased ii {st.DbAi} 0 >/dev/null 2>&1 || err=1; ");
             }
             // Restore all 7 EQ bands 0..6 from stock DB via RAM-only save_type=0 (NEVER Reset7bandEqualizer!)
             for (int b = 0; b < EqBandCount; b++)
             {
                 if (st.EqDbOk[b] && st.DbEq[b] >= 0 && st.DbEq[b] <= 100 && (!st.EqLiveOk[b] || st.LiveEq[b] != st.DbEq[b]))
                 {
-                    sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} Set7bandEqualizer iii {b} {st.DbEq[b]} 0 >/dev/null 2>&1 || err=1; ");
+                    hasRestoreWork = true;
+                    if (sb != null) sb.Append($"busctl --timeout=2 call {AvocDest} {AvocPath} {AvocIface} Set7bandEqualizer iii {b} {st.DbEq[b]} 0 >/dev/null 2>&1 || err=1; ");
                 }
             }
             // Restore RAM-only ALSA 'dnse ai sound' (numid=172) back to stock 0,0,0,0,0,0,0,0
             if (_aiSoundForced || !st.AiSoundOk || st.LiveAiSound != StockAiSoundValue)
             {
-                string aiSoundFail = st.AiSoundOk ? "err=1" : "true";
-                sb.Append($"amixer -c 0 cset 'name=dnse ai sound' {StockAiSoundValue} >/dev/null 2>&1 || {aiSoundFail}; ");
+                hasRestoreWork = true;
+                if (sb != null)
+                {
+                    string aiSoundFail = st.AiSoundOk ? "err=1" : "true";
+                    sb.Append($"amixer -c 0 cset 'name=dnse ai sound' {StockAiSoundValue} >/dev/null 2>&1 || {aiSoundFail}; ");
+                }
             }
 
             bool execOk = true;
             string? execErr = null;
-            if (sb.Length > 0)
+            if (hasRestoreWork)
             {
                 if (UseNativePath)
                 {
@@ -2179,7 +2279,7 @@ public static class TvDspGuard
                 }
                 else
                 {
-                    var res = RunGuardShell("err=0; " + sb.ToString() + "exit $err", 6500);
+                    var res = RunGuardShell("err=0; " + sb!.ToString() + "exit $err", 6500);
                     execOk = res.Ok;
                     execErr = res.Error;
                 }
@@ -2189,7 +2289,7 @@ public static class TvDspGuard
             {
                 ClearEngagedStateLocked();
                 RecordEventLocked(nowUtc, "restore",
-                    $"reason={reason}{(bouncedSm ? " bounceSm" : "")}{(bouncedAv ? " bounceAv" : "")}{(sb.Length == 0 ? " noop" : "")}");
+                    $"reason={reason}{(bouncedSm ? " bounceSm" : "")}{(bouncedAv ? " bounceAv" : "")}{(!hasRestoreWork ? " noop" : "")}");
                 return true;
             }
             HandleRestoreFailureLocked(nowUtc, reason, $"write-failed({execErr ?? "err"})", allowRetryOnFailure);
@@ -2376,8 +2476,7 @@ public static class TvDspGuard
         }
         else if (_aiSoundForced || (st.AiSoundOk && st.LiveAiSound != StockAiSoundValue))
         {
-            var vec = ParseCsvInts(StockAiSoundValue);
-            if ((vec == null || !NativeAlsa.TryWriteIntVector("dnse ai sound", vec)) && st.AiSoundOk) ok = false;
+            if (!NativeAlsa.TryWriteIntVector("dnse ai sound", StockAiSoundInts) && st.AiSoundOk) ok = false;
         }
 
         // 5. Hard Safety Interlock: re-confirm SCN==0 before enabling 3D
@@ -2467,8 +2566,7 @@ public static class TvDspGuard
 
         if (_aiSoundForced || !st.AiSoundOk || st.LiveAiSound != StockAiSoundValue)
         {
-            var vec = ParseCsvInts(StockAiSoundValue);
-            if ((vec == null || !NativeAlsa.TryWriteIntVector("dnse ai sound", vec)) && st.AiSoundOk) ok = false;
+            if (!NativeAlsa.TryWriteIntVector("dnse ai sound", StockAiSoundInts) && st.AiSoundOk) ok = false;
         }
 
         return ok;

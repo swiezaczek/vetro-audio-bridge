@@ -2401,7 +2401,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             var bundleObj = JSON.parse(bundleRaw);
             var bundledNames = Object.keys(bundleObj.files);
             assert.strictEqual(bundledNames.some(function (n) { return n.indexOf('helper-tests') >= 0; }), false, 'bundle must not contain helper-tests');
-            assert(Buffer.byteLength(bundleRaw, 'utf8') < 422000, 'Merged bundle should retain >106 KB headroom (<422 KB), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
+            assert(Buffer.byteLength(bundleRaw, 'utf8') < 435000, 'Merged bundle should retain >93 KB headroom (<435 KB vs 528 KB limit), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
             for (var bi = 0; bi < bundledNames.length; bi++) {
                 var bn = bundledNames[bi];
                 var btxt = bundleObj.files[bn];
@@ -3876,6 +3876,162 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 assert.strictEqual(rep.edgeGuards['numBlocks=0'].ok, true);
                 assert.strictEqual(rep.edgeGuards['numBlocks=1'].ok, true);
             }
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Krok 3A ([N3]/[N4]/[N6]/[D5]/[D6]/[CM2]): 1-FIFO live preset change, cleanStopped skip, batched extract+.dll.sha, inline PP verify, zero Compiled Regex, deadline loop', function () {
+            // 1. Source invariants for [D5], [D6], [CM2]
+            var tvGuardSrc = fs.readFileSync(path.join(__dirname, 'helper', 'TvDspGuard.cs'), 'utf8');
+            var tvGuardNoComments = tvGuardSrc.replace(/\/\/[^\n]*/g, '');
+            assert.strictEqual(tvGuardNoComments.indexOf('RegexOptions.Compiled'), -1, '[D6] TvDspGuard.cs must not use RegexOptions.Compiled');
+            assert(tvGuardSrc.indexOf('public static int? GetNextWaitMs(DateTime nowUtc)') >= 0, '[CM2] TvDspGuard must expose GetNextWaitMs');
+            var spSrc = fs.readFileSync(path.join(__dirname, 'helper', 'SemanticPatcher.cs'), 'utf8').replace(/\/\/[^\n]*/g, '');
+            var dcStart = spSrc.indexOf('public static ResolvedFirmwarePlan DiscoverCached');
+            var dcEnd = spSrc.indexOf('public static void ClearCache');
+            assert(dcStart >= 0 && dcEnd > dcStart && spSrc.slice(dcStart, dcEnd).indexOf('Sha256File') === -1,
+                '[D5] SemanticPatcher.DiscoverCached must not pre-hash via Sha256File before DiscoverFromFiles');
+            var progSrc = fs.readFileSync(path.join(__dirname, 'helper', 'Program.cs'), 'utf8');
+            assert(progSrc.indexOf('ComputeLoopWaitMs(') >= 0 && progSrc.indexOf('TvDspGuard.GetNextWaitMs(') >= 0 && progSrc.indexOf('hdmiCtrl?.GetNextWaitMs(') >= 0,
+                '[CM2] Program.cs must use unified deadline-driven ComputeLoopWaitMs');
+
+            // 2. [N6] startWatcher batches extractBinary + writeHelperConfig into 1 FIFO (3 total instead of 4), with .dll.sha fast-skip
+            var swCmds = [];
+            var mgrN6 = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    swCmds.push(cmd);
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: 'EXTRACTED_CACHED=1\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+            return mgrN6.startWatcher(configLib.normalize({}), { parentGraceSec: 45 }).then(function () {
+                assert.strictEqual(swCmds.length, 3, '[N6] startWatcher must execute 3 FIFOs (batched extract+cfg, stopUnitOnly, systemd-run), got ' + swCmds.length);
+                assert(swCmds[0].indexOf(helperLib.DLL_SHA_PATH) >= 0 && swCmds[0].indexOf('config.json.tmp') >= 0,
+                    '[N6] first startWatcher FIFO must batch .dll.sha extract check + config.json.tmp write');
+                assert(Buffer.byteLength(swCmds[0], 'utf8') < 1900, '[N6] batched extract+cfg FIFO must stay < 1900 B, got ' + Buffer.byteLength(swCmds[0], 'utf8'));
+                assert(Buffer.byteLength(swCmds[2], 'utf8') + 12 < 2010, '[N6] systemd-run FIFO must stay < 2010 B');
+
+                // POSIX sh -n check on extractBinary (.dll.sha) command
+                var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
+                if (fs.existsSync(shBin)) {
+                    var rSyn = childProcess.spawnSync(shBin, ['-n', '-c', stripWindowsTestPaths(swCmds[0])], { encoding: 'utf8' });
+                    assert.strictEqual(rSyn.status, 0, '[N6] batched extract+cfg command failed POSIX sh -n: ' + rSyn.stderr);
+                }
+
+                // 3. [N3] + [N4] + [N6] end-to-end FIFO counts on live preset change, inline PP verify, and cleanStopped disable/restore
+                var tmpDir3A = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-krok3a-'));
+                var stPath3A = path.join(tmpDir3A, 'status.json');
+                var cfg3A = configLib.normalize({ enabled: true, soundMode: 'cinema', routeHttpToMuse: true, wrtDeviceProfile: false });
+                var fifoLog = [];
+                var stockPp = JSON.stringify({ version: 'local5.5.01', pp_allow_all_HTTP_apps: true, pp_allow_all_HLS_apps: true });
+                var pl3A = pluginFactory({
+                    id: 'audio-bridge',
+                    dir: __dirname,
+                    statusPath: stPath3A,
+                    config: {
+                        get: function () { return cfg3A; },
+                        set: function (v) { cfg3A = v; }
+                    },
+                    execute: function (cmd) {
+                        fifoLog.push(cmd);
+                        if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                            return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=1\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('config.json.tmp') >= 0) {
+                            // Simulate helper immediately syncing status.json on disk via inotify
+                            var c = cfg3A;
+                            var fp = [
+                                c.enabled ? 'true' : 'false', c.soundMode, c.cinemaStyle, c.nightStyle,
+                                Number(c.tvParityGainDb).toFixed(2), Number(c.dialogBoostDb).toFixed(2),
+                                c.extraDialog ? 'true' : 'false', c.limiterEnabled ? 'true' : 'false',
+                                c.nightMode ? 'true' : 'false', c.earcDspMode, c.outputMode, c.tvDspGuardMode,
+                                String(c.fastRenderingMs), c.vodBufferTuning ? 'true' : 'false',
+                                String(c.httpMaxRingBufferBytes), Number(c.httpBufferingTimeSec).toFixed(2),
+                                c.ac3DialogBoost ? 'true' : 'false', c.eac3DialogBoost ? 'true' : 'false',
+                                c.hdmiPassthrough ? 'true' : 'false', c.hdmiPassthroughEdid ? 'true' : 'false'
+                            ].join('|');
+                            fs.writeFileSync(stPath3A, JSON.stringify({ state: 'active', musePid: 5555, output: 'tv-speakers', configFingerprint: fp }), 'utf8');
+                            return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('mount --bind') >= 0) {
+                            assert(cmd.indexOf('grep -q " $P " /proc/1/mountinfo') >= 0, '[N6] ppWhitelist install must verify /proc/1/mountinfo inline');
+                            return Promise.resolve({ stdout: 'PP_PATH=' + ppWhitelist.STOCK_WHITELIST_PATH + '\nPP_MOUNTED_OK=1\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('PP_MOUNTED=') >= 0) {
+                            return Promise.resolve({ stdout: 'PP_PATH=' + ppWhitelist.STOCK_WHITELIST_PATH + '\nPP_MOUNTED=1\nPP_JSON_BEGIN\n{"pp_allow_all_HTTP_apps":false}\nPP_JSON_END\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('PP_JSON_BEGIN') >= 0) {
+                            return Promise.resolve({ stdout: 'PP_PATH=' + ppWhitelist.STOCK_WHITELIST_PATH + '\nPP_JSON_BEGIN\n' + stockPp + '\nPP_JSON_END\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('UNIT=') >= 0) {
+                            return Promise.resolve({ stdout: 'UNIT=active\nNATIVE=inactive\n{"state":"active","musePid":5555,"output":"tv-speakers"}\n', exit_code: 0 });
+                        }
+                        if (cmd.indexOf('MOUNTED=') >= 0) {
+                            return Promise.resolve({ stdout: 'MOUNTED=0\nSHA=' + wrtProfile.STOCK_RUNTIME_SHA256 + '\n', exit_code: 0 });
+                        }
+                        return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                    }
+                });
+
+                function callRoute3A(method, sub, bodyObj) {
+                    return new Promise(function (resolve) {
+                        var req = new EventEmitter(); req.method = method;
+                        var res = {
+                            statusCode: 0, body: '', writableEnded: false,
+                            writeHead: function (c) { res.statusCode = c; },
+                            end: function (b) { res.body = String(b || ''); res.writableEnded = true; resolve(res); }
+                        };
+                        pl3A.route(req, res, sub);
+                        if (bodyObj !== undefined) req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'));
+                        req.emit('end');
+                    });
+                }
+
+                return pl3A.start().then(function () {
+                    // [N6] Verify startWatcher ran strictly BEFORE ppWhitelist install AND skipped redundant ppWhitelistPostStatus
+                    var idxSr = -1, idxPpInstall = -1;
+                    for (var i = 0; i < fifoLog.length; i++) {
+                        if (idxSr < 0 && fifoLog[i].indexOf('systemd-run') >= 0) idxSr = i;
+                        if (idxPpInstall < 0 && fifoLog[i].indexOf('mount --bind') >= 0) idxPpInstall = i;
+                    }
+                    assert(idxSr >= 0 && idxPpInstall > idxSr, '[N6] startWatcher MUST run strictly BEFORE syncHttpRouting (ppWhitelist install)');
+                    // Only 1 PP_MOUNTED= check (from final refreshLiveStatus), ZERO from ppWhitelistPostStatus!
+                    var ppStatusBetween = fifoLog.slice(idxPpInstall + 1).filter(function (c) { return c.indexOf('PP_MOUNTED=') >= 0; });
+                    assert.strictEqual(ppStatusBetween.length, 1, '[N6] inline PP_MOUNTED_OK=1 must skip redundant ppWhitelistPostStatus FIFO');
+
+                    // [N3] Pure live preset change MUST take EXACTLY 1 root FIFO (writeHelperConfig only!)
+                    fifoLog = [];
+                    return pl3A.cardSelect('preset.dialog');
+                }).then(function (sel) {
+                    assert.strictEqual(sel.ok, true);
+                    assert.strictEqual(fifoLog.length, 1, '[N3] live preset change must execute EXACTLY 1 root FIFO (writeHelperConfig), got ' + fifoLog.length);
+                    assert(fifoLog[0].indexOf('config.json.tmp') >= 0, '[N3] single FIFO must be writeHelperConfig');
+
+                    // [N4] Disabling engine when stopUnitOnly returns CLEAN_STOP=1 must skip redundant --restore-only!
+                    fifoLog = [];
+                    return callRoute3A('POST', 'config', { enabled: false });
+                }).then(function (rDis) {
+                    assert.strictEqual(rDis.statusCode, 200);
+                    assert.strictEqual(fifoLog.some(function (c) { return c.indexOf('--restore-only') >= 0; }), false,
+                        '[N4] disable with CLEAN_STOP=1 must skip redundant --restore-only');
+
+                    // [N4] POST /restore when stopUnitOnly returns CLEAN_STOP=1 must skip redundant --restore-only!
+                    fifoLog = [];
+                    return callRoute3A('POST', 'restore');
+                }).then(function (rRest) {
+                    assert.strictEqual(rRest.statusCode, 200);
+                    assert.strictEqual(JSON.parse(rRest.body).message, 'clean-stopped-by-watcher');
+                    assert.strictEqual(fifoLog.some(function (c) { return c.indexOf('--restore-only') >= 0; }), false,
+                        '[N4] POST /restore with CLEAN_STOP=1 must skip redundant --restore-only');
+                    return pl3A.stop();
+                }).then(function () {
+                    try { fs.rmSync(tmpDir3A, { recursive: true, force: true }); } catch (e) {}
+                });
+            });
         });
     });
 

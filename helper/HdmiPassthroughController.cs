@@ -500,6 +500,25 @@ internal sealed class HdmiPassthroughController
     public bool NeedsRestore => _everActive || _edidHooked || _loopbackActive;
     public bool HasPendingFastWork => _everActive && _snapshot.State == "standby-wait" && _snapshot.Reason == "wake-settle";
 
+    // [CM2]: Exact deadline computation (replaces 4 Hz 250 ms spin during 10 s wake-settle & 5 s HPD/LP retry backoffs).
+    public int? GetNextWaitMs(DateTime nowUtc)
+    {
+        if (!_everActive) return null;
+        int? best = null;
+        void Consider(DateTime deadlineUtc)
+        {
+            int rem = Math.Max(50, (int)Math.Ceiling((deadlineUtc - nowUtc).TotalMilliseconds));
+            if (!best.HasValue || rem < best.Value) best = rem;
+        }
+        if (_awakeSinceUtc.HasValue && _snapshot.State == "standby-wait" && _snapshot.Reason == "wake-settle")
+            Consider(_awakeSinceUtc.Value.AddSeconds(WakeSettleSeconds));
+        if (_nextLpRetryUtc > nowUtc && _snapshot.State == "armed-idle" && !string.IsNullOrEmpty(_lastTransientLpErr))
+            Consider(_nextLpRetryUtc);
+        if (_nextHpdRetryUtc > nowUtc)
+            Consider(_nextHpdRetryUtc);
+        return best;
+    }
+
     private HdmiPassthroughSnapshot UpdateSnapshot(
         bool enabled,
         string state,
@@ -632,12 +651,16 @@ internal sealed class HdmiPassthroughController
                 failClosedReason: _failClosedReason);
         }
 
-        // 2. Read power state & HDMI input source (zero-fork libvconf)
+        // 2. Read power state (zero-fork libvconf); [CM2]: defer GetSourceType() until pmState==1 && (eARC or active loopback)!
         int? pmState = _sys.GetPmState();
-        int? srcType = _sys.GetSourceType();
-        int? activePort = (srcType.HasValue && srcType.Value >= 13 && srcType.Value <= 16)
-            ? (srcType.Value - 12) // 13..16 -> HDMI 1..4
-            : (int?)null;
+        int? activePort = null;
+        int? ReadActivePort()
+        {
+            int? srcType = _sys.GetSourceType();
+            return (srcType.HasValue && srcType.Value >= 13 && srcType.Value <= 16)
+                ? (srcType.Value - 12) // 13..16 -> HDMI 1..4
+                : (int?)null;
+        }
 
         // 3. Standby guard: NEVER touch HDMI MMIO registers (vab_lp) while pmState != 1!
         // Writing HMON/DMAC registers when sdp_dp_main is clock-gated risks a bus error / MICOM WDC reboot.
@@ -653,7 +676,7 @@ internal sealed class HdmiPassthroughController
                 reason: FormatStandbyReason(pmState),
                 loopbackActive: _loopbackActive,
                 edidHooked: _edidHooked,
-                activePort: activePort,
+                activePort: null,
                 pmState: pmState,
                 vermagic: _plan.Vermagic,
                 failClosedReason: "");
@@ -665,7 +688,10 @@ internal sealed class HdmiPassthroughController
         if (awakeSec < WakeSettleSeconds)
         {
             if (_loopbackActive)
+            {
+                activePort = ReadActivePort();
                 SetLoopback(false, activePort);
+            }
             return UpdateSnapshot(
                 enabled: true,
                 state: "standby-wait",
@@ -683,7 +709,10 @@ internal sealed class HdmiPassthroughController
         if (!isEarc)
         {
             if (_loopbackActive)
+            {
+                activePort = ReadActivePort();
                 SetLoopback(false, activePort);
+            }
             if (_edidHooked && !cfg.HdmiPassthroughEdid)
                 UninstallEdidHook(pmState: 1, activePort: null);
             return UpdateSnapshot(
@@ -697,6 +726,7 @@ internal sealed class HdmiPassthroughController
                 vermagic: _plan.Vermagic,
                 failClosedReason: "");
         }
+        activePort = ReadActivePort();
 
         // [H2]: Do not begin new blocking EDID/HPD/loopback activation once shutdown (SIGTERM) has been signaled.
         if (isStopping != null && isStopping())

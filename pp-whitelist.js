@@ -193,6 +193,7 @@ function buildInstallFromFileCommand(stagedInputPath, targetPath) {
         'nsenter -t 1 -m -- sh -c "cat > ' + STAGE_WHITELIST_PATH + '.tmp && chmod 0644 ' + STAGE_WHITELIST_PATH + '.tmp && (chsmack -a _ ' + STAGE_WHITELIST_PATH + '.tmp >/dev/null 2>&1 || true) && mv -f ' + STAGE_WHITELIST_PATH + '.tmp ' + STAGE_WHITELIST_PATH + '" < ' + qIn + '; ' +
         'rm -f ' + qIn + '; ' +
         'nsenter -t 1 -m -- mount --bind ' + STAGE_WHITELIST_PATH + ' "$P"; ' +
+        'grep -q " $P " /proc/1/mountinfo 2>/dev/null || exit 1; ' +
         'echo "PP_PATH=$P"; echo "PP_MOUNTED_OK=1"';
 }
 

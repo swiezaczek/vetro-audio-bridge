@@ -70,6 +70,7 @@ public static partial class TestRunner
         public int IoctlCalls;
         public int PersistCalls;
         public int CleanCalls;
+        public int SourceTypeCalls;
         public readonly HashSet<string> LoadedModules = new(StringComparer.Ordinal);
         public readonly List<string> Events = new();
         public readonly List<int> HpdRequestedPorts = new();
@@ -84,7 +85,7 @@ public static partial class TestRunner
             getPath = ""; putPath = ""; return false;
         }
         public int? GetPmState() => PmState;
-        public int? GetSourceType() => SourceType;
+        public int? GetSourceType() { SourceTypeCalls++; return SourceType; }
         public bool IsModuleLoaded(string modName) { IsModuleLoadedCalls++; return LoadedModules.Contains(modName); }
         public int FinitModule(string modName, byte[] koBytes, out int errno)
         {
@@ -538,6 +539,30 @@ public static partial class TestRunner
         sysRe.SourceType = 16;
         ctrlRe.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(26)); // pulses HDMI 4 again (#2)
         Assert(sysRe.HpdPulsedPorts.Count == 2 && sysRe.HpdPulsedPorts[1] == 3, "Re-enable after disable must reset _hpdRefreshedPorts");
+
+        // E9 [CM2]: Deadline-driven GetNextWaitMs & deferred GetSourceType() when pm!=1 / wake-settle / non-eARC
+        {
+            var sysCm2 = new MockHdmiSysOps { PmState = 4, SourceType = 16 };
+            var ctrlCm2 = new HdmiPassthroughController(sysCm2);
+            // Standby (pm=4): 0 GetSourceType calls & GetNextWaitMs == null
+            ctrlCm2.Update(cfgOn, earcOut, idleSinks, "idle", t0);
+            Assert(sysCm2.SourceTypeCalls == 0 && !ctrlCm2.GetNextWaitMs(t0).HasValue,
+                $"[CM2] Standby must skip GetSourceType (calls={sysCm2.SourceTypeCalls}) and return null wait");
+            // Wake-settle (pm=1, T+0s..T+9s): 0 GetSourceType calls & exact deadline wait (10000 ms -> 1000 ms)
+            sysCm2.PmState = 1;
+            ctrlCm2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(1));
+            int? w10 = ctrlCm2.GetNextWaitMs(t0.AddSeconds(1));
+            int? w1 = ctrlCm2.GetNextWaitMs(t0.AddSeconds(10));
+            Assert(sysCm2.SourceTypeCalls == 0 && w10 == 10000 && w1 == 1000,
+                $"[CM2] Wake-settle must skip GetSourceType (calls={sysCm2.SourceTypeCalls}) and return exact deadline ({w10}/{w1})");
+            // Non-eARC output (TV speakers after settle): still 0 GetSourceType calls & null wait!
+            ctrlCm2.Update(cfgOn, tvOut, idleSinks, "idle", t0.AddSeconds(12));
+            Assert(sysCm2.SourceTypeCalls == 0 && !ctrlCm2.GetNextWaitMs(t0.AddSeconds(12)).HasValue,
+                $"[CM2] Non-eARC output must skip GetSourceType (calls={sysCm2.SourceTypeCalls})");
+            // eARC output after settle -> now reads GetSourceType once
+            ctrlCm2.Update(cfgOn, earcOut, idleSinks, "idle", t0.AddSeconds(13));
+            Assert(sysCm2.SourceTypeCalls == 1, $"[CM2] Settled eARC must read GetSourceType once, got {sysCm2.SourceTypeCalls}");
+        }
 
         // F. Multi-SoC HdmiKernelDiscovery verification (PontusM, RheaL, RheaM + fail-closed mismatches)
         RunMultiSocDiscoveryTests(Assert);

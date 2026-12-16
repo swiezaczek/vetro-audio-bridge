@@ -305,11 +305,17 @@ module.exports = function (ctx) {
                 return lastHttpStatus;
             }
             if (!transformed.originalAllowHttp) {
-                return execChecked(ppWhitelist.buildStatusCommand(targetPath), 4000, 'ppWhitelistStockStatus').then(function (r) {
-                    lastHttpStatus = ppWhitelist.parseStatusOutput(r && r.stdout);
-                    log('http routing already false in stock (' + targetPath + '): mounted=' + lastHttpStatus.mounted);
-                    return lastHttpStatus;
-                });
+                // buildReadStockCommand already unmounted any prior bind-mount and read stock JSON
+                lastHttpStatus = {
+                    available: true,
+                    path: targetPath,
+                    mounted: false,
+                    isStock: true,
+                    ppAllowAllHttpApps: false,
+                    reason: 'ok'
+                };
+                log('http routing already false in stock (' + targetPath + '): mounted=false');
+                return lastHttpStatus;
             }
             var stageInput = writeStageTemp('.vab-pp-in-', '.ini', transformed.source);
             return execChecked(ppWhitelist.buildInstallFromFileCommand(stageInput, targetPath), 10000, 'ppWhitelistInstall').then(function (res) {
@@ -318,16 +324,32 @@ module.exports = function (ctx) {
             }, function (err) {
                 try { if (fs.existsSync(stageInput)) fs.unlinkSync(stageInput); } catch (e) {}
                 throw err;
-            }).then(function () {
-                return execChecked(ppWhitelist.buildStatusCommand(targetPath), 4000, 'ppWhitelistPostStatus');
-            }).then(function (r) {
-                var st = ppWhitelist.parseStatusOutput(r && r.stdout);
-                if (!st.mounted || st.ppAllowAllHttpApps !== false) {
-                    throw new Error('ppWhitelist mount verification failed (mounted=' + st.mounted + ' allowHttp=' + st.ppAllowAllHttpApps + ')');
+            }).then(function (installRes) {
+                // [N6]: buildInstallFromFileCommand verifies /proc/1/mountinfo inline and emits PP_MOUNTED_OK=1.
+                // Skip redundant ppWhitelistPostStatus FIFO when inline verification succeeded.
+                var out = String((installRes && installRes.stdout) || '');
+                if (/PP_MOUNTED_OK=1/.test(out)) {
+                    var mountedPath = ppWhitelist.extractMarkedPath(out) || targetPath;
+                    lastHttpStatus = {
+                        available: true,
+                        path: mountedPath,
+                        mounted: true,
+                        isStock: false,
+                        ppAllowAllHttpApps: false,
+                        reason: 'ok'
+                    };
+                    log('http routing on (' + mountedPath + '): mounted=true allowHttp=false');
+                    return lastHttpStatus;
                 }
-                lastHttpStatus = st;
-                log('http routing on (' + (st.path || targetPath) + '): mounted=' + lastHttpStatus.mounted + ' allowHttp=' + lastHttpStatus.ppAllowAllHttpApps);
-                return lastHttpStatus;
+                return execChecked(ppWhitelist.buildStatusCommand(targetPath), 4000, 'ppWhitelistPostStatus').then(function (r) {
+                    var st = ppWhitelist.parseStatusOutput(r && r.stdout);
+                    if (!st.mounted || st.ppAllowAllHttpApps !== false) {
+                        throw new Error('ppWhitelist mount verification failed (mounted=' + st.mounted + ' allowHttp=' + st.ppAllowAllHttpApps + ')');
+                    }
+                    lastHttpStatus = st;
+                    log('http routing on (' + (st.path || targetPath) + '): mounted=' + lastHttpStatus.mounted + ' allowHttp=' + lastHttpStatus.ppAllowAllHttpApps);
+                    return lastHttpStatus;
+                });
             });
         }).catch(rollbackHttp);
     }
@@ -510,23 +532,67 @@ module.exports = function (ctx) {
         });
     }
 
+    // [N4]: Shared stopUnitOnly -> optional unmount steps -> skip redundant restoreNow when clean-stopped (or cold-boot not-loaded).
+    function stopAndRestoreIfNeeded(opts) {
+        opts = opts || {};
+        var clean = false;
+        var notLoaded = false;
+        return helper.stopUnitOnly().then(function (sr) {
+            clean = Boolean(sr && sr.cleanStopped);
+            notLoaded = Boolean(sr && sr.unitState === 'inactive' && sr.loadState === 'not-found');
+            return sr;
+        }, function () { return null; }).then(function () {
+            return opts.between ? opts.between() : null;
+        }).then(function () {
+            if (clean) {
+                log((opts.tag || 'stop') + ': watcher clean-stopped — skipping redundant restoreNow');
+                return opts.attachVerify
+                    ? { ok: true, message: 'clean-stopped-by-watcher', verify: tryReadLastVerify() }
+                    : { ok: true, message: 'clean-stopped-by-watcher' };
+            }
+            if (opts.skipIfNotLoaded && notLoaded && !fs.existsSync(helperLib.DLL_PATH)) {
+                log((opts.tag || 'stop') + ': unit not loaded & no staged DLL — skipping restoreNow');
+                return { ok: true, message: 'already-stopped-not-loaded' };
+            }
+            return opts.swallowRestoreErr ? helper.restoreNow().catch(function () {}) : helper.restoreNow();
+        });
+    }
+
     function applyConfigChange(patch) {
         return serial(function () {
             var prev = getConfig();
             var next = saveConfig(patch);
-            invalidateStatusCache();
             lastError = null;
             var watcherRestarted = false;
+            var prevWantHttp = Boolean(prev.enabled && prev.routeHttpToMuse);
+            var nextWantHttp = Boolean(next.enabled && next.routeHttpToMuse);
+            var httpKnownUnavailable = lastHttpStatus.available === false;
+            var needsHttpMount = nextWantHttp && !httpKnownUnavailable && !lastHttpStatus.mounted && lastHttpStatus.ppAllowAllHttpApps !== false;
+            var httpChangeNeeded = prevWantHttp !== nextWantHttp || needsHttpMount || (!nextWantHttp && lastHttpStatus.mounted);
+            var wrtChangeNeeded = prev.wrtDeviceProfile !== next.wrtDeviceProfile;
+            // [N3]: Fast path for pure live DSP/preset changes when watcher is already active and no mount toggles changed.
+            // Cuts 5 root FIFOs down to 1 (writeHelperConfig) + 0-FIFO RAM disk status.json fingerprint sync.
+            var isFastDspPath = Boolean(
+                running && prev.enabled && next.enabled &&
+                lastHelperStatus.unitState === 'active' &&
+                !httpChangeNeeded && !wrtChangeNeeded
+            );
+            if (!isFastDspPath) {
+                invalidateStatusCache();
+            }
             var p = runNightVolumeGuardIfNeeded(prev, next).then(function () {
                 if (!next.enabled) {
-                    // Keep 0 MB idle RAM when disabled and guarantee stock restoration without race
-                    return helper.stopUnitOnly().catch(function () {}).then(function () {
-                        return syncHttpRouting(false).catch(function (hErr) {
-                            log('http routing unmount error: ' + (hErr && hErr.message || hErr));
-                        });
-                    }).then(function () {
-                        return helper.restoreNow();
+                    return stopAndRestoreIfNeeded({
+                        tag: 'disable',
+                        between: function () {
+                            return syncHttpRouting(false).catch(function (hErr) {
+                                log('http routing unmount error: ' + (hErr && hErr.message || hErr));
+                            });
+                        }
                     });
+                }
+                if (isFastDspPath) {
+                    return helper.writeHelperConfig(next);
                 }
                 return helper.readStatus().catch(function () {
                     return { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: null };
@@ -538,11 +604,7 @@ module.exports = function (ctx) {
                     }
                     return helper.writeHelperConfig(next);
                 }).then(function () {
-                    var prevWantHttp = Boolean(prev.enabled && prev.routeHttpToMuse);
-                    var nextWantHttp = Boolean(next.enabled && next.routeHttpToMuse);
-                    var httpKnownUnavailable = lastHttpStatus.available === false;
-                    var needsHttpMount = nextWantHttp && !httpKnownUnavailable && !lastHttpStatus.mounted && lastHttpStatus.ppAllowAllHttpApps !== false;
-                    if (prevWantHttp !== nextWantHttp || watcherRestarted || needsHttpMount || (!nextWantHttp && lastHttpStatus.mounted)) {
+                    if (httpChangeNeeded || watcherRestarted) {
                         return syncHttpRouting(nextWantHttp).catch(function (hErr) {
                             if (nextWantHttp) {
                                 saveConfig({ routeHttpToMuse: false });
@@ -553,7 +615,7 @@ module.exports = function (ctx) {
                     return null;
                 });
             });
-            if (prev.wrtDeviceProfile !== next.wrtDeviceProfile) {
+            if (wrtChangeNeeded) {
                 p = p.then(function () {
                     return syncWrtProfile(next.wrtDeviceProfile).catch(function (wErr) {
                         if (next.wrtDeviceProfile) {
@@ -566,7 +628,6 @@ module.exports = function (ctx) {
             return p.then(function () {
                 log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' nightStyle=' + next.nightStyle + ' nightVolGuard=' + next.nightVolumeGuard + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' hdmiPt=' + next.hdmiPassthrough + ' hdmiEdid=' + next.hdmiPassthroughEdid + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
                 var expectedFp = expectedHelperFingerprint(next);
-                invalidateStatusCache();
                 function waitHelperSync(live, left) {
                     if (!next.enabled || !running || typeof ctx.execute !== 'function' || left <= 0) {
                         return live;
@@ -594,6 +655,28 @@ module.exports = function (ctx) {
                         return waitHelperSync(live, left - 1);
                     });
                 }
+                if (isFastDspPath) {
+                    // [N3]: Reuse cached mount state (httpRouting/wrt unchanged); read disk status.json and wait for fingerprint sync.
+                    var diskNow = tryReadDiskHelper();
+                    if (diskNow) {
+                        lastHelperStatus = {
+                            unitState: lastHelperStatus.unitState,
+                            nativeAudioState: lastHelperStatus.nativeAudioState || 'inactive',
+                            nativeAudioConflict: Boolean(lastHelperStatus.nativeAudioConflict),
+                            helper: diskNow
+                        };
+                    }
+                    return Promise.resolve(waitHelperSync(buildLivePayload(), 12)).then(function (syncedLive) {
+                        if (syncedLive && syncedLive.helper && typeof syncedLive.helper.configFingerprint === 'string' &&
+                            syncedLive.helper.configFingerprint !== expectedFp) {
+                            // Watcher may have died silently during fast path — fall back to full status refresh once.
+                            invalidateStatusCache();
+                            return refreshLiveStatus(true);
+                        }
+                        return syncedLive;
+                    });
+                }
+                invalidateStatusCache();
                 return refreshLiveStatus(true).then(function (live) {
                     return waitHelperSync(live, 12);
                 });
@@ -609,14 +692,16 @@ module.exports = function (ctx) {
         var cfg = getConfig();
         var p;
         if (cfg.enabled) {
+            // [N6]: ALWAYS keep startWatcher BEFORE syncHttpRouting (ExecStopPost safety net must arm first).
             p = helper.startWatcher(cfg, { parentGraceSec: PARENT_GRACE_SEC, ppWhitelistPath: lastHttpStatus.path || '' }).then(function () {
                 return syncHttpRouting(Boolean(cfg.routeHttpToMuse));
             });
         } else {
-            p = helper.stopUnitOnly().catch(function () {}).then(function () {
-                return syncHttpRouting(false).catch(function () {});
-            }).then(function () {
-                return helper.restoreNow().catch(function () {});
+            p = stopAndRestoreIfNeeded({
+                tag: 'bootRuntime(disabled)',
+                skipIfNotLoaded: true,
+                swallowRestoreErr: true,
+                between: function () { return syncHttpRouting(false).catch(function () {}); }
             });
         }
         return p.then(function () {
@@ -679,8 +764,9 @@ module.exports = function (ctx) {
                     if (cfg.enabled) {
                         step = step.then(function () { return helper.startWatcher(cfg, { parentGraceSec: PARENT_GRACE_SEC, ppWhitelistPath: httpSt.path || '' }); });
                     } else {
-                        step = step.then(function () { return helper.stopUnitOnly().catch(function () {}); })
-                            .then(function () { return helper.restoreNow().catch(function () {}); });
+                        step = step.then(function () {
+                            return stopAndRestoreIfNeeded({ tag: 'onAgent(disabled)', swallowRestoreErr: true });
+                        });
                     }
                 }
                 if (needsHttp || (needsWatcher && cfg.enabled)) {
@@ -1073,17 +1159,19 @@ module.exports = function (ctx) {
                 var nextRestoreCfg = saveConfig({ enabled: false, wrtDeviceProfile: false, hdmiPassthrough: false });
                 // Step down TV Master Volume FIRST if exiting Night Deep, then stop watcher BEFORE --restore-only!
                 return runNightVolumeGuardIfNeeded(prevRestoreCfg, nextRestoreCfg).then(function () {
-                    return helper.stopUnitOnly().catch(function () {});
-                }).then(function () {
-                    return syncWrtProfile(false).catch(function () {});
-                }).then(function () {
-                    return syncHttpRouting(false).catch(function () {});
-                }).then(function () {
-                    if (typeof ctx.execute === 'function') {
-                        return ctx.execute(diagnostics.buildCleanupCommand(), 2000).catch(function () {});
-                    }
-                }).then(function () {
-                    return helper.restoreNow();
+                    return stopAndRestoreIfNeeded({
+                        tag: 'POST /restore',
+                        attachVerify: true,
+                        between: function () {
+                            return syncWrtProfile(false).catch(function () {}).then(function () {
+                                return syncHttpRouting(false).catch(function () {});
+                            }).then(function () {
+                                if (typeof ctx.execute === 'function') {
+                                    return ctx.execute(diagnostics.buildCleanupCommand(), 2000).catch(function () {});
+                                }
+                            });
+                        }
+                    });
                 }).then(function (rr) {
                     lastHelperStatus = {
                         unitState: 'inactive',

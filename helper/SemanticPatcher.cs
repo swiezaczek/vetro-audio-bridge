@@ -150,21 +150,9 @@ public static class SemanticPatcher
                 return _cachedPlan;
         }
 
-        string mmfSha = MusePatcher.Sha256File(mmfPath);
-        string ffSha = MusePatcher.Sha256File(ffPath);
-        string mmpcmSha = MusePatcher.Sha256File(mmpcmPath);
-        string key = $"{mmfPath}|{mmfSha}|{ffPath}|{ffSha}|{mmpcmPath}|{mmpcmSha}";
-
-        lock (_cacheLock)
-        {
-            if (_cachedPlan != null && _cachedKey == key)
-            {
-                _cachedStatKey = statKey;
-                return _cachedPlan;
-            }
-        }
-
-        var plan = DiscoverFromFiles(mmfPath, ffPath, mmpcmPath, mmfSha, ffSha, mmpcmSha);
+        // [D5]: Single-read sequential discovery — skip separate Sha256File pre-pass (eliminates 2x VDFS read + 3x simultaneous LOH).
+        var plan = DiscoverFromFiles(mmfPath, ffPath, mmpcmPath);
+        string key = $"{mmfPath}|{plan.MmfSha256}|{ffPath}|{plan.FfSha256}|{mmpcmPath}|{plan.MmpcmSha256}";
         lock (_cacheLock)
         {
             _cachedStatKey = statKey;
@@ -201,20 +189,92 @@ public static class SemanticPatcher
 
         try
         {
-            byte[] mmfBytes = File.ReadAllBytes(mmfPath);
+            // [D5]: Read, hash, parse, and drop each .so sequentially so only 1 LOH buffer lives at a time.
+            var plan = CreateBasePlan(mmfPath, ffPath, mmpcmPath);
+
             byte[] ffBytes = File.ReadAllBytes(ffPath);
-            byte[] mmpcmBytes = File.ReadAllBytes(mmpcmPath);
-
-            string mmfSha = precomputedMmfSha ?? Compat.Sha256HexLower(mmfBytes);
             string ffSha = precomputedFfSha ?? Compat.Sha256HexLower(ffBytes);
-            string mmpcmSha = precomputedMmpcmSha ?? Compat.Sha256HexLower(mmpcmBytes);
+            var ffElf = Elf32ArmImage.TryParse(ffBytes, out string ffErr);
+            if (ffElf == null) return Fail($"ff-elf:{ffErr}");
+            plan.FfSha256 = ffSha;
+            plan.FfSegments = ffElf.LoadSegments;
+            var ffRes = DiscoverFfmpeg(ffElf);
+            ffElf = null; ffBytes = null!;
+            if (!ffRes.Ok) return Fail(ffRes.Error);
 
-            return DiscoverFromBuffers(mmfPath, mmfBytes, mmfSha, ffPath, ffBytes, ffSha, mmpcmPath, mmpcmBytes, mmpcmSha);
+            byte[] mmfBytes = File.ReadAllBytes(mmfPath);
+            string mmfSha = precomputedMmfSha ?? Compat.Sha256HexLower(mmfBytes);
+            var mmfElf = Elf32ArmImage.TryParse(mmfBytes, out string mmfErr);
+            if (mmfElf == null) return Fail($"mmf-elf:{mmfErr}");
+            plan.MmfSha256 = mmfSha;
+            plan.MmfSegments = mmfElf.LoadSegments;
+            var mmfRes = DiscoverMmfPlayer(mmfElf, plan);
+            mmfElf = null; mmfBytes = null!;
+            if (!mmfRes.Ok) return Fail(mmfRes.Error);
+
+            byte[] mmpcmBytes = File.ReadAllBytes(mmpcmPath);
+            string mmpcmSha = precomputedMmpcmSha ?? Compat.Sha256HexLower(mmpcmBytes);
+            var mmpcmElf = Elf32ArmImage.TryParse(mmpcmBytes, out string mpErr);
+            if (mmpcmElf == null) return Fail($"mmpcm-elf:{mpErr}");
+            plan.MmpcmSha256 = mmpcmSha;
+            plan.MmpcmSegments = mmpcmElf.LoadSegments;
+            var mpRes = DiscoverMmpcmSink(mmpcmElf, plan);
+            mmpcmElf = null; mmpcmBytes = null!;
+            if (!mpRes.Ok) return Fail(mpRes.Error);
+
+            return FinalizePlan(plan, ffRes.Patches, mmfRes.Patches, mpRes.Patches);
         }
         catch (Exception ex)
         {
             return Fail($"io:{ex.GetType().Name}:{ex.Message}");
         }
+    }
+
+    private static ResolvedFirmwarePlan CreateBasePlan(string mmfPath, string ffPath, string mmpcmPath)
+        => new ResolvedFirmwarePlan
+        {
+            MmfPath = mmfPath,
+            FfPath = ffPath,
+            MmpcmPath = mmpcmPath,
+            CodeIni = (byte[])Trampoline.CodeIni.Clone(),
+            CodeTrackCap = (byte[])Trampoline.CodeTrackCap.Clone(),
+            CodeTrackInfoCap = (byte[])Trampoline.CodeTrackInfoCap.Clone(),
+            CodeSetArgDup = (byte[])Trampoline.CodeSetArgDup.Clone(),
+            Code3BHelper = (byte[])Trampoline.Code3BHelper.Clone(),
+            AttachProbe = (byte[])Trampoline.AttachProbe.Clone(),
+            CodeProbe = (byte[])Trampoline.CodeProbe.Clone(),
+        };
+
+    private static ResolvedFirmwarePlan FinalizePlan(
+        ResolvedFirmwarePlan plan,
+        List<PatchDef> ffPatches,
+        List<PatchDef> mmfPatches,
+        List<PatchDef> mpPatches)
+    {
+        bool isS90C = string.Equals(plan.MmfSha256, Trampoline.EXPECTED_MMF_FILE_SHA256, StringComparison.OrdinalIgnoreCase) &&
+                      string.Equals(plan.FfSha256, Trampoline.EXPECTED_FF_FILE_SHA256, StringComparison.OrdinalIgnoreCase) &&
+                      string.Equals(plan.MmpcmSha256, Trampoline.EXPECTED_MMPCM_FILE_SHA256, StringComparison.OrdinalIgnoreCase);
+        bool isS95H = string.Equals(plan.MmfSha256, S95H_MMF_FILE_SHA256, StringComparison.OrdinalIgnoreCase) &&
+                      string.Equals(plan.FfSha256, S95H_FF_FILE_SHA256, StringComparison.OrdinalIgnoreCase) &&
+                      string.Equals(plan.MmpcmSha256, S95H_MMPCM_FILE_SHA256, StringComparison.OrdinalIgnoreCase);
+        if (isS90C) { plan.FirmwareId = "s90c-tizen9"; plan.DiscoveryMode = "verified-baseline"; }
+        else if (isS95H) { plan.FirmwareId = "s95h-tizen9"; plan.DiscoveryMode = "verified-baseline"; }
+        else
+        {
+            string shortHash = plan.MmfSha256.Length >= 8 ? plan.MmfSha256.Substring(0, 8) : plan.MmfSha256;
+            plan.FirmwareId = $"semantic-{shortHash}";
+            plan.DiscoveryMode = "semantic-dynamic";
+        }
+        plan.CorePatches.AddRange(ffPatches);
+        plan.CorePatches.AddRange(mmfPatches);
+        plan.MmpcmPatches.AddRange(mpPatches);
+        foreach (var p in plan.AllPatches)
+        {
+            if (p.Expected.Length == 0 || p.Expected.Length != p.Replacement.Length)
+                return Fail($"patch-length-mismatch:{p.Label}:{p.Expected.Length}!={p.Replacement.Length}");
+        }
+        plan.Ok = true;
+        return plan;
     }
 
     public static ResolvedFirmwarePlan DiscoverFromBuffers(
@@ -239,79 +299,23 @@ public static class SemanticPatcher
     {
         var mmfElf = Elf32ArmImage.TryParse(mmfBytes, out string mmfErr);
         if (mmfElf == null) return Fail($"mmf-elf:{mmfErr}");
-
         var ffElf = Elf32ArmImage.TryParse(ffBytes, out string ffErr);
         if (ffElf == null) return Fail($"ff-elf:{ffErr}");
-
         var mmpcmElf = Elf32ArmImage.TryParse(mmpcmBytes, out string mpErr);
         if (mmpcmElf == null) return Fail($"mmpcm-elf:{mpErr}");
 
-        var plan = new ResolvedFirmwarePlan
-        {
-            MmfPath = mmfPath,
-            FfPath = ffPath,
-            MmpcmPath = mmpcmPath,
-            MmfSha256 = mmfSha,
-            FfSha256 = ffSha,
-            MmpcmSha256 = mmpcmSha,
-            MmfSegments = mmfElf.LoadSegments,
-            FfSegments = ffElf.LoadSegments,
-            MmpcmSegments = mmpcmElf.LoadSegments,
-            CodeIni = (byte[])Trampoline.CodeIni.Clone(),
-            CodeTrackCap = (byte[])Trampoline.CodeTrackCap.Clone(),
-            CodeTrackInfoCap = (byte[])Trampoline.CodeTrackInfoCap.Clone(),
-            CodeSetArgDup = (byte[])Trampoline.CodeSetArgDup.Clone(),
-            Code3BHelper = (byte[])Trampoline.Code3BHelper.Clone(),
-            AttachProbe = (byte[])Trampoline.AttachProbe.Clone(),
-            CodeProbe = (byte[])Trampoline.CodeProbe.Clone(),
-        };
+        var plan = CreateBasePlan(mmfPath, ffPath, mmpcmPath);
+        plan.MmfSha256 = mmfSha; plan.FfSha256 = ffSha; plan.MmpcmSha256 = mmpcmSha;
+        plan.MmfSegments = mmfElf.LoadSegments; plan.FfSegments = ffElf.LoadSegments; plan.MmpcmSegments = mmpcmElf.LoadSegments;
 
-        bool isS90C = string.Equals(mmfSha, Trampoline.EXPECTED_MMF_FILE_SHA256, StringComparison.OrdinalIgnoreCase) &&
-                      string.Equals(ffSha, Trampoline.EXPECTED_FF_FILE_SHA256, StringComparison.OrdinalIgnoreCase) &&
-                      string.Equals(mmpcmSha, Trampoline.EXPECTED_MMPCM_FILE_SHA256, StringComparison.OrdinalIgnoreCase);
-        bool isS95H = string.Equals(mmfSha, S95H_MMF_FILE_SHA256, StringComparison.OrdinalIgnoreCase) &&
-                      string.Equals(ffSha, S95H_FF_FILE_SHA256, StringComparison.OrdinalIgnoreCase) &&
-                      string.Equals(mmpcmSha, S95H_MMPCM_FILE_SHA256, StringComparison.OrdinalIgnoreCase);
-        if (isS90C)
-        {
-            plan.FirmwareId = "s90c-tizen9";
-            plan.DiscoveryMode = "verified-baseline";
-        }
-        else if (isS95H)
-        {
-            plan.FirmwareId = "s95h-tizen9";
-            plan.DiscoveryMode = "verified-baseline";
-        }
-        else
-        {
-            string shortHash = mmfSha.Length >= 8 ? mmfSha.Substring(0, 8) : mmfSha;
-            plan.FirmwareId = $"semantic-{shortHash}";
-            plan.DiscoveryMode = "semantic-dynamic";
-        }
-
-        // 1. Discover libgstffmpeg.so (3 mandatory sites)
         var ffRes = DiscoverFfmpeg(ffElf);
         if (!ffRes.Ok) return Fail(ffRes.Error);
-
-        // 2. Discover libmmfplayer.so.0.0.0 (core + optional sites + single-page cave + .bss swCh cell)
         var mmfRes = DiscoverMmfPlayer(mmfElf, plan);
         if (!mmfRes.Ok) return Fail(mmfRes.Error);
-
-        // 3. Discover libgstmmpcmsink.so (6 S24LE alignment sites + all max_lateness sites + 76 B MmpcmCave)
         var mpRes = DiscoverMmpcmSink(mmpcmElf, plan);
         if (!mpRes.Ok) return Fail(mpRes.Error);
 
-        // Combine core patches in deterministic apply order (ff -> mmf core -> mmf q2 -> mmf hooks with track_info_cap before track_cap)
-        plan.CorePatches.AddRange(ffRes.Patches);
-        plan.CorePatches.AddRange(mmfRes.Patches);
-        plan.MmpcmPatches.AddRange(mpRes.Patches);
-        foreach (var p in plan.AllPatches)
-        {
-            if (p.Expected.Length == 0 || p.Expected.Length != p.Replacement.Length)
-                return Fail($"patch-length-mismatch:{p.Label}:{p.Expected.Length}!={p.Replacement.Length}");
-        }
-        plan.Ok = true;
-        return plan;
+        return FinalizePlan(plan, ffRes.Patches, mmfRes.Patches, mpRes.Patches);
     }
 
     private static ResolvedFirmwarePlan Fail(string reason) => new()
@@ -1952,18 +1956,18 @@ public static class SemanticPatcher
                 err = "missing-dynsym"; return null;
             }
 
-            // Parse exported symbols
+            // [D5]: Only materialize strings for exported functions & .rel.plt stubs (avoid string[symCount] for all undefined .dynsym).
             uint symCount = dynsymSz / dynsymEnt;
-            var symNames = new string[symCount];
             for (uint i = 0; i < symCount; i++)
             {
                 int o = (int)(dynsymOff + i * dynsymEnt);
-                uint stName = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o, 4));
-                uint stValue = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 4, 4));
                 ushort stShndx = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(o + 14, 2));
-                string name = ReadCString(data, dynstrOff + stName, dynstrOff + dynstrSz) ?? "";
-                symNames[i] = name;
-                if (!string.IsNullOrEmpty(name) && stShndx != 0 && stValue != 0 && !img.ExportedFuncs.ContainsKey(name))
+                if (stShndx == 0) continue;
+                uint stValue = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 4, 4));
+                if (stValue == 0) continue;
+                uint stName = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o, 4));
+                string? name = ReadCString(data, dynstrOff + stName, dynstrOff + dynstrSz);
+                if (!string.IsNullOrEmpty(name) && !img.ExportedFuncs.ContainsKey(name))
                     img.ExportedFuncs[name] = stValue & ~1u;
             }
 
@@ -2002,7 +2006,9 @@ public static class SemanticPatcher
                     uint symIdx = rInfo >> 8;
                     if (symIdx < symCount && gotToPltVa.TryGetValue(rOffset, out uint stubVa))
                     {
-                        string name = symNames[symIdx];
+                        int symOff = (int)(dynsymOff + symIdx * dynsymEnt);
+                        uint stName = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(symOff, 4));
+                        string? name = ReadCString(data, dynstrOff + stName, dynstrOff + dynstrSz);
                         if (!string.IsNullOrEmpty(name) && !img.PltByName.ContainsKey(name))
                             img.PltByName[name] = stubVa;
                     }
