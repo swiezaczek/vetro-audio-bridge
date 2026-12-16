@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.5.2-beta identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.5.3-beta identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.5.2-beta');
+            assert.strictEqual(m.version, '1.5.3-beta');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
             assert(ui.renderPage().indexOf('v' + m.version) >= 0, 'ui.js default fallback version must match manifest.json');
@@ -144,7 +144,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.5.2-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.5.3-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
             assert(pack.PLUGIN_FILES.indexOf('scripts/verify_hdmi_dump.py') < 0, 'verify_hdmi_dump.py must stay excluded from .vplugin');
@@ -2343,7 +2343,7 @@ function runAll() {
                     assert(Array.isArray(body.logs) && body.logs.some(function (l) { return l.indexOf('last stock verify (watcher-stop') >= 0 && l.indexOf('allRxpStock=true') >= 0; }), 'start() must log previous stock verify receipt in Recent Events');
 
                     // 4. UI renders Last Stock Verify chip from d.lastVerify
-                    var htmlV = ui.renderPage('1.5.2-beta');
+                    var htmlV = ui.renderPage('1.5.3-beta');
                     assert(htmlV.indexOf('id="stVerify"') >= 0, 'UI must contain stVerify row');
                     var scriptMatchV = htmlV.match(/<script>([\s\S]*?)<\/script>/);
                     var elsV = {};
@@ -2401,7 +2401,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             for (var pi = 0; pi < pack.PLUGIN_FILES.length; pi++) {
                 assert.strictEqual(pack.PLUGIN_FILES[pi].indexOf('helper-tests'), -1, 'pack must never include helper-tests');
             }
-            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.2-beta.vplugin');
+            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.3-beta.vplugin');
             var bundleRaw = fs.readFileSync(bundlePath, 'utf8');
             var bundleObj = JSON.parse(bundleRaw);
             var bundledNames = Object.keys(bundleObj.files);
@@ -2418,7 +2418,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             // Verify compacted ui.js renders identical HTML as source ui.js
             var uiMod = { exports: {} };
             vm.runInNewContext('(function(module, exports, require){' + bundleObj.files['ui.js'] + '})', { Buffer: Buffer })(uiMod, uiMod.exports, require);
-            assert.strictEqual(uiMod.exports.renderPage('1.5.2-beta'), ui.renderPage('1.5.2-beta'), 'compacted ui.js must render byte-identical HTML');
+            assert.strictEqual(uiMod.exports.renderPage('1.5.3-beta'), ui.renderPage('1.5.3-beta'), 'compacted ui.js must render byte-identical HTML');
 
             // compactJsForBundle edge cases: strings with // and /* */, regex literals with \/ and /*, division, return /re/,
             // regex after if (...), dot-property keyword division (obj.in / 2), multiline string preservation, block comment newlines
@@ -3319,7 +3319,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 return plugin.stop();
             }).then(function () {
                 // 4. UI mock DOM check for cfgNightStyle & cfgNightVolGuard
-                var htmlN = ui.renderPage('1.5.2-beta');
+                var htmlN = ui.renderPage('1.5.3-beta');
                 assert(htmlN.indexOf('id="cfgNightStyle"') >= 0, 'UI must contain cfgNightStyle select');
                 assert(htmlN.indexOf('value="spatial"') >= 0, 'UI must contain Night Spatial option');
                 assert(htmlN.indexOf('id="cfgNightVolGuard"') >= 0, 'UI must contain cfgNightVolGuard checkbox');
@@ -3338,7 +3338,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 }
                 var postedN = [];
                 var statusObjN = {
-                    version: '1.5.2-beta',
+                    version: '1.5.3-beta',
                     running: true,
                     unitState: 'active',
                     config: configLib.normalize({ soundMode: 'night', nightStyle: 'gentle', nightVolumeGuard: true, dialogBoostDb: 5 }),
@@ -3588,7 +3588,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             });
 
             // ui.js mock-DOM checks for #rowSymphony across tv-speakers, symphony, wifi-symphony, optical-symphony+PT
-            var htmlQ = ui.renderPage('1.5.2-beta');
+            var htmlQ = ui.renderPage('1.5.3-beta');
             assert(htmlQ.indexOf('id="rowSymphony"') >= 0 && htmlQ.indexOf('id="stSymphony"') >= 0, 'UI must contain #rowSymphony and #stSymphony');
             assert(htmlQ.indexOf('eARC / Q-Symphony / External DSP') >= 0, 'UI must clarify eARC / Q-Symphony / External DSP label');
             var scriptMatchQ = htmlQ.match(/<script>([\s\S]*?)<\/script>/);
@@ -3772,7 +3772,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 assert(cfgCmd.length > 0, 'writeHelperConfig command missing');
 
                 // 4. UI rendering: Experimental section, status chips, sub-option disabled when main toggle OFF
-                var html = ui.renderPage('1.5.2-beta');
+                var html = ui.renderPage('1.5.3-beta');
                 assert(html.indexOf('id="cfgHdmiPassthrough"') >= 0, 'UI must contain cfgHdmiPassthrough toggle');
                 assert(html.indexOf('id="cfgHdmiPassthroughEdid"') >= 0, 'UI must contain cfgHdmiPassthroughEdid sub-option');
                 assert(html.indexOf('id="stHdmiPt"') >= 0 && html.indexOf('id="stHdmiPtDetail"') >= 0, 'UI must contain HDMI passthrough status chips');
@@ -3786,7 +3786,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                     return els[id];
                 }
                 var mockStatus = {
-                    version: '1.5.2-beta',
+                    version: '1.5.3-beta',
                     running: true,
                     config: configLib.normalize({ hdmiPassthrough: true, hdmiPassthroughEdid: true }),
                     unitState: 'active',
