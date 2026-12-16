@@ -2,6 +2,21 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.4-beta] - 2026-12-16
+
+### Added
+- **Standalone `HDMI-IN Only` Mode (Decoupled `HdmiPassthrough` from `Enabled`)**:
+  - Decoupled external HDMI-IN → eARC passthrough (`hdmiPassthrough`) from the internal-app Layer-0A switch (`enabled`) across the entire stack (`HdmiPassthroughController.cs`, `Program.cs`, `config.js`, `index.js`, `ui.js`).
+  - Users with external HDMI players (e.g., Nvidia Shield, Apple TV, Blu-ray players, consoles) can now run standalone HDMI-IN DTS / DTS-HD MA / DTS:X / TrueHD passthrough (`enabled=false, hdmiPassthrough=true`) without patching `muse-server`, activating TV DSP Guard, or mounting `pp-whitelist` (`state: "hdmi-only"`, `allRxpStock: true` verified live on S90C).
+  - Switching `enabled` live (`true ↔ false`) while `hdmiPassthrough=true` updates config in-place without restarting the watcher or disrupting active `vab_edid` / loopback state; disabling both switches cleanly stops the watcher and performs a 1:1 stock rollback (`CrossShardLock`, `RestoreFromDiskStateIfNeeded`, fail-closed defaults preserved).
+  - Updated Web UI and Vetro Control Center card (`HDMI-IN Only`) to clearly separate **Enable Layer 0A Engine (TV Apps)** from **HDMI-IN eARC Passthrough (Independent)**.
+
+### Changed & Performance
+- **Leaner `.vplugin` Bundle (`-57.6 KB` / `-13.3%`, `432,050 B → 374,445 B`, `153.9 KB` headroom under Vetro's `528,384 B` cap)**:
+  - **`#if DEV_CLI` Compilation Gating (`AudioBridge.csproj`, `Program.cs`, `TvDspGuard.cs`)**: Excluded developer-only CLI tools (`--self-test`, `--smoke-play` + 14 `libcapi-media-player.so.0` P/Invokes, `--bench-native`, `--discover-check`, `--hdmi-discover-check`, `BenchmarkReadAvocBatch`) from production `Release` builds (`553,472 B → 476,672 B` DLL, `-76.8 KB`), while keeping `Debug` / `-p:DevCli=true` builds and `helper-tests/AudioBridge.Tests` 100% intact.
+  - **ES5 JS + HTML/CSS/Inline-`<script>` Minification in `pack.cjs`**: Added a zero-dependency, Node 4.4 / ES5 & CSP-safe minifier with string-concat folding, optimal quote selection (minimizing JSON `\"` escaping), ASI-safe compaction, and HTML/CSS/inline-script minification for `ui.js` (keeping readable sources in git and validating every minified artifact via `vm.Script`).
+  - **UEP-Safe Z85 Embedded Helper Encoding (`audio-bridge.dll.gz.z85`)**: Replaced Base64 (`1.333×`) with ZeroMQ RFC 32 Z85 (`1.25×`, zero `"` or `\` JSON escaping overhead, `280,481 B → 236,855 B`), decoded in Node (`vetrotvapp.svc`) to an atomic temporary `.gz` staged for signed `gzip -dc` in `root-agent` (`0 B` added to `ExecStopPost`, zero unsigned `.sh` scripts, zero leaked temp files, `.dll.sha` cache hit fast-path, live-verified on S90C Tizen 9).
+
 ## [1.5.3-beta] - 2026-12-16
 
 ### Added
