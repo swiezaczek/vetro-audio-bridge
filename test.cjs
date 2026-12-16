@@ -3914,16 +3914,18 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 log: function () {}
             });
             return mgrN6.startWatcher(configLib.normalize({}), { parentGraceSec: 45 }).then(function () {
-                assert.strictEqual(swCmds.length, 3, '[N6] startWatcher must execute 3 FIFOs (batched extract+cfg, stopUnitOnly, systemd-run), got ' + swCmds.length);
-                assert(swCmds[0].indexOf(helperLib.DLL_SHA_PATH) >= 0 && swCmds[0].indexOf('config.json.tmp') >= 0,
-                    '[N6] first startWatcher FIFO must batch .dll.sha extract check + config.json.tmp write');
-                assert(Buffer.byteLength(swCmds[0], 'utf8') < 1900, '[N6] batched extract+cfg FIFO must stay < 1900 B, got ' + Buffer.byteLength(swCmds[0], 'utf8'));
+                assert.strictEqual(swCmds.length, 3, '[N6] startWatcher must execute 3 FIFOs (stopUnitOnly, batched extract+cfg, systemd-run), got ' + swCmds.length);
+                assert(swCmds[0].indexOf('UNIT_STOPPED=') >= 0, '[N6] first startWatcher FIFO must be stopUnitOnly');
+                assert(swCmds[1].indexOf(helperLib.DLL_SHA_PATH) >= 0 && swCmds[1].indexOf('config.json.tmp') >= 0,
+                    '[N6] second startWatcher FIFO must batch .dll.sha extract check + config.json.tmp write');
+                assert(swCmds[2].indexOf('systemd-run') >= 0, '[N6] third startWatcher FIFO must be systemd-run');
+                assert(Buffer.byteLength(swCmds[1], 'utf8') < 1900, '[N6] batched extract+cfg FIFO must stay < 1900 B, got ' + Buffer.byteLength(swCmds[1], 'utf8'));
                 assert(Buffer.byteLength(swCmds[2], 'utf8') + 12 < 2010, '[N6] systemd-run FIFO must stay < 2010 B');
 
                 // POSIX sh -n check on extractBinary (.dll.sha) command
                 var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
                 if (fs.existsSync(shBin)) {
-                    var rSyn = childProcess.spawnSync(shBin, ['-n', '-c', stripWindowsTestPaths(swCmds[0])], { encoding: 'utf8' });
+                    var rSyn = childProcess.spawnSync(shBin, ['-n', '-c', stripWindowsTestPaths(swCmds[1])], { encoding: 'utf8' });
                     assert.strictEqual(rSyn.status, 0, '[N6] batched extract+cfg command failed POSIX sh -n: ' + rSyn.stderr);
                 }
 
@@ -4036,6 +4038,89 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 }).then(function () {
                     try { fs.rmSync(tmpDir3A, { recursive: true, force: true }); } catch (e) {}
                 });
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('startWatcher ordering regression: stopUnitOnly (incl. retries) -> extractAndWriteConfig -> systemd-run', function () {
+            function classifyCmd(cmd) {
+                if (cmd.indexOf('UNIT_STOPPED=') >= 0) return 'stopUnitOnly';
+                if (cmd.indexOf(helperLib.DLL_SHA_PATH) >= 0 && cmd.indexOf('config.json.tmp') >= 0) return 'extractAndWriteConfig';
+                if (cmd.indexOf('systemd-run') >= 0) return 'systemd-run';
+                return 'other';
+            }
+
+            // 1. Clean start: stopUnitOnly -> extractAndWriteConfig -> systemd-run
+            var seqClean = [];
+            var mgrClean = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    seqClean.push(classifyCmd(cmd));
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0\n', exit_code: 0 });
+                    }
+                    return Promise.resolve({ stdout: 'EXTRACTED_BYTES=100000\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+
+            // 2. Deactivating retry (rapid disable->install->enable): stopUnitOnly x2 -> extractAndWriteConfig -> systemd-run
+            var seqDeact = [];
+            var deactStopCount = 0;
+            var mgrDeactSeq = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    seqDeact.push(classifyCmd(cmd));
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        deactStopCount++;
+                        return Promise.resolve({
+                            stdout: deactStopCount === 1
+                                ? 'UNIT_STOPPED=deactivating LOAD_STATE=loaded CLEAN_STOP=0\n'
+                                : 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0\n',
+                            exit_code: 0
+                        });
+                    }
+                    return Promise.resolve({ stdout: 'EXTRACTED_BYTES=100000\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+
+            // 3. UnitExists retry: stopUnitOnly -> extractAndWriteConfig -> systemd-run (UnitExists) -> stopUnitOnly -> extractAndWriteConfig -> systemd-run
+            var seqUnitExists = [];
+            var srAttempt = 0;
+            var mgrUnitExistsSeq = helperLib.createHelperManager({
+                pluginDir: __dirname,
+                execute: function (cmd) {
+                    seqUnitExists.push(classifyCmd(cmd));
+                    if (cmd.indexOf('UNIT_STOPPED=') >= 0) {
+                        return Promise.resolve({ stdout: 'UNIT_STOPPED=inactive LOAD_STATE=not-found CLEAN_STOP=0\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('systemd-run') >= 0) {
+                        srAttempt++;
+                        if (srAttempt === 1) {
+                            return Promise.resolve({ stdout: '', stderr: 'Unit vetro-audio-bridge.service already exists.\n', exit_code: 1 });
+                        }
+                    }
+                    return Promise.resolve({ stdout: 'OK\n', exit_code: 0 });
+                },
+                log: function () {}
+            });
+
+            var cfg = configLib.normalize({});
+            return mgrClean.startWatcher(cfg, { parentGraceSec: 45 }).then(function () {
+                assert.deepStrictEqual(seqClean, ['stopUnitOnly', 'extractAndWriteConfig', 'systemd-run'],
+                    'clean startWatcher order mismatch: ' + JSON.stringify(seqClean));
+                return mgrDeactSeq.startWatcher(cfg, { parentGraceSec: 45 });
+            }).then(function () {
+                assert.deepStrictEqual(seqDeact, ['stopUnitOnly', 'stopUnitOnly', 'extractAndWriteConfig', 'systemd-run'],
+                    'deactivating retry startWatcher order mismatch: ' + JSON.stringify(seqDeact));
+                return mgrUnitExistsSeq.startWatcher(cfg, { parentGraceSec: 45 });
+            }).then(function () {
+                assert.deepStrictEqual(seqUnitExists, [
+                    'stopUnitOnly', 'extractAndWriteConfig', 'systemd-run',
+                    'stopUnitOnly', 'extractAndWriteConfig', 'systemd-run'
+                ], 'UnitExists retry startWatcher order mismatch: ' + JSON.stringify(seqUnitExists));
             });
         });
     });

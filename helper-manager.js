@@ -328,13 +328,11 @@ function createHelperManager(opts) {
     function startWatcher(cfg, startOpts) {
         startOpts = startOpts || {};
         var graceSec = Math.max(DEFAULT_PARENT_GRACE_SEC, parseInt(startOpts.parentGraceSec, 10) || DEFAULT_PARENT_GRACE_SEC);
-        return extractAndWriteConfig(cfg).then(function () {
-            return stopUnitOnly().catch(function (stopErr) {
-                var sm = String(stopErr && stopErr.message || stopErr);
-                if (!/timed out/i.test(sm)) throw stopErr;
-                log('startWatcher: first stopUnitOnly timed out — retrying stop/reset-failed');
-                return { unitState: 'timeout', loadState: '', unitCleared: false };
-            });
+        return stopUnitOnly().catch(function (stopErr) {
+            var sm = String(stopErr && stopErr.message || stopErr);
+            if (!/timed out/i.test(sm)) throw stopErr;
+            log('startWatcher: first stopUnitOnly timed out — retrying stop/reset-failed');
+            return { unitState: 'timeout', loadState: '', unitCleared: false };
         }).then(function (stopRes) {
             // [SG1]: Retry stopUnitOnly immediately ONLY when unit is still running/deactivating/failed/timed-out.
             // When unit is already inactive with sticky LoadState=loaded, try systemd-run directly and fall back to
@@ -344,6 +342,11 @@ function createHelperManager(opts) {
                 return stopUnitOnly();
             }
             return stopRes;
+        }).then(function () {
+            // Stage DLL & config strictly AFTER stopUnitOnly() (and any retry) finishes so an async
+            // stopCleanup (`rm -rf /tmp/vetro-audio-bridge`) from a rapid disable->install->enable
+            // cannot delete the freshly extracted audio-bridge.dll right before systemd-run.
+            return extractAndWriteConfig(cfg);
         }).then(function () {
             var ppid = process.pid;
             var pstart = readParentStartTicks(ppid);
@@ -379,6 +382,8 @@ function createHelperManager(opts) {
                 if (!/already exists|unitexists|file exists/i.test(msg)) throw err;
                 log('startWatcher: transient unit still exists — running reset-failed & retrying once');
                 return stopUnitOnly().then(function () {
+                    return extractAndWriteConfig(cfg);
+                }).then(function () {
                     return execChecked(cmd, 12000, 'startWatcher');
                 });
             }).then(function (r) {
