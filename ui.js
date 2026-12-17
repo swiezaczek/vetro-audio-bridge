@@ -107,6 +107,11 @@ function renderPage(version) {
         '    <div class="row"><div><div class="lbl">HDMI-IN DTS / TrueHD Passthrough <span class="chip warn">Experimental</span></div><div class="hint">Independent of Layer 0A Engine (TV Apps) — works standalone without patching muse-server. Opt-in (default Off, 100% RAM-only, fail-closed): routes external HDMI 1&#8211;4 bitstream (DTS, DTS-HD MA, DTS:X, TrueHD) directly to eARC soundbar/AVR. While an HDMI-IN source is active, TV UI sounds are muted on eARC until switching back to TV apps.</div></div><input type="checkbox" id="cfgHdmiPassthrough"></div>\n' +
         '    <div id="rowHdmiEdid" class="row"><div><div class="lbl">Inject DTS / DTS-HD into HDMI 2.0 &amp; 2.1 EDID</div><div class="hint">Default On when HDMI-IN Passthrough is enabled: dynamically adds DTS 6ch, DTS-HD MA &amp; DTS:X SADs into HDMI 2.0 &amp; 2.1FS EDIDs in RAM (restored on disable/stop). Disable for EDID spoofers (HDfury).</div></div><input type="checkbox" id="cfgHdmiPassthroughEdid"></div>\n' +
         '    <div class="row"><span class="lbl">HDMI-IN Passthrough Status</span><span id="stHdmiPtDetail" class="chip">off · stock</span></div>\n' +
+        '    <div class="sep">Hardware 3D Spatial Audio (Experimental, Opt-In)</div>\n' +
+        '    <div class="row"><div><div class="lbl">HW 3D Spatial Engine Mode <span class="chip warn">Experimental</span></div><div class="hint">Opt-in (default Off, 100% RAM-only, fail-closed): V2b feeds TrueHD Atmos MAT 2.0 (&le;48 kHz) into PontusM HW Dolby MS12 DSP (TV Speakers / Q-Symphony OTS); V14 bypasses DSP for bit-exact eARC Raw HBR (TrueHD Atmos / DTS-HD MA / DTS:X) or 5.1.2 LPCM (CA=0x2F).</div></div><select id="cfgHwSpatialMode"><option value="off">Off (Layer 0A SW mmpcmsink — Default)</option><option value="v2b-atmos">V2b: HW Dolby MS12 Atmos (TV / Q-Symphony)</option><option value="v14-hbr">V14: eARC Raw HBR Bit-Exact (TrueHD / DTS-HD / DTS:X)</option><option value="v14-pcm512">V14+V3: eARC 5.1.2 LPCM (CA=0x2F)</option></select></div>\n' +
+        '    <div id="rowHwSpatialDelay" class="row"><div><div class="lbl">HW Spatial A/V Sync Delay (<span id="valHwDelay">0</span> ms)</div><div class="hint">-150 .. +150 ms ring pacing offset for V2b / V14 HW spatial streams</div></div><input type="range" id="cfgHwDelay" min="-150" max="150" step="5" value="0"></div>\n' +
+        '    <div id="rowHwSpatialFallback" class="row"><div><div class="lbl">Auto Fail-Closed Fallback to Layer 0A</div><div class="hint">Recommended On: instantly falls back to lossless Layer 0A mmpcmsink on 96/192 kHz TrueHD in V2b mode or any unmet hardware check</div></div><input type="checkbox" id="cfgHwSpatialFallback"></div>\n' +
+        '    <div class="row"><span class="lbl">HW 3D Spatial Status</span><span id="stHwSpatial" class="chip">off · stock</span></div>\n' +
         '    <div id="hdrNote" class="hint" style="margin-top:8px">Live vs Next Stream: Sound modes, Cinema Style, Night Style, Dialog Boost, Limiter, Samsung Amplify handling, 7-Band EQ, and SW Output Mode apply live mid-stream (0 ms); VOD HTTP buffer and Fast Rendering apply on next stream start.</div>\n' +
         '    <div class="actions"><button id="btnSave" class="primary">Apply Settings</button></div>\n' +
         '  </div>\n' +
@@ -332,6 +337,17 @@ function renderPage(version) {
         '    }\n' +
         '    if($("stHdmiPt")){$("stHdmiPt").textContent=hpText;$("stHdmiPt").className=hpCls;}\n' +
         '    if($("stHdmiPtDetail")){$("stHdmiPtDetail").textContent=hpText+(hpState==="disabled"?" · stock":"");$("stHdmiPtDetail").className=hpCls;}\n' +
+        '    var sb=h.spatialBridge||null;\n' +
+        '    var sbMode=(sb&&sb.mode)?String(sb.mode):(c.hwSpatialMode||"off");\n' +
+        '    var sbSt=(sb&&sb.state)?String(sb.state):(sbMode==="off"?"disabled":"starting");\n' +
+        '    var sbText="off · stock";\n' +
+        '    var sbCls="chip";\n' +
+        '    if(sbSt==="active-v2b"){sbText="MS12_MAT Atmos Active"+(sb&&sb.atmosPresent?" (Atmos=1)":"")+" · frames="+(sb?sb.framesSent:0);sbCls="chip ok";}\n' +
+        '    else if(sbSt==="active-v14-hbr"){sbText="eARC HBR Locked ("+((sb&&sb.codec)||"hbr")+") · frames="+(sb?sb.framesSent:0);sbCls="chip ok";}\n' +
+        '    else if(sbSt==="active-v14-pcm512"){sbText="eARC 5.1.2 LPCM (CA=0x2F) · frames="+(sb?sb.framesSent:0);sbCls="chip ok";}\n' +
+        '    else if(sbSt==="fail-closed"||sbSt==="fallback"){sbText="Fail-Closed Fallback ("+((sb&&sb.failClosedReason)||sbSt)+")";sbCls="chip err";}\n' +
+        '    else if(sbMode!=="off"){sbText=sbSt+" · "+sbMode;sbCls="chip warn";}\n' +
+        '    if($("stHwSpatial")){$("stHwSpatial").textContent=sbText;$("stHwSpatial").className=sbCls;}\n' +
         '    var vEl=$("stVerify");\n' +
         '    if(vEl){\n' +
         '      var lv=d.lastVerify;\n' +
@@ -381,6 +397,13 @@ function renderPage(version) {
         '      if($("cfgHdmiPassthrough")){$("cfgHdmiPassthrough").checked=c.hdmiPassthrough===true;}\n' +
         '      if($("cfgHdmiPassthroughEdid")){$("cfgHdmiPassthroughEdid").checked=c.hdmiPassthroughEdid!==false;}\n' +
         '      setRowDisabled("rowHdmiEdid","cfgHdmiPassthroughEdid",c.hdmiPassthrough!==true);\n' +
+        '      var spM=c.hwSpatialMode||"off";\n' +
+        '      if($("cfgHwSpatialMode")){$("cfgHwSpatialMode").value=spM;}\n' +
+        '      if($("cfgHwDelay")){$("cfgHwDelay").value=String(c.hwAudioDelayMs||0);}\n' +
+        '      if($("valHwDelay")){$("valHwDelay").textContent=String(c.hwAudioDelayMs||0);}\n' +
+        '      if($("cfgHwSpatialFallback")){$("cfgHwSpatialFallback").checked=c.hwSpatialAutoFallback!==false;}\n' +
+        '      setRowDisabled("rowHwSpatialDelay","cfgHwDelay",spM==="off");\n' +
+        '      setRowDisabled("rowHwSpatialFallback","cfgHwSpatialFallback",spM==="off");\n' +
         '      if($("cfgKeepTvModes")){$("cfgKeepTvModes").checked=(c.soundMode==="original"&&c.tvDspGuardMode==="off"&&c.ac3DialogBoost===false&&!c.eac3DialogBoost);}\n' +
         '      updatePresetButtons(computeActivePreset(c));\n' +
         '      var isPtOut=ext&&(pt==="on"||pt==="1")&&isDigitalPtOut(lastOutput);\n' +
@@ -455,11 +478,13 @@ function renderPage(version) {
         '    else if(id==="preset.original")p={soundMode:"original",tvParityGainDb:6,dialogBoostDb:0,extraDialog:false,limiterEnabled:false,nightMode:false,earcDspMode:"bit-exact"};\n' +
         '    if(p){updatePresetButtons(id);postConfig(p,"Mode applied.");}\n' +
         '  }\n' +
-        '  var dirtyIds=["cfgEnabled","cfgAc3Boost","cfgEac3Boost","cfgCinemaStyle","cfgNightStyle","cfgNightVolGuard","cfgHttpRoute","cfgOutputMode","cfgGuard","cfgGain","cfgDialog","cfgLimiter","cfgEarc","cfgFr","cfgVod","cfgRingMb","cfgBufSec","cfgWrt","cfgHdmiPassthrough","cfgHdmiPassthroughEdid"];\n' +
+        '  var dirtyIds=["cfgEnabled","cfgAc3Boost","cfgEac3Boost","cfgCinemaStyle","cfgNightStyle","cfgNightVolGuard","cfgHttpRoute","cfgOutputMode","cfgGuard","cfgGain","cfgDialog","cfgLimiter","cfgEarc","cfgFr","cfgVod","cfgRingMb","cfgBufSec","cfgWrt","cfgHdmiPassthrough","cfgHdmiPassthroughEdid","cfgHwSpatialMode","cfgHwDelay","cfgHwSpatialFallback"];\n' +
         '  for(var i=0;i<dirtyIds.length;i++){\n' +
         '    if($(dirtyIds[i]))$(dirtyIds[i]).addEventListener("change",function(){dirty=true;});\n' +
         '  }\n' +
         '  if($("cfgHdmiPassthrough")){$("cfgHdmiPassthrough").addEventListener("change",function(){setRowDisabled("rowHdmiEdid","cfgHdmiPassthroughEdid",!this.checked);});}\n' +
+        '  if($("cfgHwSpatialMode")){$("cfgHwSpatialMode").addEventListener("change",function(){var isOff=this.value==="off";setRowDisabled("rowHwSpatialDelay","cfgHwDelay",isOff);setRowDisabled("rowHwSpatialFallback","cfgHwSpatialFallback",isOff);});}\n' +
+        '  if($("cfgHwDelay")){$("cfgHwDelay").addEventListener("input",function(){dirty=true;if($("valHwDelay"))$("valHwDelay").textContent=this.value;});}\n' +
         '  $("cfgGain").addEventListener("input",function(){dirty=true;$("valGain").textContent=this.value;});\n' +
         '  $("cfgDialog").addEventListener("input",function(){dirty=true;$("valDialog").textContent=this.value;});\n' +
         '  $("btnPresetCinema").addEventListener("click",function(){applyPreset("preset.cinema");});\n' +
@@ -499,7 +524,10 @@ function renderPage(version) {
         '      httpBufferingTimeSec:Number($("cfgBufSec").value),\n' +
         '      wrtDeviceProfile:$("cfgWrt").checked,\n' +
         '      hdmiPassthrough:Boolean($("cfgHdmiPassthrough")&&$("cfgHdmiPassthrough").checked),\n' +
-        '      hdmiPassthroughEdid:$("cfgHdmiPassthroughEdid")?$("cfgHdmiPassthroughEdid").checked:true\n' +
+        '      hdmiPassthroughEdid:$("cfgHdmiPassthroughEdid")?$("cfgHdmiPassthroughEdid").checked:true,\n' +
+        '      hwSpatialMode:$("cfgHwSpatialMode")?$("cfgHwSpatialMode").value:"off",\n' +
+        '      hwSpatialAutoFallback:$("cfgHwSpatialFallback")?$("cfgHwSpatialFallback").checked:true,\n' +
+        '      hwAudioDelayMs:$("cfgHwDelay")?Number($("cfgHwDelay").value):0\n' +
         '    };\n' +
         '    postConfig(payload,"Settings applied.");\n' +
         '  });\n' +

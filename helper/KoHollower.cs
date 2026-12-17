@@ -3,11 +3,13 @@ using System.Text;
 
 namespace AudioBridge;
 
-internal static class KoHollower
+internal static partial class KoHollower
 {
-    public const string ModNameEdid = "vab_edid";
-    public const string ModNameLp   = "vab_lp";
-    public const string ModNameHpd  = "vab_hpd";
+    public const string ModNameEdid      = "vab_edid";
+    public const string ModNameLp        = "vab_lp";
+    public const string ModNameHpd       = "vab_hpd";
+    public const string ModNameSpatialRo = "vab_sp_ro";
+    public const string ModNameSpatial   = "vab_spatial";
 
     private const uint AL = 0xE;
     private const uint EQ = 0x0;
@@ -81,6 +83,8 @@ internal static class KoHollower
             EmitWord((cond << 28) | 0x03800000u | ((uint)rn << 16) | ((uint)rd << 12) | (((uint)rotHalf & 0xFu) << 8) | imm8);
         public void OrrReg(int rd, int rn, int rm, int shiftImm = 0, int shiftType = 0, uint cond = AL) =>
             EmitWord((cond << 28) | 0x01800000u | ((uint)rn << 16) | ((uint)rd << 12) | (((uint)shiftImm & 31u) << 7) | (((uint)shiftType & 3u) << 5) | (uint)rm);
+        public void BicReg(int rd, int rn, int rm, uint cond = AL) =>
+            EmitWord((cond << 28) | 0x01C00000u | ((uint)rn << 16) | ((uint)rd << 12) | (uint)rm);
         public void BicImm(int rd, int rn, byte imm8, int rotHalf = 0, uint cond = AL) =>
             EmitWord((cond << 28) | 0x03C00000u | ((uint)rn << 16) | ((uint)rd << 12) | (((uint)rotHalf & 0xFu) << 8) | imm8);
         public void RsbImm(int rd, int rn, byte imm8, uint cond = AL) =>
@@ -89,8 +93,8 @@ internal static class KoHollower
             EmitWord((cond << 28) | 0x03500000u | ((uint)rn << 16) | imm8);
         public void CmpReg(int rn, int rm, uint cond = AL) =>
             EmitWord((cond << 28) | 0x01500000u | ((uint)rn << 16) | (uint)rm);
-        public void TstImm(int rn, byte imm8, uint cond = AL) =>
-            EmitWord((cond << 28) | 0x03100000u | ((uint)rn << 16) | imm8);
+        public void TstImm(int rn, byte imm8, int rotHalf = 0, uint cond = AL) =>
+            EmitWord((cond << 28) | 0x03100000u | ((uint)rn << 16) | (((uint)rotHalf & 0xFu) << 8) | imm8);
         public void LslImm(int rd, int rm, int shift) =>
             EmitWord(0xE1A00000u | ((uint)rd << 12) | (((uint)shift & 31u) << 7) | (uint)rm);
         public void LsrImm(int rd, int rm, int shift) =>
@@ -101,6 +105,14 @@ internal static class KoHollower
             EmitWord(0xE5900000u | ((uint)rn << 16) | ((uint)rd << 12) | ((uint)imm12 & 0xFFFu));
         public void StrImm(int rd, int rn, int imm12) =>
             EmitWord(0xE5800000u | ((uint)rn << 16) | ((uint)rd << 12) | ((uint)imm12 & 0xFFFu));
+        public void LdrReg(int rd, int rn, int rm) =>
+            EmitWord(0xE7900000u | ((uint)rn << 16) | ((uint)rd << 12) | (uint)rm);
+        public void StrReg(int rd, int rn, int rm) =>
+            EmitWord(0xE7800000u | ((uint)rn << 16) | ((uint)rd << 12) | (uint)rm);
+        public void LdrhImm(int rd, int rn, int imm8) =>
+            EmitWord(0xE1D000B0u | ((uint)rn << 16) | ((uint)rd << 12) | (((uint)imm8 & 0xF0u) << 4) | ((uint)imm8 & 0xFu));
+        public void StrhImm(int rd, int rn, int imm8) =>
+            EmitWord(0xE1C000B0u | ((uint)rn << 16) | ((uint)rd << 12) | (((uint)imm8 & 0xF0u) << 4) | ((uint)imm8 & 0xFu));
         public void LdrbImm(int rd, int rn, int imm12) =>
             EmitWord(0xE5D00000u | ((uint)rn << 16) | ((uint)rd << 12) | ((uint)imm12 & 0xFFFu));
         public void StrbImm(int rd, int rn, int imm12) =>
@@ -109,6 +121,11 @@ internal static class KoHollower
             EmitWord(0xE7D00000u | ((uint)rn << 16) | ((uint)rd << 12) | (uint)rm);
         public void StrbReg(int rd, int rn, int rm) =>
             EmitWord(0xE7C00000u | ((uint)rn << 16) | ((uint)rd << 12) | (uint)rm);
+        public void DsbSy() => EmitWord(0xF57FF04Fu);
+        public void DmbIsh() => EmitWord(0xF57FF05Bu);
+        public void Ldrex(int rt, int rn) => EmitWord(0xE1900F9Fu | ((uint)rn << 16) | ((uint)rt << 12));
+        public void Strex(int rd, int rt, int rn) => EmitWord(0xE1800F90u | ((uint)rn << 16) | ((uint)rd << 12) | (uint)rt);
+        public void Clrex() => EmitWord(0xF57FF01Fu);
         public void BlxReg(int rm) => EmitWord(0xE12FFF30u | (uint)rm);
         public void BxLr() => EmitWord(0xE12FFF1Eu);
 

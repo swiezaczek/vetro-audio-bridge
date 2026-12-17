@@ -41,6 +41,9 @@ public sealed class DspConfig
     public bool Eac3DialogBoost { get; set; } = false;           // Opt-in (TV speakers only): route audio/x-eac3 to ffdec_eac3 -> mmpcmsink for discrete FC boost
     public bool HdmiPassthrough { get; set; } = false;           // Opt-in (default OFF): RAM-only HDMI-IN -> eARC passthrough (EDID + HMON loopback)
     public bool HdmiPassthroughEdid { get; set; } = true;        // Sub-option (default ON when HdmiPassthrough enabled): inject DTS/DTS-HD/DTS:X into HDMI 2.0 & 2.1FS EDID
+    public string HwSpatialMode { get; set; } = "off";           // Opt-in (default OFF, fail-closed): "off" | "v2b-atmos" | "v14-hbr" | "v14-pcm512"
+    public bool HwSpatialAutoFallback { get; set; } = true;      // Instant fail-closed fallback to Layer-0A mmpcmsink on any unmet invariant
+    public int HwAudioDelayMs { get; set; } = 0;                 // -150..+150 ms A/V sync offset for V2b/V14 HW spatial path
 
     public void Clamp()
     {
@@ -86,6 +89,10 @@ public sealed class DspConfig
 
         if (double.IsNaN(HttpBufferingTimeSec) || double.IsInfinity(HttpBufferingTimeSec)) HttpBufferingTimeSec = 5.0;
         HttpBufferingTimeSec = Math.Clamp(HttpBufferingTimeSec, 1.0, 15.0);
+
+        if (HwSpatialMode != "off" && HwSpatialMode != "v2b-atmos" && HwSpatialMode != "v14-hbr" && HwSpatialMode != "v14-pcm512")
+            HwSpatialMode = "off";
+        HwAudioDelayMs = Math.Clamp(HwAudioDelayMs, -150, 150);
     }
 
     public double TotalDialogBoostDb() =>
@@ -100,9 +107,14 @@ public sealed class DspConfig
         return Math.Clamp(baseDialog + (ExtraDialog ? 3.0 : 0.0), 0.0, 9.0);
     }
 
-    public string Fingerprint() =>
-        Compat.Invariant(
+    public string Fingerprint()
+    {
+        string baseFp = Compat.Invariant(
             $"{Enabled}|{SoundMode}|{CinemaStyle}|{NightStyle}|{TvParityGainDb:F2}|{DialogBoostDb:F2}|{ExtraDialog}|{LimiterEnabled}|{NightMode}|{EarcDspMode}|{OutputMode}|{TvDspGuardMode}|{FastRenderingMs}|{VodBufferTuning}|{HttpMaxRingBufferBytes}|{HttpBufferingTimeSec:F2}|{Ac3DialogBoost}|{Eac3DialogBoost}|{HdmiPassthrough}|{HdmiPassthroughEdid}");
+        if (HwSpatialMode == "off" && HwSpatialAutoFallback && HwAudioDelayMs == 0)
+            return baseFp;
+        return Compat.Invariant($"{baseFp}|{HwSpatialMode}|{HwSpatialAutoFallback}|{HwAudioDelayMs}");
+    }
 }
 
 public sealed record EffectiveDspPlan(
@@ -266,6 +278,99 @@ public static class Trampoline
         "0B9AD2B1D7F8E8103B46FFF787FB14E0A868D0F8BC0080B1D7F8CC3098478046" +
         "58B1A8680368D3F80C3113B15946424698474046D7F8D83098475846D7F8D830" +
         "984701200DB0BDE8F08F");
+
+    // Verified 704 B executable (PF_R|PF_X) zero-padding cave in libgstffmpeg.so r-xp tail: 0x7dd40..0x7e000
+    // (NOTE: libmmfplayer.so 0x13bd00..0x13c000 sits in PT_LOAD[2] .got RW-P with NO PF_X; using libgstffmpeg.so r-xp avoids NX SIGSEGV!)
+    public const uint OFF_FF_SPATIAL_CAVE     = 0x7dd40u;
+    public const uint OFF_FF_SPATIAL_CAVE_END = 0x7e000u;
+    public const uint SPATIAL_ATTACH_REL      = 0x000u;
+    public const uint SPATIAL_TAP_REL         = 0x0fcu;
+    public const uint SPATIAL_TABLE_REL       = 0x22cu;
+    public const int  SPATIAL_TABLE_LEN       = 0x080;  // 128 B
+    public const int  SPATIAL_CAVE_LEN        = (int)SPATIAL_TABLE_REL + SPATIAL_TABLE_LEN; // 684 B <= 704 B
+
+    // Capstone-verified Thumb-2 CodeSpatialAttach (252 B @ +0x000) + CodeSpatialTap (304 B @ +0x0fc) = 556 B:
+    // Creates signed fakesink(sync=true, qos=false, max-lateness=-1), mmaps /dev/shm/vab_es_ring (VSP1),
+    // and attaches wrap-safe ESPK BUFFER|EVENT_DOWNSTREAM (0x50) pad probe writing ES + PTS + FLUSH/EOS to shm!
+    public static readonly byte[] CodeSpatialCave = Compat.FromHexString(
+        "2DE9F04784B004460D460FF220263046303002210022F36998470746002F68DB" +
+        "00970020019040F28001C0F2040103220123D6F82080C04780463846736A9847" +
+        "4046401C002854D04046002851D0D8F8000045F23101C5F25361884249D1D8F8" +
+        "7000022845D33046453031464E31336898478146E8B348463146553132465A32" +
+        "73689847484631465F3132466332736898474846314669313246763273689847" +
+        "1020B36A9847824600B3CAF80080CAF80450CAF80C60484631467931B3689847" +
+        "074698B1F06A0090384650210FF22C02521C5346D6F80CC0E047384633699847" +
+        "C4F80090012004B0BDE8F087484633699847002004B0BDE8F08700BF2DE9F04F" +
+        "93B00C461546002A00F08C802E68EF68002E00F08780206810F0100F1ED110F0" +
+        "400F00F07F80A068002800F07B80416A090A142905D10122AB685B1CAB60F361" +
+        "03E06E2940F06E80022212920020804681468246401E109011901AE0D4F80880" +
+        "404600285ED04046694601227B699847002857D0029881460398824600284CD0" +
+        "D8F828001090D8F82C00119068680002129050461F3020F0070BB06A316C421A" +
+        "02EB0B02B1688A4234D8491E06F1800402460A4045F2453CC4F6503C44F802C0" +
+        "121D0A4044F802A0121D0A40109B44F80230121D0A40119B44F80230121D0A40" +
+        "AB6844F80230121D0A40129B44F80230121D0023534507D20A4019F803C004F8" +
+        "02C05B1C521CF5E7BFF35B8F00EB0B00B06202E0306D401C3065404610B16946" +
+        "BB699847012013B0BDE8F08F");
+
+    public sealed record SpatialCaveSymbols(
+        uint FnFactoryMake,
+        uint FnSetArg,
+        uint FnGetStaticPad,
+        uint FnAddProbe,
+        uint FnObjUnref,
+        uint FnBufferMap,
+        uint FnBufferUnmap,
+        uint FnOpen,
+        uint FnMmap,
+        uint FnClose,
+        uint FnMalloc0,
+        uint FnFree);
+
+    public static uint ComputeHwSpatialFlags(DspConfig cfg, bool spatialRingReady)
+    {
+        if (cfg == null || !cfg.Enabled || !spatialRingReady) return 0u;
+        uint modeId = cfg.HwSpatialMode switch
+        {
+            "v2b-atmos" => 1u,
+            "v14-hbr" => 2u,
+            "v14-pcm512" => 3u,
+            _ => 0u
+        };
+        if (modeId == 0u) return 0u;
+        uint codecMask = modeId == 1u ? 0x08u : (modeId == 2u ? 0x18u : 0x00u); // bit3=truehd, bit4=dts
+        return modeId | 0x04u | codecMask; // bit2=ringReady
+    }
+
+    public static byte[] BuildSpatialCave(SpatialCaveSymbols syms)
+    {
+        byte[] cave = new byte[SPATIAL_CAVE_LEN];
+        Array.Copy(CodeSpatialCave, 0, cave, 0, CodeSpatialCave.Length);
+        int t = (int)SPATIAL_TABLE_REL;
+        BitConverter.GetBytes(syms.FnFactoryMake).CopyTo(cave, t + 0x00);
+        BitConverter.GetBytes(syms.FnSetArg).CopyTo(cave, t + 0x04);
+        BitConverter.GetBytes(syms.FnGetStaticPad).CopyTo(cave, t + 0x08);
+        BitConverter.GetBytes(syms.FnAddProbe).CopyTo(cave, t + 0x0c);
+        BitConverter.GetBytes(syms.FnObjUnref).CopyTo(cave, t + 0x10);
+        BitConverter.GetBytes(syms.FnBufferMap).CopyTo(cave, t + 0x14);
+        BitConverter.GetBytes(syms.FnBufferUnmap).CopyTo(cave, t + 0x18);
+        BitConverter.GetBytes(syms.FnOpen).CopyTo(cave, t + 0x1c);
+        BitConverter.GetBytes(syms.FnMmap).CopyTo(cave, t + 0x20);
+        BitConverter.GetBytes(syms.FnClose).CopyTo(cave, t + 0x24);
+        BitConverter.GetBytes(syms.FnMalloc0).CopyTo(cave, t + 0x28);
+        BitConverter.GetBytes(syms.FnFree).CopyTo(cave, t + 0x2c);
+
+        Encoding.ASCII.GetBytes("/dev/shm/vab_es_ring").CopyTo(cave, t + 0x30);
+        Encoding.ASCII.GetBytes("fakesink").CopyTo(cave, t + 0x45);
+        Encoding.ASCII.GetBytes("vab-es").CopyTo(cave, t + 0x4e);
+        Encoding.ASCII.GetBytes("sync").CopyTo(cave, t + 0x55);
+        Encoding.ASCII.GetBytes("true").CopyTo(cave, t + 0x5a);
+        Encoding.ASCII.GetBytes("qos").CopyTo(cave, t + 0x5f);
+        Encoding.ASCII.GetBytes("false").CopyTo(cave, t + 0x63);
+        Encoding.ASCII.GetBytes("max-lateness").CopyTo(cave, t + 0x69);
+        Encoding.ASCII.GetBytes("-1").CopyTo(cave, t + 0x76);
+        Encoding.ASCII.GetBytes("sink").CopyTo(cave, t + 0x79);
+        return cave;
+    }
 
     // Tightened 76 B MmpcmCave (ChunkStub 10 B + DurStub 22 B + BpmStub 44 B):
     // Fits BOTH S90C (0xba0c..0xbdc3) AND S95H's exact 76 B zero cave (0xbd78..0xbdc3)!
@@ -628,7 +733,10 @@ public static class Trampoline
         bool audioBufferSplitAvailable = true,
         DeviceCapabilities? deviceCaps = null,
         ResolvedFirmwarePlan? fwPlan = null,
-        uint? swChRuntimeAddr = null)
+        uint? swChRuntimeAddr = null,
+        bool spatialRingReady = false,
+        uint spatialAttachFnAddr = 0u,
+        uint spatialTapFnAddr = 0u)
     {
         cfg.Clamp();
         byte[] buf = new byte[HDR_LEN];
@@ -851,10 +959,13 @@ public static class Trampoline
         bw.Write(sinkName); // +0x48..+0x53 ("mmpcmsink\0\0\0")
         bw.Write(mmpcmReady ? 1u : 0u); // +0x54..+0x57 mmpcmReady handshake flag
 
-        // Reclaimed 48 B gap @ +0x58..+0x87 ([M6]/[M3]/[M2], 0 B taken from StringPool!)
+        // Reclaimed 48 B gap @ +0x58..+0x87 ([M6]/[M3]/[M2] + HW Spatial flags/fnptrs @ +0x78..+0x83, 0 B taken from StringPool!)
         Encoding.ASCII.GetBytes("output-buffer-duration").CopyTo(buf, 0x58); // +0x58..+0x6e (23 B incl. NUL)
         Encoding.ASCII.GetBytes("8/375").CopyTo(buf, 0x6f);                  // +0x6f..+0x74 ( 6 B incl. NUL)
-        ms.Position = 0x84;
+        ms.Position = 0x78;
+        bw.Write(ComputeHwSpatialFlags(cfg, spatialRingReady)); // +0x78..+0x7b hwSpatialFlags (0 when off/fail-closed)
+        bw.Write(spatialAttachFnAddr);                          // +0x7c..+0x7f CodeSpatialAttach|1 (in libgstffmpeg.so r-xp cave)
+        bw.Write(spatialTapFnAddr);                             // +0x80..+0x83 CodeSpatialTap|1
         bw.Write(falsePtr); // +0x84..+0x87 falsePtr ("false" for [M2] 1.0/2.0 rglimiter disable)
 
         // CreateTable @ +0x4e0 (up to 5 * 12 B = 60 B -> +0x4e0..+0x51b)

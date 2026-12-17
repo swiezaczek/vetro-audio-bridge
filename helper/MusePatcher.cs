@@ -622,6 +622,87 @@ public static unsafe class MusePatcher
         }
     }
 
+    internal static bool ResolveSpatialCaveSymbols(int musePid, IReadOnlyList<ProcVma> maps, out Trampoline.SpatialCaveSymbols? spSyms, out string err)
+    {
+        spSyms = null;
+        err = "";
+        try
+        {
+            const string gstSub = "libgstreamer-1.0.so";
+            const string gstDefaultPath = "/usr/lib/libgstreamer-1.0.so.0";
+            const string glibSub = "libglib-2.0.so";
+            const string glibDefaultPath = "/usr/lib/libglib-2.0.so.0";
+            const string libcSub = "libc.so";
+            const string libcDefaultPath = "/lib/libc.so.6";
+
+            string gstPath = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, gstSub) && m.IsExec)?.Path ?? gstDefaultPath;
+            string glibPath = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, glibSub) && m.IsExec)?.Path ?? glibDefaultPath;
+            string libcPath = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, libcSub) && m.IsExec)?.Path ?? libcDefaultPath;
+
+            string[] gstNames =
+            {
+                "gst_element_factory_make",
+                "gst_util_set_object_arg",
+                "gst_element_get_static_pad",
+                "gst_pad_add_probe",
+                "gst_object_unref",
+                "gst_buffer_map",
+                "gst_buffer_unmap"
+            };
+            string[] glibNames =
+            {
+                "g_malloc0",
+                "g_free"
+            };
+            string[] libcNames =
+            {
+                "open",
+                "mmap",
+                "close"
+            };
+            var gstResolved = ElfInspector.ResolveSymbolsFromFile(gstPath, maps, gstSub, gstNames);
+            var glibResolved = ElfInspector.ResolveSymbolsFromFile(glibPath, maps, glibSub, glibNames);
+            var libcResolved = ElfInspector.ResolveSymbolsFromFile(libcPath, maps, libcSub, libcNames);
+
+            uint ResolveSym(Dictionary<string, ulong> map, string libSubstr, string libPath, string symName)
+            {
+                if (map.TryGetValue(symName, out ulong addr) && addr != 0)
+                    return unchecked((uint)addr);
+                return ResolveOne(musePid, libSubstr, libPath, symName);
+            }
+
+            var resolved = new Trampoline.SpatialCaveSymbols(
+                FnFactoryMake:  ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_element_factory_make"),
+                FnSetArg:       ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_util_set_object_arg"),
+                FnGetStaticPad: ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_element_get_static_pad"),
+                FnAddProbe:     ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_pad_add_probe"),
+                FnObjUnref:     ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_object_unref"),
+                FnBufferMap:    ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_buffer_map"),
+                FnBufferUnmap:  ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_buffer_unmap"),
+                FnOpen:         ResolveSym(libcResolved, libcSub, libcPath, "open"),
+                FnMmap:         ResolveSym(libcResolved, libcSub, libcPath, "mmap"),
+                FnClose:        ResolveSym(libcResolved, libcSub, libcPath, "close"),
+                FnMalloc0:      ResolveSym(glibResolved, glibSub, glibPath, "g_malloc0"),
+                FnFree:         ResolveSym(glibResolved, glibSub, glibPath, "g_free")
+            );
+            if (resolved.FnFactoryMake == 0 || resolved.FnSetArg == 0 || resolved.FnGetStaticPad == 0 ||
+                resolved.FnAddProbe == 0 || resolved.FnObjUnref == 0 || resolved.FnBufferMap == 0 ||
+                resolved.FnBufferUnmap == 0 || resolved.FnOpen == 0 || resolved.FnMmap == 0 ||
+                resolved.FnClose == 0 || resolved.FnMalloc0 == 0 || resolved.FnFree == 0)
+            {
+                err = "spatial-symbol-resolve-zero";
+                return false;
+            }
+            spSyms = resolved;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            err = $"spatial-symbol-resolve-error:{ex.Message}";
+            return false;
+        }
+    }
+
     private static uint ResolveOne(int musePid, string libSubstr, string libPath, string symName)
     {
         IntPtr h = NativeLibrary.Load(libPath);
@@ -641,6 +722,8 @@ public static unsafe class MusePatcher
     private static ResolvedFirmwarePlan? _cachedLiveFwPlan;
     private static bool _cachedLiveSwChOk;
     private static uint _cachedLiveSwChAddr;
+    private static uint _cachedLiveSpatialAttachAddr;
+    private static uint _cachedLiveSpatialTapAddr;
 
     // [M7]: Cached last written HDR payload under PatchLock to skip identical /proc/<pid>/mem writes & hdrSeq += 2 bumps
     private static int _lastWrittenHdrPid;
@@ -655,6 +738,8 @@ public static unsafe class MusePatcher
         _cachedLiveFwPlan = null;
         _cachedLiveSwChOk = false;
         _cachedLiveSwChAddr = 0u;
+        _cachedLiveSpatialAttachAddr = 0u;
+        _cachedLiveSpatialTapAddr = 0u;
         _lastWrittenHdrPid = 0;
         _lastWrittenHdrStart = -1;
         _lastWrittenHdrAddr = 0u;
@@ -722,6 +807,22 @@ public static unsafe class MusePatcher
         // Verify libmmfplayer.so rw-p page covers our 4-byte swCh scratch cell immediately past .bss (before dl-minimal-malloc)
         bool swChCellOk = SemanticPatcher.TryMapRwVAddrToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.SwChannelsVaddr, 4u, out uint swChRuntimeAddr);
 
+        // Optional HW 3D Spatial ES tap cave in libgstffmpeg.so r-xp tail (opt-in only; fail-closed if cave or symbols unavailable)
+        uint spatialCaveRuntimeAddr = 0u;
+        byte[]? spatialCaveBytes = null;
+        uint spatialAttachAddr = 0u;
+        uint spatialTapAddr = 0u;
+        bool wantSpatialCave = !string.Equals(cfg.HwSpatialMode, "off", StringComparison.OrdinalIgnoreCase);
+        if (wantSpatialCave && fwPlan.HasSpatialCave &&
+            SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstffmpeg.so", fwPlan.FfSegments, fwPlan.SpatialCaveOffset, out uint scAddr, (uint)fwPlan.SpatialCaveLength) &&
+            ResolveSpatialCaveSymbols(musePid, allMaps, out var spSyms, out _) && spSyms != null)
+        {
+            spatialCaveRuntimeAddr = scAddr;
+            spatialCaveBytes = Trampoline.BuildSpatialCave(spSyms);
+            spatialAttachAddr = (spatialCaveRuntimeAddr + Trampoline.SPATIAL_ATTACH_REL) | 1u;
+            spatialTapAddr = (spatialCaveRuntimeAddr + Trampoline.SPATIAL_TAP_REL) | 1u;
+        }
+
         var patches = fwPlan.AllPatches;
         uint[] patchAddrs = new uint[patches.Count];
         bool[] skipPatch = new bool[patches.Count];
@@ -749,7 +850,10 @@ public static unsafe class MusePatcher
             hdrSeq: initHdrSeq, swChCellAvailable: swChCellOk,
             audioBufferSplitAvailable: Trampoline.HasAudioBufferSplitPlugin(),
             deviceCaps: deviceCaps, fwPlan: fwPlan,
-            swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null);
+            swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null,
+            spatialRingReady: false,
+            spatialAttachFnAddr: spatialAttachAddr,
+            spatialTapFnAddr: spatialTapAddr);
         byte[] initRegion = fwPlan.BuildInitRegion(initHdr);
 
         int fd = open($"/proc/{musePid}/mem", O_RDWR | O_CLOEXEC);
@@ -824,6 +928,36 @@ public static unsafe class MusePatcher
                 mmpcmCaveIsOurs  = curMmpcmCave.SequenceEqual(fwPlan.MmpcmCaveBytes);
                 if (!mmpcmCaveIsStock && !mmpcmCaveIsOurs)
                     return new PatchApplyResult(false, true, musePid, 0, false, false, "mmpcm-cave-unexpected-bytes");
+            }
+
+            bool spatialCaveNeedsWrite = false;
+            if (spatialCaveBytes != null && spatialCaveRuntimeAddr != 0u)
+            {
+                byte[] curSpatialCave = new byte[spatialCaveBytes.Length];
+                if (!ReadMem(fd, spatialCaveRuntimeAddr, curSpatialCave))
+                {
+                    spatialCaveBytes = null;
+                    spatialCaveRuntimeAddr = 0u;
+                    spatialAttachAddr = 0u;
+                    spatialTapAddr = 0u;
+                }
+                else
+                {
+                    bool spStock = IsZeroSlice(curSpatialCave, 0, curSpatialCave.Length);
+                    bool spOurs = curSpatialCave.AsSpan(0, Trampoline.CodeSpatialCave.Length).SequenceEqual(Trampoline.CodeSpatialCave);
+                    if (spStock)
+                        spatialCaveNeedsWrite = true;
+                    else if (spOurs)
+                        spatialCaveNeedsWrite = !curSpatialCave.SequenceEqual(spatialCaveBytes);
+                    else
+                    {
+                        // Fail-closed: leave unexpected bytes untouched and disable spatial hook
+                        spatialCaveBytes = null;
+                        spatialCaveRuntimeAddr = 0u;
+                        spatialAttachAddr = 0u;
+                        spatialTapAddr = 0u;
+                    }
+                }
             }
 
             // [M5]: Compute dynamic queue2 replacement bytes honoring VodBufferTuning & ComputeSafeRingBufferBytes()
@@ -924,6 +1058,8 @@ public static unsafe class MusePatcher
                     SwChOriginalHex = swChOrigHex,
                     MmpcmCaveAddress = mmpcmMap != null ? mmpcmCaveRuntimeAddr : 0UL,
                     MmpcmCaveLength = mmpcmMap != null ? fwPlan.MmpcmCaveBytes.Length : 0,
+                    SpatialCaveAddress = spatialCaveBytes != null ? spatialCaveRuntimeAddr : (curSavedPlan != null && curSavedPlan.Pid == musePid ? curSavedPlan.SpatialCaveAddress : 0UL),
+                    SpatialCaveLength = spatialCaveBytes != null ? spatialCaveBytes.Length : (curSavedPlan != null && curSavedPlan.Pid == musePid ? curSavedPlan.SpatialCaveLength : 0),
                     Entries = new List<AppliedPatchEntry>()
                 };
                 for (int i = 0; i < patches.Count; i++)
@@ -950,7 +1086,16 @@ public static unsafe class MusePatcher
             bool patchOk;
             if (regionIsOurs)
             {
-                if (!WriteHdrSeqlock(fd, musePid, museStartTime, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, swChCellOk, deviceCaps, fwPlan, swChCellOk ? swChRuntimeAddr : (uint?)null))
+                if (spatialCaveNeedsWrite && spatialCaveBytes != null && spatialCaveRuntimeAddr != 0u)
+                {
+                    if (!RunUnderSigStopBracket(musePid, () => WriteMem(fd, spatialCaveRuntimeAddr, spatialCaveBytes)))
+                    {
+                        spatialAttachAddr = 0u;
+                        spatialTapAddr = 0u;
+                    }
+                }
+
+                if (!WriteHdrSeqlock(fd, musePid, museStartTime, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, swChCellOk, deviceCaps, fwPlan, swChCellOk ? swChRuntimeAddr : (uint?)null, spatialRingReady: false, spatialAttachFnAddr: spatialAttachAddr, spatialTapFnAddr: spatialTapAddr))
                     return new PatchApplyResult(false, false, musePid, 0, false, false, "write-hdr-seqlock-failed");
 
                 if (mmpcmMap != null && mmpcmCaveIsStock)
@@ -1033,6 +1178,11 @@ public static unsafe class MusePatcher
                         }
                     }
 
+                    if (spatialCaveNeedsWrite && spatialCaveBytes != null && spatialCaveRuntimeAddr != 0u)
+                    {
+                        WriteMem(fd, spatialCaveRuntimeAddr, spatialCaveBytes);
+                    }
+
                     for (int i = 0; i < patches.Count; i++)
                     {
                         if (skipPatch[i]) continue;
@@ -1078,6 +1228,8 @@ public static unsafe class MusePatcher
             _cachedLiveFwPlan = fwPlan;
             _cachedLiveSwChOk = swChCellOk;
             _cachedLiveSwChAddr = swChCellOk ? swChRuntimeAddr : 0u;
+            _cachedLiveSpatialAttachAddr = spatialAttachAddr;
+            _cachedLiveSpatialTapAddr = spatialTapAddr;
             if (!regionIsOurs)
             {
                 _lastWrittenHdrPid = musePid;
@@ -1098,7 +1250,7 @@ public static unsafe class MusePatcher
         }
     }
 
-    private static bool WriteHdrSeqlock(int fd, int musePid, long museStartTime, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady, bool swChCellAvailable = true, DeviceCapabilities? deviceCaps = null, ResolvedFirmwarePlan? fwPlan = null, uint? swChRuntimeAddr = null)
+    private static bool WriteHdrSeqlock(int fd, int musePid, long museStartTime, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady, bool swChCellAvailable = true, DeviceCapabilities? deviceCaps = null, ResolvedFirmwarePlan? fwPlan = null, uint? swChRuntimeAddr = null, bool spatialRingReady = false, uint spatialAttachFnAddr = 0u, uint spatialTapFnAddr = 0u)
     {
         bool splitAvail = Trampoline.HasAudioBufferSplitPlugin();
         bool cacheMatchesTarget = _lastWrittenHdr != null &&
@@ -1110,7 +1262,7 @@ public static unsafe class MusePatcher
         if (cacheMatchesTarget && _lastWrittenHdr != null)
         {
             bool cachedMmpcm = BitConverter.ToUInt32(_lastWrittenHdr, 0x54) != 0;
-            byte[] candidate = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || cachedMmpcm, hdrSeq: 0u, swChCellAvailable: swChCellAvailable, audioBufferSplitAvailable: splitAvail, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChRuntimeAddr);
+            byte[] candidate = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || cachedMmpcm, hdrSeq: 0u, swChCellAvailable: swChCellAvailable, audioBufferSplitAvailable: splitAvail, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChRuntimeAddr, spatialRingReady: spatialRingReady, spatialAttachFnAddr: spatialAttachFnAddr, spatialTapFnAddr: spatialTapFnAddr);
             if (HdrPayloadEquals(candidate, _lastWrittenHdr))
                 return true;
         }
@@ -1125,7 +1277,7 @@ public static unsafe class MusePatcher
         byte[] mmpcmBytes = new byte[4];
         bool curMmpcm = ReadMem(fd, hdrMuseAddr + 0x54u, mmpcmBytes) && BitConverter.ToUInt32(mmpcmBytes, 0) != 0;
 
-        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq, swChCellAvailable: swChCellAvailable, audioBufferSplitAvailable: splitAvail, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChRuntimeAddr);
+        byte[] hdr = Trampoline.BuildHdr(mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady || curMmpcm, hdrSeq: oddSeq, swChCellAvailable: swChCellAvailable, audioBufferSplitAvailable: splitAvail, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChRuntimeAddr, spatialRingReady: spatialRingReady, spatialAttachFnAddr: spatialAttachFnAddr, spatialTapFnAddr: spatialTapFnAddr);
 
         // 3-step seqlock:
         //   1) odd seq+1 -> signals readers (CodeProbe / Code3B) that a write is in progress
@@ -1355,7 +1507,8 @@ public static unsafe class MusePatcher
         bool mmpcmReady = true,
         DeviceCapabilities? deviceCaps = null,
         uint? knownSwChRuntimeAddr = null,
-        long knownMuseStartTime = -1)
+        long knownMuseStartTime = -1,
+        bool spatialRingReady = false)
     {
         if (musePid <= 1 || mmfBase == 0 || hdrMuseAddr == 0 || syms == null) return false;
         lock (PatchLock)
@@ -1416,7 +1569,7 @@ public static unsafe class MusePatcher
             if (fd < 0) return false;
             try
             {
-                return WriteHdrSeqlock(fd, musePid, museStart, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null);
+                return WriteHdrSeqlock(fd, musePid, museStart, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null, spatialRingReady: spatialRingReady, spatialAttachFnAddr: _cachedLiveSpatialAttachAddr, spatialTapFnAddr: _cachedLiveSpatialTapAddr);
             }
             finally
             {
@@ -1466,6 +1619,8 @@ public static unsafe class MusePatcher
         byte[]? swChOrig = null;
         uint mmpcmCaveAddr = 0u;
         int mmpcmCaveLen = Trampoline.MmpcmCave.Length;
+        uint spatialCaveAddr = 0u;
+        int spatialCaveLen = Trampoline.SPATIAL_CAVE_LEN;
         string? mmfDiskPath = mmfMap?.Path;
         uint regionDiskOff = 0u;
         bool hasRegionDiskOff = false;
@@ -1488,6 +1643,8 @@ public static unsafe class MusePatcher
                 swChOrig = Compat.FromHexString(savedPlan.SwChOriginalHex);
             mmpcmCaveAddr = (uint)savedPlan.MmpcmCaveAddress;
             mmpcmCaveLen = savedPlan.MmpcmCaveLength > 0 ? savedPlan.MmpcmCaveLength : Trampoline.MmpcmCave.Length;
+            spatialCaveAddr = (uint)savedPlan.SpatialCaveAddress;
+            spatialCaveLen = savedPlan.SpatialCaveLength > 0 ? savedPlan.SpatialCaveLength : Trampoline.SPATIAL_CAVE_LEN;
         }
         else
         {
@@ -1526,9 +1683,14 @@ public static unsafe class MusePatcher
                 mmpcmCaveAddr = mcAddr;
                 mmpcmCaveLen = fwPlan.MmpcmCaveBytes.Length;
             }
+            if (ffMap != null && fwPlan.HasSpatialCave && SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstffmpeg.so", fwPlan.FfSegments, fwPlan.SpatialCaveOffset, out uint spcAddr, (uint)fwPlan.SpatialCaveLength))
+            {
+                spatialCaveAddr = spcAddr;
+                spatialCaveLen = fwPlan.SpatialCaveLength;
+            }
         }
 
-        int total = restoreEntries.Count + (regionAddr != 0 ? 1 : 0) + (mmpcmMap != null && mmpcmCaveAddr != 0 ? 1 : 0);
+        int total = restoreEntries.Count + (regionAddr != 0 ? 1 : 0) + (mmpcmMap != null && mmpcmCaveAddr != 0 ? 1 : 0) + (ffMap != null && spatialCaveAddr != 0 ? 1 : 0);
         int fd = open($"/proc/{musePid}/mem", O_RDWR | O_CLOEXEC);
         if (fd < 0)
             return new PatchRestoreResult(false, musePid, 0, total, $"open-mem-failed:errno={Marshal.GetLastWin32Error()}");
@@ -1656,6 +1818,22 @@ public static unsafe class MusePatcher
                     {
                         byte[] rb = new byte[mmpcmCaveLen];
                         if (ReadMem(fd, mmpcmCaveAddr, rb) && rb.SequenceEqual(stockCave))
+                            ok++;
+                    }
+                }
+
+                if (ffMap != null && spatialCaveAddr != 0)
+                {
+                    byte[] stockSpatial = new byte[spatialCaveLen];
+                    byte[] curSpatial = new byte[spatialCaveLen];
+                    if (ReadMem(fd, spatialCaveAddr, curSpatial) && curSpatial.SequenceEqual(stockSpatial))
+                    {
+                        ok++;
+                    }
+                    else if (WriteMem(fd, spatialCaveAddr, stockSpatial))
+                    {
+                        byte[] rb = new byte[spatialCaveLen];
+                        if (ReadMem(fd, spatialCaveAddr, rb) && rb.SequenceEqual(stockSpatial))
                             ok++;
                     }
                 }
@@ -2102,6 +2280,8 @@ public static unsafe class MusePatcher
         public string SwChOriginalHex { get; set; } = "";
         public ulong MmpcmCaveAddress { get; set; }
         public int MmpcmCaveLength { get; set; }
+        public ulong SpatialCaveAddress { get; set; }
+        public int SpatialCaveLength { get; set; }
         public List<AppliedPatchEntry> Entries { get; set; } = new();
     }
 

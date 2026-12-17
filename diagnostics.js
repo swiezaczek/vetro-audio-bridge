@@ -163,6 +163,10 @@ function formatFullReport(info) {
         var srcTag = info.mainOutSource != null ? (String(info.mainOutSource) + (info.mainOutSourceName ? ('/' + info.mainOutSourceName) : '')) : (info.mainOutSourceName || 'unknown');
         lines.push('HDMI-IN: ' + String(hp.state || 'unknown') + (hp.reason ? (' (' + hp.reason + ')') : '') + ' | loopback=' + Boolean(hp.loopbackActive) + ' | edid=' + Boolean(hp.edidHooked) + ' | port=' + (hp.activePort != null ? hp.activePort : 'none') + ' | mainOutSrc=' + srcTag);
     }
+    if (info.spatialBridge && typeof info.spatialBridge === 'object') {
+        var sb = info.spatialBridge;
+        lines.push('HW-Spatial: mode=' + String(sb.mode || 'off') + ' | state=' + String(sb.state || 'disabled') + ' | codec=' + String(sb.codec || 'none') + ' | atmos=' + Boolean(sb.atmosPresent) + ' | frames=' + Number(sb.framesSent || 0) + ' | underruns=' + Number(sb.underruns || 0) + ' | alsaOk=' + Boolean(sb.alsaDiscoveryOk) + ' | kmod=' + Boolean(sb.moduleLoaded) + (sb.failClosedReason ? (' | reason=' + sb.failClosedReason) : ''));
+    }
     lines.push(
         '',
         '--- System Probe ---',

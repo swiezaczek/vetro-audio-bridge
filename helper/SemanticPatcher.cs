@@ -44,6 +44,10 @@ public sealed class ResolvedFirmwarePlan
     public byte[] MmpcmCaveBytes { get; set; } = Array.Empty<byte>();
     public int MmpcmMaxLatenessCount { get; set; }
 
+    public bool HasSpatialCave { get; set; }
+    public uint SpatialCaveOffset { get; set; }
+    public int SpatialCaveLength { get; set; }
+
     public byte[] Code3B { get; set; } = Array.Empty<byte>();
     public byte[] CodeAutoplugAc3 { get; set; } = Array.Empty<byte>();
     public byte[] Code3A { get; set; } = Array.Empty<byte>();
@@ -198,7 +202,7 @@ public static class SemanticPatcher
             if (ffElf == null) return Fail($"ff-elf:{ffErr}");
             plan.FfSha256 = ffSha;
             plan.FfSegments = ffElf.LoadSegments;
-            var ffRes = DiscoverFfmpeg(ffElf);
+            var ffRes = DiscoverFfmpeg(ffElf, plan);
             ffElf = null; ffBytes = null!;
             if (!ffRes.Ok) return Fail(ffRes.Error);
 
@@ -308,7 +312,7 @@ public static class SemanticPatcher
         plan.MmfSha256 = mmfSha; plan.FfSha256 = ffSha; plan.MmpcmSha256 = mmpcmSha;
         plan.MmfSegments = mmfElf.LoadSegments; plan.FfSegments = ffElf.LoadSegments; plan.MmpcmSegments = mmpcmElf.LoadSegments;
 
-        var ffRes = DiscoverFfmpeg(ffElf);
+        var ffRes = DiscoverFfmpeg(ffElf, plan);
         if (!ffRes.Ok) return Fail(ffRes.Error);
         var mmfRes = DiscoverMmfPlayer(mmfElf, plan);
         if (!mmfRes.Ok) return Fail(mmfRes.Error);
@@ -327,7 +331,7 @@ public static class SemanticPatcher
     // =========================================================================
     //  libgstffmpeg.so Discovery (3 mandatory sites: ff_truehd, ff_dts_1, ff_dts_2)
     // =========================================================================
-    private static (bool Ok, string Error, List<PatchDef> Patches) DiscoverFfmpeg(Elf32ArmImage elf)
+    private static (bool Ok, string Error, List<PatchDef> Patches) DiscoverFfmpeg(Elf32ArmImage elf, ResolvedFirmwarePlan plan)
     {
         var patches = new List<PatchDef>(3);
         if (!elf.ContainsAscii("audio/x-true-hd") || !elf.ContainsAscii("audio/x-dts"))
@@ -392,6 +396,14 @@ public static class SemanticPatcher
             dts2BranchOff,
             SliceCopy(elf.Data, (int)dts2BranchOff, 2),
             EncodeB16(dts2BranchVa, dts2TargetVa)));
+
+        // Optional single-page r-xp zero-cave in libgstffmpeg.so for HW 3D Spatial ES tap (684 B; fail-closed if absent)
+        if (TryFindSinglePageZeroCave(elf, Trampoline.SPATIAL_CAVE_LEN, Trampoline.OFF_FF_SPATIAL_CAVE, out uint spatialCaveOff, out _))
+        {
+            plan.HasSpatialCave = true;
+            plan.SpatialCaveOffset = spatialCaveOff;
+            plan.SpatialCaveLength = Trampoline.SPATIAL_CAVE_LEN;
+        }
 
         return (true, "", patches);
     }

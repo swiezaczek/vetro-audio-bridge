@@ -50,7 +50,7 @@ function delayMs(ms) {
 }
 
 function expectedHelperFingerprint(cfg) {
-    return [
+    var parts = [
         cfg.enabled ? 'true' : 'false',
         cfg.soundMode,
         cfg.cinemaStyle,
@@ -71,7 +71,14 @@ function expectedHelperFingerprint(cfg) {
         cfg.eac3DialogBoost ? 'true' : 'false',
         cfg.hdmiPassthrough ? 'true' : 'false',
         cfg.hdmiPassthroughEdid ? 'true' : 'false'
-    ].join('|');
+    ];
+    var spMode = cfg.hwSpatialMode || 'off';
+    var spFb = cfg.hwSpatialAutoFallback !== false;
+    var spDelay = Number(cfg.hwAudioDelayMs || 0);
+    if (spMode !== 'off' || !spFb || spDelay !== 0) {
+        parts.push(spMode, spFb ? 'true' : 'false', String(spDelay));
+    }
+    return parts.join('|');
 }
 
 function isNightAgcActiveConfig(cfg) {
@@ -1336,6 +1343,7 @@ module.exports = function (ctx) {
                         output: h.output || 'unknown',
                         activePath: h.activePath || 'idle',
                         hdmiPassthrough: h.hdmiPassthrough || null,
+                        spatialBridge: h.spatialBridge || null,
                         mainOutSource: h.mainOutSource != null ? h.mainOutSource : null,
                         mainOutSourceName: h.mainOutSourceName || '',
                         systemProbe: sysOut,

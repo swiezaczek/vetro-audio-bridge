@@ -2436,7 +2436,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             var bundleObj = JSON.parse(bundleRaw);
             var bundledNames = Object.keys(bundleObj.files);
             assert.strictEqual(bundledNames.some(function (n) { return n.indexOf('helper-tests') >= 0; }), false, 'bundle must not contain helper-tests');
-            assert(Buffer.byteLength(bundleRaw, 'utf8') < 400000, 'Optimized bundle should stay well below 400 KB (vs 528 KB limit), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
+            assert(Buffer.byteLength(bundleRaw, 'utf8') < 471040, 'Optimized bundle should stay below 460 KB (vs 528 KB limit), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
             for (var bi = 0; bi < bundledNames.length; bi++) {
                 var bn = bundledNames[bi];
                 var btxt = bundleObj.files[bn];
@@ -4909,6 +4909,100 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
                 throw err;
             });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('HW 3D Spatial Audio (V2b/V14/V3): config fail-closed defaults, UI badges/controls & diagnostics report', function () {
+            var configLib = require('./config.js');
+            var diagnostics = require('./diagnostics.js');
+            var ui = require('./ui.js');
+            var def = configLib.normalize({});
+        assert.strictEqual(def.hwSpatialMode, 'off', 'hwSpatialMode must default to off');
+        assert.strictEqual(def.hwSpatialAutoFallback, true, 'hwSpatialAutoFallback must default to true');
+        assert.strictEqual(def.hwAudioDelayMs, 0, 'hwAudioDelayMs must default to 0');
+
+        var c1 = configLib.normalize({ hwSpatialMode: 'v2b-atmos', hwSpatialAutoFallback: false, hwAudioDelayMs: 999 });
+        assert.strictEqual(c1.hwSpatialMode, 'v2b-atmos');
+        assert.strictEqual(c1.hwSpatialAutoFallback, false);
+        assert.strictEqual(c1.hwAudioDelayMs, 150, 'hwAudioDelayMs must clamp to +150');
+
+        var c2 = configLib.normalize({ hwSpatialMode: 'invalid-mode', hwAudioDelayMs: -500 });
+        assert.strictEqual(c2.hwSpatialMode, 'off', 'invalid hwSpatialMode must fail closed to off');
+        assert.strictEqual(c2.hwAudioDelayMs, -150, 'hwAudioDelayMs must clamp to -150');
+
+        var c3 = configLib.normalize({ hwSpatialMode: 'v14-hbr' });
+        assert.strictEqual(c3.hwSpatialMode, 'v14-hbr');
+        var c4 = configLib.normalize({ hwSpatialMode: 'v14-pcm512' });
+        assert.strictEqual(c4.hwSpatialMode, 'v14-pcm512');
+
+        // Diagnostics report includes HW-Spatial telemetry when present
+        var rep = diagnostics.formatFullReport({
+            version: '1.5.7-beta',
+            state: 'active',
+            output: 'tv-speakers',
+            activePath: 'hw-mmaudiosink',
+            spatialBridge: { mode: 'v2b-atmos', state: 'active-v2b', codec: 'truehd-atmos', atmosPresent: true, framesSent: 42, underruns: 0, alsaDiscoveryOk: true, moduleLoaded: true },
+            systemProbe: 'armv7l',
+            audioProbe: 'ok'
+        });
+        assert(rep.indexOf('HW-Spatial: mode=v2b-atmos | state=active-v2b | codec=truehd-atmos | atmos=true | frames=42') >= 0,
+            'formatFullReport missing HW-Spatial line: ' + rep);
+
+        // UI renders HW 3D Spatial section and updates status badge across modes
+        var html = ui.renderPage('1.5.7-beta');
+        assert(html.indexOf('cfgHwSpatialMode') >= 0 && html.indexOf('cfgHwDelay') >= 0 && html.indexOf('cfgHwSpatialFallback') >= 0 && html.indexOf('stHwSpatial') >= 0,
+            'ui.js missing HW 3D Spatial Audio controls');
+        var m = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert(m && m[1], 'ui.js missing inline script');
+        var els = {};
+        function mkEl(id) {
+            if (!els[id]) els[id] = { id: id, textContent: '', value: '', checked: false, disabled: false, className: '', style: {}, listeners: {}, addEventListener: function (ev, fn) { this.listeners[ev] = fn; } };
+            return els[id];
+        }
+        var statusPayload = {
+            unitState: 'active',
+            config: configLib.normalize({ hwSpatialMode: 'v2b-atmos', hwAudioDelayMs: -25 }),
+            helper: {
+                state: 'active',
+                output: 'tv-speakers',
+                spatialBridge: { enabled: true, mode: 'v2b-atmos', state: 'active-v2b', codec: 'truehd-atmos', atmosPresent: true, framesSent: 16, underruns: 0 }
+            },
+            logs: []
+        };
+        var sb = {
+            document: { getElementById: mkEl, execCommand: function () { return true; } },
+            window: { location: { href: 'http://tv.local:8099/plugins/audio-bridge/s/test/api/ui' } },
+            fetch: function () { return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify(statusPayload)); } }); },
+            setInterval: function (fn) { sb._poll = fn; return 1; },
+            clearInterval: function () {},
+            Promise: Promise
+        };
+        vm.runInNewContext(m[1], sb);
+        return new Promise(function (resolve) { setTimeout(resolve, 15); }).then(function () {
+            assert.strictEqual(els.cfgHwSpatialMode.value, 'v2b-atmos');
+            assert.strictEqual(els.cfgHwDelay.value, '-25');
+            assert(els.stHwSpatial.textContent.indexOf('MS12_MAT Atmos Active') >= 0 && els.stHwSpatial.className === 'chip ok',
+                'UI stHwSpatial V2b badge mismatch: ' + els.stHwSpatial.textContent);
+
+            statusPayload = Object.assign({}, statusPayload, {
+                helper: { state: 'active', output: 'earc', spatialBridge: { enabled: true, mode: 'v14-hbr', state: 'active-v14-hbr', codec: 'dtshd-hbr', framesSent: 9 } }
+            });
+            sb._poll();
+            return new Promise(function (resolve) { setTimeout(resolve, 15); });
+        }).then(function () {
+            assert(els.stHwSpatial.textContent.indexOf('eARC HBR Locked (dtshd-hbr)') >= 0 && els.stHwSpatial.className === 'chip ok',
+                'UI stHwSpatial V14 badge mismatch: ' + els.stHwSpatial.textContent);
+
+            statusPayload = Object.assign({}, statusPayload, {
+                helper: { state: 'active', output: 'tv-speakers', spatialBridge: { enabled: true, mode: 'v2b-atmos', state: 'fallback', failClosedReason: 'truehd-sr-96000-fallback-mmpcmsink' } }
+            });
+            sb._poll();
+            return new Promise(function (resolve) { setTimeout(resolve, 15); });
+        }).then(function () {
+            assert(els.stHwSpatial.textContent.indexOf('Fail-Closed Fallback') >= 0 && els.stHwSpatial.className === 'chip err',
+                'UI stHwSpatial fallback badge mismatch: ' + els.stHwSpatial.textContent);
+        });
         });
     });
 

@@ -2312,6 +2312,9 @@ public static partial class TestRunner
             TvDspGuard.ResetForTest();
         }
 
+        // 22. Hardware 3D Spatial Audio (V2b MS12_MAT, V14 eARC HBR/PCM, V3 CA=0x2F, IEC-61937 0-alloc, AlsaKernelDiscovery & KoHollower)
+        RunSpatialTests(Assert);
+
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             ok = true,

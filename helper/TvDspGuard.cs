@@ -848,7 +848,8 @@ public static class TvDspGuard
         DateTime? inactiveSinceUtc,
         DateTime nowUtc,
         bool mainOutMuted = false,
-        bool preRollActive = false)
+        bool preRollActive = false,
+        bool hwSpatialV2bActive = false)
     {
         if (!enabled)
         {
@@ -866,17 +867,19 @@ public static class TvDspGuard
         {
             return (currentlyEngaged ? "restore-now" : "noop", "standby", "standby-external");
         }
-        if (mainOutSource == 11)
+        if (mainOutSource == 11 && !hwSpatialV2bActive)
         {
             return (currentlyEngaged ? "restore-now" : "noop", "standby", "standby-dec1");
         }
 
-        bool playbackActive = sinks.MmpcmOpen || sinks.HwComprOpen || (mainOutSource == 10 && (dec0Locked || !mainOutMuted || preRollActive));
+        bool playbackActive = hwSpatialV2bActive || sinks.MmpcmOpen || sinks.HwComprOpen || (mainOutSource == 10 && (dec0Locked || !mainOutMuted || preRollActive));
         if (playbackActive)
         {
-            string pathTag = sinks.MmpcmOpen
-                ? "engaged-mmpcmsink"
-                : (sinks.HwComprOpen ? "engaged-hw-codec" : "engaged-plusplayer");
+            string pathTag = hwSpatialV2bActive
+                ? "engaged-hw-ms12-atmos"
+                : (sinks.MmpcmOpen
+                    ? "engaged-mmpcmsink"
+                    : (sinks.HwComprOpen ? "engaged-hw-codec" : "engaged-plusplayer"));
             return ("engage", "active", pathTag);
         }
 
@@ -962,18 +965,25 @@ public static class TvDspGuard
         MuseSinkSnapshot sinks,
         DateTime? nowUtc = null,
         int? swChannels = null,
-        bool alsaMonitorQuiet = false)
+        bool alsaMonitorQuiet = false,
+        bool hwSpatialV2bActive = false)
     {
         cfg.Clamp();
         TvDspGuardMode mode = ParseMode(cfg.TvDspGuardMode);
         DateTime now = nowUtc ?? DateTime.UtcNow;
 
+        // When V2b HW Dolby MS12 Atmos is active on TV Speakers, treat as native HW MS12 Atmos
+        // (never force SW mmpcmsink profile or suppress hardware DAP/OTS virtualization).
+        var effectiveSinks = hwSpatialV2bActive
+            ? sinks with { MmpcmOpen = false, HwComprOpen = true }
+            : sinks;
+
         lock (_guardLock)
         {
             _configuredMode = mode;
             _lastSoundMode = cfg.SoundMode;
-            _lastMmpcmActive = sinks.MmpcmOpen;
-            bool effectiveAtmos = output.AtmosPresent && !sinks.MmpcmOpen;
+            _lastMmpcmActive = effectiveSinks.MmpcmOpen;
+            bool effectiveAtmos = (output.AtmosPresent && !effectiveSinks.MmpcmOpen) || hwSpatialV2bActive;
             _lastAtmosPresent = effectiveAtmos;
             bool standalone = output.IsStandaloneTvSpeakers;
             if (standalone)
@@ -984,10 +994,10 @@ public static class TvDspGuard
 
             // Detect new stream opens (MmpcmOpen/HwComprOpen/Dec0Locked false->true, active path change, or codec change)
             var (streamOpened, transitionReason, activePath) = DetectStreamTransition(
-                sinks, output, _hasStreamBaseline, _prevMmpcmOpen, _prevHwComprOpen, _prevActivePath, _prevDec0Codec, _prevDec0Locked);
+                effectiveSinks, output, _hasStreamBaseline, _prevMmpcmOpen, _prevHwComprOpen, _prevActivePath, _prevDec0Codec, _prevDec0Locked);
             _hasStreamBaseline = true;
-            _prevMmpcmOpen = sinks.MmpcmOpen;
-            _prevHwComprOpen = sinks.HwComprOpen;
+            _prevMmpcmOpen = effectiveSinks.MmpcmOpen;
+            _prevHwComprOpen = effectiveSinks.HwComprOpen;
             _prevDec0Locked = output.Dec0Locked;
             _prevActivePath = activePath;
             _prevDec0Codec = output.Dec0Codec;
@@ -1030,13 +1040,13 @@ public static class TvDspGuard
             bool preRollActive = _preRollActiveUntilUtc.HasValue && now < _preRollActiveUntilUtc.Value && output.MainOutSource == 10;
 
             // Never double-stack vocal EQ / numid=172 with CodeProbe discrete FC mix-matrix (SW 3.0/5.0/5.1/7.1)!
-            // Allow vocal filter / C500 EQ on HW mmaudiosink, PlusPlayer, and SW 1.0/2.0/4.0 Quad.
-            bool allow7BandEq = ShouldAllow7BandEq(sinks, output, plan, swChannels);
+            // Allow vocal filter / C500 EQ on HW mmaudiosink, PlusPlayer, HW MS12 V2b Atmos, and SW 1.0/2.0/4.0 Quad.
+            bool allow7BandEq = ShouldAllow7BandEq(effectiveSinks, output, plan, swChannels);
             int[]? targetEqDeltas = ComputeTargetEqDeltasDb(cfg, allow7BandEq, mode);
             int targetAi = ComputeTargetAiScene(cfg, mode, allow7BandEq);
             int targetSm = ComputeTargetSoundMode(cfg, mode, allow7BandEq);
             int targetAv = ComputeTargetAutoVolume(cfg, mode, allow7BandEq);
-            bool target3d = ComputeTarget3dSound(cfg, mode, targetAi);
+            bool target3d = !hwSpatialV2bActive && ComputeTarget3dSound(cfg, mode, targetAi);
             string? targetAiSound = ComputeTargetAiSoundFilter(cfg, mode, allow7BandEq, targetAi);
             bool wantNight = mode != TvDspGuardMode.Off && (cfg.SoundMode == "night" || cfg.NightMode) && targetAv == 1;
             bool wantGuardOverrides = mode != TvDspGuardMode.Off;
@@ -1044,8 +1054,8 @@ public static class TvDspGuard
 
             var (action, nextState, detail) = EvaluateTransition(
                 cfg.Enabled, cfg.SoundMode, mode, hasAnyAvocWork,
-                standalone, output.MainOutSource, output.Dec0Locked, sinks,
-                _engaged, _inactiveSinceUtc, now, output.MainOutMuted, preRollActive);
+                standalone, output.MainOutSource, output.Dec0Locked, effectiveSinks,
+                _engaged, _inactiveSinceUtc, now, output.MainOutMuted, preRollActive, hwSpatialV2bActive);
 
             if (action == "engage")
             {
@@ -1306,7 +1316,7 @@ public static class TvDspGuard
                 _lastDetail = _restoreDirty ? $"{detail}-restore-retry" : detail;
             }
 
-            return GetOrBuildSnapshotLocked(FormatMode(mode), sinks.MmpcmOpen, effectiveAtmos);
+            return GetOrBuildSnapshotLocked(FormatMode(mode), effectiveSinks.MmpcmOpen, effectiveAtmos);
         }
     }
 

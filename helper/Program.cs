@@ -38,6 +38,14 @@ public static class Program
                 return RunDiscoverCheck(args);
             case "--hdmi-discover-check":
                 return RunHdmiDiscoverCheck(args);
+            case "--alsa-discover-check":
+                return RunAlsaDiscoverCheck(args);
+            case "--spatial-step0-ro":
+                return RunSpatialStep0Ro();
+            case "--spatial-v2b-silent-test":
+                return RunSpatialV2bSilentTest(args);
+            case "--spatial-v12-loopback-test":
+                return RunSpatialV12LoopbackTest(args);
             case "--bench-native":
                 return RunBenchNative(args);
             case "--smoke-play":
@@ -242,6 +250,447 @@ public static class Program
             emitted = emitted.Count > 0 ? emitted : null
         }, JsonOpts));
         return plan.Ok ? 0 : 1;
+    }
+
+    private static int RunAlsaDiscoverCheck(string[] args)
+    {
+        string cmacPath, alsaPath, hdmiPath;
+        string? emitDir = null;
+        var positional = new List<string>();
+        for (int i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--emit-dir" && i + 1 < args.Length) emitDir = args[++i];
+            else positional.Add(args[i]);
+        }
+
+        if (positional.Count == 0 && Compat.IsLinux())
+        {
+            (cmacPath, alsaPath, hdmiPath) = LinuxSpatialSysOps.ResolveKernelPaths();
+        }
+        else if (positional.Count >= 3)
+        {
+            cmacPath = positional[0];
+            alsaPath = positional[1];
+            hdmiPath = positional[2];
+        }
+        else
+        {
+            Console.Error.WriteLine("Usage: --alsa-discover-check [<cmac.ko> <sdp_alsa.ko> <sdp_hdmi.ko>] [--emit-dir <dir>]");
+            return 2;
+        }
+
+        var plan = AlsaKernelDiscovery.DiscoverFromFiles(cmacPath, alsaPath, hdmiPath, computeSha256: true);
+        var emitted = new Dictionary<string, object>();
+        if (plan.Ok && !string.IsNullOrEmpty(emitDir))
+        {
+            Directory.CreateDirectory(emitDir);
+            byte[] roKo = KoHollower.BuildSpatialStep0RoModule(plan);
+            byte[] spKo = KoHollower.BuildSpatialRingModule(plan);
+            File.WriteAllBytes(Path.Combine(emitDir, "vab_sp_ro.ko"), roKo);
+            File.WriteAllBytes(Path.Combine(emitDir, "vab_spatial.ko"), spKo);
+            emitted["vab_sp_ro.ko"] = new { bytes = roKo.Length, sha256 = Compat.Sha256HexLower(roKo) };
+            emitted["vab_spatial.ko"] = new { bytes = spKo.Length, sha256 = Compat.Sha256HexLower(spKo) };
+        }
+
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok = plan.Ok,
+            failClosedReason = plan.FailClosedReason,
+            vermagic = plan.Vermagic,
+            firmwareKey = plan.FirmwareKey,
+            alsaAnchorOff = $"0x{plan.AnchorSymOff:x}",
+            spdifOutFormatGetOff = $"0x{plan.SpdifOutFormatGetOff:x}",
+            spdifBypassRelOff = $"0x{plan.SpdifBypassRelOff:x}",
+            prevSpdifBypassRelOff = $"0x{plan.PrevSpdifBypassRelOff:x}",
+            hasHdmiV3Info = plan.HasHdmiV3Info,
+            drvHrxOffset = $"0x{plan.DrvHrxOffset:x}",
+            hrxHdmiRegsOffset = $"0x{plan.HrxHdmiRegsOffset:x}",
+            hasDebugfsExports = plan.HasDebugfsExports,
+            hasCopyUserExports = plan.HasCopyUserExports,
+            emitted = emitted.Count > 0 ? emitted : null
+        }, JsonOpts));
+        return plan.Ok ? 0 : 1;
+    }
+
+    private static int RunSpatialStep0Ro()
+    {
+        if (!Compat.IsLinux())
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = "linux-only" }, JsonOpts));
+            return 2;
+        }
+        var sys = new LinuxSpatialSysOps();
+        var plan = sys.RunDiscovery();
+        if (!plan.Ok)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = plan.FailClosedReason }, JsonOpts));
+            return 1;
+        }
+        byte[] roKo = KoHollower.BuildSpatialStep0RoModule(plan);
+        int rc = sys.FinitModule(KoHollower.ModNameSpatialRo, roKo, out int errno);
+        bool stillLoaded = sys.IsModuleLoaded(KoHollower.ModNameSpatialRo);
+        if (stillLoaded) sys.DeleteModule(KoHollower.ModNameSpatialRo, out _);
+        bool ok = rc != 0 && errno == 125 && !stillLoaded;
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok,
+            rc,
+            errno,
+            expectedErrno = 125,
+            stillLoaded,
+            koBytes = roKo.Length,
+            vermagic = plan.Vermagic
+        }, JsonOpts));
+        return ok ? 0 : 1;
+    }
+
+    private static int RunSpatialV2bSilentTest(string[] args)
+    {
+        if (!Compat.IsLinux())
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = "linux-only" }, JsonOpts));
+            return 2;
+        }
+        string? spdifPath = null;
+        bool skipDecUse = false;
+        bool silentNoSetPort = false;
+        bool probeV11 = false;
+        bool dspDbg = false;
+        int maxFrames = 16;
+        int holdMs = 300;
+        int keepOpenMs = 0;
+        int paceMs = 0; // 0 = push burst without underrun pause; >0 = pace after prefill
+        int prefillFrames = 8;
+        int frameBytes = Iec61937Packer.MatFrameBytes;
+        int startDelayMs = 30;
+        for (int i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--skip-dec-use") skipDecUse = true;
+            else if (args[i] == "--no-setport") silentNoSetPort = true;
+            else if (args[i] == "--probe-v11") probeV11 = true;
+            else if (args[i] == "--dsp-dbg") dspDbg = true;
+            else if (args[i] == "--frames" && i + 1 < args.Length && int.TryParse(args[i + 1], out int mf)) { maxFrames = Math.Clamp(mf, 1, 200); i++; }
+            else if (args[i] == "--hold-ms" && i + 1 < args.Length && int.TryParse(args[i + 1], out int hm)) { holdMs = Math.Clamp(hm, 50, 10000); i++; }
+            else if (args[i] == "--keep-open-ms" && i + 1 < args.Length && int.TryParse(args[i + 1], out int kom)) { keepOpenMs = Math.Clamp(kom, 0, 30000); i++; }
+            else if (args[i] == "--pace-ms" && i + 1 < args.Length && int.TryParse(args[i + 1], out int pm)) { paceMs = Math.Clamp(pm, 0, 200); i++; }
+            else if (args[i] == "--prefill" && i + 1 < args.Length && int.TryParse(args[i + 1], out int pf)) { prefillFrames = Math.Clamp(pf, 0, 28); i++; }
+            else if (args[i] == "--frame-bytes" && i + 1 < args.Length && int.TryParse(args[i + 1], out int fb)) { frameBytes = Math.Clamp(fb & ~3, 4096, 65536); i++; }
+            else if (args[i] == "--start-delay-ms" && i + 1 < args.Length && int.TryParse(args[i + 1], out int sd)) { startDelayMs = Math.Clamp(sd, 0, 500); i++; }
+            else if (!args[i].StartsWith("--", StringComparison.Ordinal)) spdifPath = args[i];
+        }
+
+        var sys = new LinuxSpatialSysOps();
+        var plan = sys.RunDiscovery();
+        if (!plan.Ok)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = plan.FailClosedReason }, JsonOpts));
+            return 1;
+        }
+
+        byte[] spdifData;
+        if (!string.IsNullOrEmpty(spdifPath) && File.Exists(spdifPath))
+            spdifData = File.ReadAllBytes(spdifPath);
+        else
+        {
+            spdifData = new byte[Iec61937Packer.MatFrameBytes];
+            Iec61937Packer.WritePauseBurst(spdifData, bigEndian16: true, Iec61937Packer.MatFrameBytes);
+        }
+
+        sys.EnsureDebugfsMounted();
+        byte[] ko = KoHollower.BuildSpatialRingModule(plan);
+        int finitRc = sys.FinitModule(KoHollower.ModNameSpatial, ko, out int finitErr);
+        if (finitRc != 0)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, step = "finit", finitRc, finitErr }, JsonOpts));
+            return 1;
+        }
+
+        int fd = -1;
+        try
+        {
+            fd = sys.OpenDebugfs(out int openErr);
+            if (fd < 0)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new { ok = false, step = "open", openErr }, JsonOpts));
+                return 1;
+            }
+
+            byte[] cmdBuf = new byte[VabProtocol.CMD_HDR_SIZE + Math.Max(Iec61937Packer.MatFrameBytes, frameBytes)];
+            byte[] stBuf = new byte[VabKernelStatus.SIZE];
+
+            // arg0: bit0=silentV11, bit1=skipDecUse, bit2=dspDbg (diag TDSP0+TDSP1 printf ring dump on OP_STOP)
+            uint v2bFlags = (silentNoSetPort ? 1u : 0u) | (skipDecUse ? 2u : 0u) | (dspDbg ? 4u : 0u);
+            Console.Error.WriteLine($"[v2b] step=OP_START_V2B flags={v2bFlags}"); Console.Error.Flush();
+            VabProtocol.WriteCmdHeader(cmdBuf, VabProtocol.OP_START_V2B, arg0: v2bFlags, arg1: 0u);
+            int startRc = sys.WriteDebugfs(fd, cmdBuf.AsSpan(0, VabProtocol.CMD_HDR_SIZE), out int startErr);
+            Console.Error.WriteLine($"[v2b] step=OP_START_V2B_DONE rc={startRc} err={startErr}"); Console.Error.Flush();
+            if (startDelayMs > 0) sys.SleepMs(startDelayMs); // wait past TDSP0 "I2S Rx Input Buffer Clear" (~8ms)
+            sys.ReadDebugfs(fd, stBuf, out _);
+            var stStart = VabKernelStatus.Parse(stBuf);
+            Console.Error.WriteLine($"[v2b] step=READ_START rp=0x{stStart.Vr2438Rp:x} wp=0x{stStart.Vr243cWp:x} codec={stStart.Dec0Codec} flags=0x{stStart.StateFlags:x}"); Console.Error.Flush();
+
+            // NOTE: Standalone comprC2D2 capture without comprC2D0 dereferences NULL gptr_es_param[0] in sdp_compress_decoder_read!
+            // Keep V11 capture opt-in ONLY when safe (disabled standalone here to prevent kernel NULL deref).
+            int v11TotalBytes = 0;
+            int v11NonZeroBytes = 0;
+            bool v11Opened = false;
+            _ = probeV11;
+
+            int totalFrames = Math.Min(maxFrames, Math.Max(1, spdifData.Length / frameBytes));
+            int pushed = 0;
+            uint maxAtmos = 0;
+            uint maxMidMainNonZero = 0;
+            uint maxPriMainNonZero = 0;
+            for (int f = 0; f < totalFrames; f++)
+            {
+                int off = (f * frameBytes) % spdifData.Length;
+                int len = Math.Min(frameBytes, spdifData.Length - off);
+                VabProtocol.WriteCmdHeader(cmdBuf, VabProtocol.OP_PUSH_MAT, arg0: 0u, arg1: (uint)len);
+                spdifData.AsSpan(off, len).CopyTo(cmdBuf.AsSpan(VabProtocol.CMD_HDR_SIZE, len));
+                int prc = sys.WriteDebugfs(fd, cmdBuf.AsSpan(0, VabProtocol.CMD_HDR_SIZE + len), out _);
+                if (prc >= 0) pushed++;
+                if ((f & 3) == 3)
+                {
+                    sys.ReadDebugfs(fd, stBuf, out _);
+                    var stP = VabKernelStatus.Parse(stBuf);
+                    if (stP.AtmosPresent > maxAtmos) maxAtmos = stP.AtmosPresent;
+                    uint midNz = stP.V2bMidMainNonZeroWords & 0xFFFFu;
+                    uint priNz = stP.V2bMidMainNonZeroWords >> 16;
+                    if (midNz > maxMidMainNonZero) maxMidMainNonZero = midNz;
+                    if (priNz > maxPriMainNonZero) maxPriMainNonZero = priNz;
+                }
+                if (paceMs > 0 && f + 1 >= prefillFrames) sys.SleepMs(paceMs);
+            }
+
+            var rpTrace = new List<object>();
+            uint maxRpDelta = 0;
+            uint lastVr2460 = 0;
+            var swHold = Stopwatch.StartNew();
+            while (swHold.ElapsedMilliseconds < holdMs)
+            {
+                sys.ReadDebugfs(fd, stBuf, out _);
+                var stMid = VabKernelStatus.Parse(stBuf);
+                uint dRp = stMid.Vr2438Rp >= stStart.Vr2438Rp ? stMid.Vr2438Rp - stStart.Vr2438Rp : 0u;
+                if (dRp > maxRpDelta) maxRpDelta = dRp;
+                if (stMid.AtmosPresent > maxAtmos) maxAtmos = stMid.AtmosPresent;
+                uint midNz = stMid.V2bMidMainNonZeroWords & 0xFFFFu;
+                uint priNz = stMid.V2bMidMainNonZeroWords >> 16;
+                if (midNz > maxMidMainNonZero) maxMidMainNonZero = midNz;
+                if (priNz > maxPriMainNonZero) maxPriMainNonZero = priNz;
+                lastVr2460 = stMid.V2bVr2460;
+                if (rpTrace.Count < 24)
+                    rpTrace.Add(new { ms = swHold.ElapsedMilliseconds, rpDelta = dRp, atmos = stMid.AtmosPresent, codec = stMid.Dec0Codec, midNz, priNz, vr2460 = $"0x{stMid.V2bVr2460:x}" });
+                sys.SleepMs(50);
+            }
+
+            sys.ReadDebugfs(fd, stBuf, out _);
+            var stAfter = VabKernelStatus.Parse(stBuf);
+            if (stAfter.AtmosPresent > maxAtmos) maxAtmos = stAfter.AtmosPresent;
+            uint midAfter = stAfter.V2bMidMainNonZeroWords & 0xFFFFu;
+            uint priAfter = stAfter.V2bMidMainNonZeroWords >> 16;
+            if (midAfter > maxMidMainNonZero) maxMidMainNonZero = midAfter;
+            if (priAfter > maxPriMainNonZero) maxPriMainNonZero = priAfter;
+            lastVr2460 = stAfter.V2bVr2460;
+
+            if (keepOpenMs > 0)
+            {
+                Console.Error.WriteLine($"[v2b-test] PID={Compat.ProcessId} holding debugfs fd open for {keepOpenMs}ms (ready for SIGKILL test)");
+                Console.Error.Flush();
+                sys.SleepMs(keepOpenMs);
+            }
+
+            VabProtocol.WriteCmdHeader(cmdBuf, VabProtocol.OP_STOP);
+            int stopRc = sys.WriteDebugfs(fd, cmdBuf.AsSpan(0, VabProtocol.CMD_HDR_SIZE), out int stopErr);
+            sys.ReadDebugfs(fd, stBuf, out _);
+            var stStop = VabKernelStatus.Parse(stBuf);
+
+            sys.CloseDebugfs(fd);
+            fd = -1;
+            int rmRc = sys.DeleteModule(KoHollower.ModNameSpatial, out int rmErr);
+            bool stillLoaded = sys.IsModuleLoaded(KoHollower.ModNameSpatial);
+
+            bool rpMoved = stAfter.Vr2438Rp != stStart.Vr2438Rp;
+            bool ok = startRc >= 0 && pushed > 0 && stopRc >= 0 && rmRc == 0 && !stillLoaded;
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                ok,
+                koBytes = ko.Length,
+                startRc,
+                startErr,
+                pushed,
+                rpStart = $"0x{stStart.Vr2438Rp:x}",
+                wpStart = $"0x{stStart.Vr243cWp:x}",
+                rpAfter = $"0x{stAfter.Vr2438Rp:x}",
+                wpAfter = $"0x{stAfter.Vr243cWp:x}",
+                rpMoved,
+                maxRpDelta,
+                atmosPresent = maxAtmos,
+                atmosPresentEnd = stAfter.AtmosPresent,
+                midMainNonZeroWords = maxMidMainNonZero,
+                priMainNonZeroWords = maxPriMainNonZero,
+                vr2460 = $"0x{lastVr2460:x}",
+                rpTrace,
+                dec0Codec = stAfter.Dec0Codec,
+                v11Opened,
+                v11TotalBytes,
+                v11NonZeroBytes,
+                stateAfter = $"0x{stAfter.StateFlags:x}",
+                stateStop = $"0x{stStop.StateFlags:x}",
+                stopRc,
+                stopErr,
+                rmRc,
+                rmErr,
+                stillLoaded
+            }, JsonOpts));
+            return ok ? 0 : 1;
+        }
+        finally
+        {
+            if (fd >= 0) sys.CloseDebugfs(fd);
+            if (sys.IsModuleLoaded(KoHollower.ModNameSpatial)) sys.DeleteModule(KoHollower.ModNameSpatial, out _);
+        }
+    }
+
+    private static int RunSpatialV12LoopbackTest(string[] args)
+    {
+        if (!Compat.IsLinux())
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = "linux-only" }, JsonOpts));
+            return 2;
+        }
+        bool caTest = args.Any(a => a == "--ca-test");
+        var sys = new LinuxSpatialSysOps();
+        var plan = sys.RunDiscovery();
+        if (!plan.Ok)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = plan.FailClosedReason }, JsonOpts));
+            return 1;
+        }
+
+        sys.EnsureDebugfsMounted();
+        byte[] ko = KoHollower.BuildSpatialRingModule(plan);
+        int finitRc = sys.FinitModule(KoHollower.ModNameSpatial, ko, out int finitErr);
+        if (finitRc != 0)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, step = "finit", finitRc, finitErr }, JsonOpts));
+            return 1;
+        }
+
+        int fd = -1;
+        try
+        {
+            fd = sys.OpenDebugfs(out int openErr);
+            if (fd < 0)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new { ok = false, step = "open", openErr }, JsonOpts));
+                return 1;
+            }
+
+            byte[] cmdBuf = new byte[VabProtocol.CMD_HDR_SIZE + Iec61937Packer.MatFrameBytes];
+            byte[] stBuf = new byte[VabKernelStatus.SIZE];
+
+            var packer = new Iec61937Packer();
+            byte[] fakeThd = new byte[512];
+            fakeThd[0] = 0x01; fakeThd[1] = 0x00; fakeThd[2] = 0x00; fakeThd[3] = 0x00;
+            fakeThd[4] = 0xF8; fakeThd[5] = 0x72; fakeThd[6] = 0x6F; fakeThd[7] = 0xBA;
+            for (int i = 8; i < fakeThd.Length; i++) fakeThd[i] = (byte)((i * 37) ^ 0xA5);
+            packer.FeedTrueHdAccessUnit(fakeThd, cmdBuf.AsSpan(VabProtocol.CMD_HDR_SIZE, Iec61937Packer.MatFrameBytes), bigEndian16: false);
+            packer.FlushMatFrame(cmdBuf.AsSpan(VabProtocol.CMD_HDR_SIZE, Iec61937Packer.MatFrameBytes), bigEndian16: false);
+            // OP_LOOPBACK_TEST: arg0 = waitMs (120 ms), arg1 = payloadLen (61440 B)
+            VabProtocol.WriteCmdHeader(cmdBuf, VabProtocol.OP_LOOPBACK_TEST, arg0: 120u, arg1: (uint)Iec61937Packer.MatFrameBytes);
+            int matRc = sys.WriteDebugfs(fd, cmdBuf.AsSpan(0, VabProtocol.CMD_HDR_SIZE + Iec61937Packer.MatFrameBytes), out int matErr);
+            sys.ReadDebugfs(fd, stBuf, out _);
+            var stMat = VabKernelStatus.Parse(stBuf);
+
+            byte[] fakeDts = new byte[2048];
+            fakeDts[0] = 0x7F; fakeDts[1] = 0xFE; fakeDts[2] = 0x80; fakeDts[3] = 0x01;
+            for (int i = 4; i < fakeDts.Length; i++) fakeDts[i] = (byte)((i * 53) ^ 0x5A);
+            int dtsLen = packer.PackDtsHdHbr(fakeDts, cmdBuf.AsSpan(VabProtocol.CMD_HDR_SIZE, Iec61937Packer.DtsHdHbrBurstBytes), bigEndian16: false);
+            VabProtocol.WriteCmdHeader(cmdBuf, VabProtocol.OP_LOOPBACK_TEST, arg0: 120u, arg1: (uint)dtsLen);
+            int dtsRc = sys.WriteDebugfs(fd, cmdBuf.AsSpan(0, VabProtocol.CMD_HDR_SIZE + dtsLen), out int dtsErr);
+            sys.ReadDebugfs(fd, stBuf, out _);
+            var stDts = VabKernelStatus.Parse(stBuf);
+
+            // 8ch 24-bit PCM loopback test (TX4 case 0x16 @ +0x28b0000 -> 0xa210b0 -> RX2 case 12 @ +0x22e3000, top byte 0x00 for 24-bit I2S exactness!)
+            const int pcmLen = 4096;
+            for (int i = 0; i < pcmLen; i += 4)
+            {
+                uint w = (uint)(((i * 0x13579Bu) ^ 0x005A3C19u) & 0x00FFFFFFu);
+                if (w == 0) w = 0x00123456u;
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(cmdBuf.AsSpan(VabProtocol.CMD_HDR_SIZE + i, 4), w);
+            }
+            VabProtocol.WriteCmdHeader(cmdBuf, VabProtocol.OP_LOOPBACK_TEST, arg0: 0x10000u | 150u, arg1: pcmLen);
+            int pcmRc = sys.WriteDebugfs(fd, cmdBuf.AsSpan(0, VabProtocol.CMD_HDR_SIZE + pcmLen), out int pcmErr);
+            sys.ReadDebugfs(fd, stBuf, out _);
+            var stPcm = VabKernelStatus.Parse(stBuf);
+
+            ushort caSet4020 = 0, caSet3910 = 0, caRestored4020 = 0, caRestored3910 = 0;
+            bool caOk = true;
+            if (caTest)
+            {
+                // arg0 = 0x2F, arg1 = 1 (forceDiag skips earc_state==7 check for cableless MMIO verify)
+                VabProtocol.WriteCmdHeader(cmdBuf, VabProtocol.OP_SET_CA, arg0: 0x2Fu, arg1: 1u);
+                int caSetRc = sys.WriteDebugfs(fd, cmdBuf.AsSpan(0, VabProtocol.CMD_HDR_SIZE), out _);
+                sys.ReadDebugfs(fd, stBuf, out _);
+                var stCaSet = VabKernelStatus.Parse(stBuf);
+                caSet4020 = stCaSet.LastCa4020Low16;
+                caSet3910 = stCaSet.LastCa3910Low16;
+
+                // arg0 = 0 restores saved original 0x4020 & 0x3910
+                VabProtocol.WriteCmdHeader(cmdBuf, VabProtocol.OP_SET_CA, arg0: 0u, arg1: 1u);
+                int caRestRc = sys.WriteDebugfs(fd, cmdBuf.AsSpan(0, VabProtocol.CMD_HDR_SIZE), out _);
+                sys.ReadDebugfs(fd, stBuf, out _);
+                var stCaRest = VabKernelStatus.Parse(stBuf);
+                caRestored4020 = stCaRest.LastCa4020Low16;
+                caRestored3910 = stCaRest.LastCa3910Low16;
+                caOk = caSetRc >= 0 && caRestRc >= 0 && ((caSet4020 >> 8) & 0xFF) == 0x2Fu && ((caSet3910 >> 8) & 0xFF) == 0x2Fu;
+            }
+
+            sys.CloseDebugfs(fd);
+            fd = -1;
+            int rmRc = sys.DeleteModule(KoHollower.ModNameSpatial, out int rmErr);
+            bool stillLoaded = sys.IsModuleLoaded(KoHollower.ModNameSpatial);
+
+            bool ok = matRc >= 0 && dtsRc >= 0 && caOk && rmRc == 0 && !stillLoaded &&
+                      stMat.LoopbackMatchedBytes == (uint)Iec61937Packer.MatFrameBytes &&
+                      stDts.LoopbackMatchedBytes == (uint)dtsLen;
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                ok,
+                koBytes = ko.Length,
+                matRc, matErr,
+                matMatchedBytes = stMat.LoopbackMatchedBytes,
+                matExpectedBytes = Iec61937Packer.MatFrameBytes,
+                matSyncOff = $"0x{stMat.RingWp:x}",
+                matRxNonZeroWords = stMat.FramesWritten,
+                matVr243cWp = $"0x{stMat.Vr243cWp:x}",
+                dtsRc, dtsErr,
+                dtsMatchedBytes = stDts.LoopbackMatchedBytes,
+                dtsExpectedBytes = dtsLen,
+                dtsSyncOff = $"0x{stDts.RingWp:x}",
+                dtsRxNonZeroWords = stDts.FramesWritten,
+                dtsVr243cWp = $"0x{stDts.Vr243cWp:x}",
+                pcmRc, pcmErr,
+                pcmMatchedBytes = stPcm.LoopbackMatchedBytes,
+                pcmExpectedBytes = pcmLen,
+                pcmSyncOff = $"0x{stPcm.RingWp:x}",
+                pcmRxNonZeroWords = stPcm.FramesWritten,
+                pcmVr243cWp = $"0x{stPcm.Vr243cWp:x}",
+                caTest,
+                caOk,
+                caSet4020 = $"0x{caSet4020:x4}",
+                caSet3910 = $"0x{caSet3910:x4}",
+                caRestored4020 = $"0x{caRestored4020:x4}",
+                caRestored3910 = $"0x{caRestored3910:x4}",
+                rmRc, rmErr, stillLoaded
+            }, JsonOpts));
+            return ok ? 0 : 1;
+        }
+        finally
+        {
+            if (fd >= 0) sys.CloseDebugfs(fd);
+            if (sys.IsModuleLoaded(KoHollower.ModNameSpatial)) sys.DeleteModule(KoHollower.ModNameSpatial, out _);
+        }
     }
 #endif
 
@@ -450,7 +899,9 @@ public static class Program
         var entries = pid > 1 ? MusePatcher.VerifyStockRxp(pid, preParsedMaps) : new List<RxpVerifyEntry>();
         bool hasMmf = entries.Any(e => e.Library.Contains("libmmfplayer.so", StringComparison.Ordinal));
         bool allMatch = pid <= 1 || (hasMmf && entries.All(e => e.Match));
-        bool hdmiEdidLoaded = LinuxHdmiSysOps.IsKernelModuleLoaded(KoHollower.ModNameEdid);
+        bool hdmiEdidLoaded = LinuxHdmiSysOps.IsKernelModuleLoaded(KoHollower.ModNameEdid) ||
+                              LinuxHdmiSysOps.IsKernelModuleLoaded(KoHollower.ModNameSpatial) ||
+                              LinuxHdmiSysOps.IsKernelModuleLoaded(KoHollower.ModNameSpatialRo);
         string failReason = ClassifyVerifyFailReason(fw.Ok, allMatch, hdmiEdidLoaded);
         return new VerifyStockReport(
             Ok: fw.Ok && allMatch && !hdmiEdidLoaded,
@@ -492,6 +943,7 @@ public static class Program
         var res = MusePatcher.RestoreToStock(pid);
         bool tvDspRestored = TvDspGuard.RestoreUnconditional();
         bool hdmiRestored = HdmiPassthroughController.RestoreFromDiskStateIfNeeded();
+        SpatialBridgeController.RestoreFromDiskStateIfNeeded();
         VerifyStockReport? verify = null;
         try
         {
@@ -751,6 +1203,9 @@ public static class Program
         TvDspGuardSnapshot guardSnap = TvDspGuard.GetSnapshot();
         HdmiPassthroughController? hdmiCtrl = null; // [H6]: Lazy-init only when opt-in HdmiPassthrough is enabled
         HdmiPassthroughSnapshot hdmiSnap = HdmiPassthroughSnapshot.Disabled;
+        SpatialBridgeController? spatialCtrl = null; // Lazy-init only when opt-in HwSpatialMode != 'off'
+        SpatialBridgeSnapshot spatialSnap = SpatialBridgeSnapshot.Disabled;
+        string lastSpatialFp = "";
         Task<AudioOutputState>? probeTask = null;
         int probeEpoch = 0;
         int activeProbeEpoch = 0;
@@ -861,6 +1316,25 @@ public static class Program
                         pmState = hdmiSnap.PmState,
                         vermagic = hdmiSnap.Vermagic,
                         failClosedReason = hdmiSnap.FailClosedReason
+                    },
+                    hwSpatialMode = cfg.HwSpatialMode,
+                    hwSpatialAutoFallback = cfg.HwSpatialAutoFallback,
+                    hwAudioDelayMs = cfg.HwAudioDelayMs,
+                    spatialBridge = new
+                    {
+                        enabled = spatialSnap.Enabled,
+                        mode = spatialSnap.Mode,
+                        state = spatialSnap.State,
+                        codec = spatialSnap.Codec,
+                        atmosPresent = spatialSnap.AtmosPresent,
+                        framesSent = spatialSnap.FramesSent,
+                        underruns = spatialSnap.Underruns,
+                        failClosedReason = spatialSnap.FailClosedReason,
+                        alsaDiscoveryOk = spatialSnap.AlsaDiscoveryOk,
+                        moduleLoaded = spatialSnap.ModuleLoaded,
+                        delayMs = spatialSnap.DelayMs,
+                        ringReady = spatialSnap.RingReady,
+                        dec0CodecId = spatialSnap.Dec0CodecId
                     },
                     configFingerprint = cfg.Fingerprint().ToLowerInvariant(),
                     liveDspSupported = deviceCaps == null || deviceCaps.PatchMode != "tv-dsp-only",
@@ -1368,7 +1842,7 @@ public static class Program
                     bool mmpcmReadySnap;
                     DeviceCapabilities? capsSnap;
                     lock (stateLock) { mmpcmReadySnap = mmpcmPatched; capsSnap = deviceCaps; }
-                    if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap, capsSnap, curSwChAddr > 0 ? curSwChAddr : (uint?)null, curMuseStart))
+                    if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap, capsSnap, curSwChAddr > 0 ? curSwChAddr : (uint?)null, curMuseStart, spatialRingReady: spatialCtrl?.IsRingReady == true))
                     {
                         hdrUpdatedEarly = true;
                         lock (stateLock)
@@ -1379,9 +1853,24 @@ public static class Program
                     }
                 }
 
+                // Update opt-in HW 3D Spatial Audio bridge strictly OUTSIDE stateLock (0 alloc / 0 work when 'off')
+                SpatialBridgeSnapshot nextSpatial;
+                if (spatialCtrl == null && string.Equals(cfgSnap.HwSpatialMode, "off", StringComparison.OrdinalIgnoreCase))
+                {
+                    nextSpatial = SpatialBridgeSnapshot.Disabled;
+                }
+                else
+                {
+                    spatialCtrl ??= new SpatialBridgeController();
+                    nextSpatial = spatialCtrl.Update(cfgSnap, outSnap);
+                }
+                string spFp = nextSpatial.Fingerprint();
+                bool spatialChanged = spFp != lastSpatialFp;
+                if (spatialChanged) lastSpatialFp = spFp;
+
                 // Update context-aware TV DSP Guard + RAM-only 7-band EQ + 3D Interlock strictly OUTSIDE stateLock
                 bool alsaMonitorQuiet = alsaMonitor.IsActive && rawAlsaWake == AlsaWakeKind.None;
-                var nextGuard = TvDspGuard.Update(cfgSnap, outSnap, plan, sinkSnap, swChannels: curSwCh, alsaMonitorQuiet: alsaMonitorQuiet);
+                var nextGuard = TvDspGuard.Update(cfgSnap, outSnap, plan, sinkSnap, swChannels: curSwCh, alsaMonitorQuiet: alsaMonitorQuiet, hwSpatialV2bActive: spatialCtrl?.IsV2bActive == true);
                 bool isNightAgcCfg = cfgSnap.Enabled &&
                     cfgSnap.SoundMode == "night" &&
                     cfgSnap.TvDspGuardMode != "off" &&
@@ -1444,7 +1933,7 @@ public static class Program
                         },
                         isStopping: () => stopScope.IsCancellationRequested);
                 }
-                bool hdmiChanged = !ReferenceEquals(nextHdmi, hdmiSnap);
+                bool hdmiChanged = !ReferenceEquals(nextHdmi, hdmiSnap) || spatialChanged;
                 lock (stateLock)
                 {
                     activePath = nextActivePath;
@@ -1452,6 +1941,7 @@ public static class Program
                     nightAgcEverEngaged = nextNightAgcEver;
                     guardSnap = nextGuard;
                     hdmiSnap = nextHdmi;
+                    spatialSnap = nextSpatial;
                 }
 
                 if (!cfgEnabled)
@@ -1659,7 +2149,7 @@ public static class Program
                         bool mmpcmReadySnap;
                         DeviceCapabilities? capsSnap;
                         lock (stateLock) { mmpcmReadySnap = mmpcmPatched; capsSnap = deviceCaps; }
-                        if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap, capsSnap, curSwChAddr > 0 ? curSwChAddr : (uint?)null, curMuseStart))
+                        if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap, capsSnap, curSwChAddr > 0 ? curSwChAddr : (uint?)null, curMuseStart, spatialRingReady: spatialCtrl?.IsRingReady == true))
                         {
                             lock (stateLock)
                             {
@@ -1792,6 +2282,7 @@ public static class Program
             }
             bool dspRestored = false;
             try { dspRestored = TvDspGuard.RestoreUnconditional(); } catch { }
+            try { spatialCtrl?.Dispose(); } catch { }
             bool hdmiRestored = true;
             if (hdmiRestoreTask != null)
             {

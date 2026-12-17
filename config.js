@@ -23,7 +23,10 @@ var DEFAULTS = {
     ac3DialogBoost: true,
     eac3DialogBoost: false,
     hdmiPassthrough: false,
-    hdmiPassthroughEdid: true
+    hdmiPassthroughEdid: true,
+    hwSpatialMode: 'off',
+    hwSpatialAutoFallback: true,
+    hwAudioDelayMs: 0
 };
 
 var VALID_SOUND_MODES = ['cinema', 'dialog', 'night', 'original'];
@@ -32,6 +35,7 @@ var VALID_NIGHT_STYLES = ['deep', 'spatial', 'gentle'];
 var VALID_EARC_MODES = ['bit-exact', 'keep-dsp', 'force-dsp'];
 var VALID_OUTPUT_MODES = ['auto-mch', 'stereo-downmix'];
 var VALID_GUARD_MODES = ['full', 'keep-tone', 'off'];
+var VALID_HW_SPATIAL_MODES = ['off', 'v2b-atmos', 'v14-hbr', 'v14-pcm512'];
 
 function clampNumber(val, min, max, fallback) {
     var n = typeof val === 'number' ? val : Number(val);
@@ -74,6 +78,14 @@ function normalize(raw) {
     var guardMode = String(raw.tvDspGuardMode || DEFAULTS.tvDspGuardMode);
     if (VALID_GUARD_MODES.indexOf(guardMode) < 0) guardMode = DEFAULTS.tvDspGuardMode;
 
+    var hwSpatialMode = String(raw.hwSpatialMode || DEFAULTS.hwSpatialMode);
+    if (VALID_HW_SPATIAL_MODES.indexOf(hwSpatialMode) < 0) hwSpatialMode = DEFAULTS.hwSpatialMode;
+
+    var hwDelay = Math.round(clampNumber(
+        raw.hwAudioDelayMs !== undefined ? raw.hwAudioDelayMs : DEFAULTS.hwAudioDelayMs,
+        -150, 150, DEFAULTS.hwAudioDelayMs
+    ));
+
     var fr = Math.round(clampNumber(
         raw.fastRenderingMs !== undefined ? raw.fastRenderingMs : DEFAULTS.fastRenderingMs,
         0, 80, DEFAULTS.fastRenderingMs
@@ -114,7 +126,10 @@ function normalize(raw) {
         ac3DialogBoost: raw.ac3DialogBoost !== false,
         eac3DialogBoost: raw.eac3DialogBoost === true,
         hdmiPassthrough: raw.hdmiPassthrough === true,
-        hdmiPassthroughEdid: raw.hdmiPassthroughEdid !== false
+        hdmiPassthroughEdid: raw.hdmiPassthroughEdid !== false,
+        hwSpatialMode: hwSpatialMode,
+        hwSpatialAutoFallback: raw.hwSpatialAutoFallback !== false,
+        hwAudioDelayMs: hwDelay
     };
 }
 
@@ -189,6 +204,7 @@ module.exports = {
     VALID_EARC_MODES: VALID_EARC_MODES,
     VALID_OUTPUT_MODES: VALID_OUTPUT_MODES,
     VALID_GUARD_MODES: VALID_GUARD_MODES,
+    VALID_HW_SPATIAL_MODES: VALID_HW_SPATIAL_MODES,
     isExternalOutput: isExternalOutput,
     needsHelper: needsHelper,
     normalize: normalize,
