@@ -2,6 +2,17 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.6-beta] - 2026-12-17
+
+### Fixed
+- **Eliminate One-Way Volume Ratchet & Idle Drops in `NightVolumeGuard`**:
+  - Added `--min-vol` entry-volume floor to `NightVolumeGuard.ComputeExitVolume()` / `--night-vol-guard` and piggybacked live `speaker out gain` capture (`SPK_VOL=`) onto `writeHelperConfig()` when entering Night AGC (`deep` / `spatial`) with zero extra root FIFOs.
+  - Exiting Night now skips volume step-down completely when Night AGC (`AV=1`) never engaged during the session (`nightAgcEverEngaged == false` on matching `configFingerprint` -> `reason: "night-agc-inactive"`, 0 FIFOs) or when TV Master Volume was not raised above the pre-Night baseline (`curVol <= entryVol` -> ~10 ms shell fast-skip, `reason: "not-raised"`, zero `.NET` spawn), eliminating the `20 -> 10 -> 4 -> 2 -> 1` volume drop during rapid `Cinema <-> Night` toggling while preserving downward step-down protection (clamped `>= entryVol`) whenever volume actually was raised in Night mode.
+- **Instant Stream Sink Detection (`compr*` `inotify`) & Live Mode Responsiveness**:
+  - Added Linux `inotify` (`IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE`) watches on `/dev/snd/compr*` inside `NativeAlsa.AlsaEventMonitor`'s existing `poll()` loop (0 extra threads, 0% idle CPU, `< 1 ms` wake on `comprC2D7` / HW sink open & close), and forced an immediate sink scan (`ProbeMuseSinks`) + `OutputDetector.Probe()` on `cfgChanged` (eliminating the up-to-60 s idle blind spot where rapid mode clicks left `TvDspGuard` in `standby-idle`).
+  - Fixed native `TvDspGuard` apply events logging false `" noop"` (`!plan.HasWork` instead of `plan.Script.Length == 0`), restoring immediate post-apply ALSA telemetry refresh (`guardMutated`).
+  - Tightened `waitHelperSync` polling to `50 ms` (`index.js`) and added latest-wins `POST /config` coalescing with immediate preset button highlight in `ui.js`.
+
 ## [1.5.5-beta] - 2026-12-16
 
 ### Fixed

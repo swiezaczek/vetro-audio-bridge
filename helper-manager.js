@@ -203,12 +203,29 @@ function buildStopCleanupCommand() {
         'if [ -f ' + LAST_VERIFY_PATH + ' ]; then cat ' + LAST_VERIFY_PATH + '; fi';
 }
 
-function buildNightVolumeGuardCommand(profile) {
+function parseSpeakerVolumeLine(stdout) {
+    var m = /SPK_VOL=([0-9]+)/.exec(String(stdout || ''));
+    if (!m) return null;
+    var n = parseInt(m[1], 10);
+    return (!isNaN(n) && isFinite(n) && n >= 0 && n <= 100) ? n : null;
+}
+
+function buildNightVolumeGuardCommand(profile, minVol) {
     var safeProfile = profile === 'gentle' ? 'gentle' : 'full';
+    var floor = (typeof minVol === 'number' && isFinite(minVol) && Math.floor(minVol) > 0)
+        ? Math.min(100, Math.floor(minVol))
+        : 0;
+    var minArg = floor > 0 ? (' --min-vol ' + String(floor)) : '';
+    var volFastCheck = floor > 0
+        ? ('v=$(amixer -c 0 cget "name=speaker out gain" 2>/dev/null | awk -F= \'/values=/{v=$2} END{sub(/,.*/,x,v); gsub(/[^0-9]/,x,v); print v}\'); ' +
+           'case "$v" in ""|*[!0-9]*) ;; *) if [ "$v" -le ' + String(floor) + ' ]; then ' +
+           'echo \'{"ok":true,"adjusted":false,"from":\'"$v"\',"to":\'"$v"\',"delta":0,"profile":"' + safeProfile + '","minVol":' + String(floor) + ',"reason":"not-raised"}\'; exit 0; fi ;; esac; ')
+        : '';
     return 'set -- x $(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null); ' +
         'case "$5" in 0|""|*[!0-9]*) ' +
+        volFastCheck +
         'if [ -f ' + DLL_PATH + ' ]; then ' +
-        'DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --night-vol-guard --profile ' + safeProfile + '; ' +
+        'DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --night-vol-guard --profile ' + safeProfile + minArg + '; ' +
         'else echo \'{"ok":false,"adjusted":false,"profile":"' + safeProfile + '","reason":"helper-not-staged"}\'; fi ;; ' +
         '*) echo \'{"ok":true,"adjusted":false,"profile":"' + safeProfile + '","reason":"external-output"}\' ;; esac';
 }
@@ -407,11 +424,20 @@ function createHelperManager(opts) {
         });
     }
 
-    function writeHelperConfig(cfg) {
+    function writeHelperConfig(cfg, opts) {
+        var captureVol = Boolean(opts && opts.captureSpeakerVolume);
         var cmd = 'set -e; d=' + WORK_DIR + '; mkdir -p $d; chmod 0755 $d; ' +
             'chsmack -a _ $d 2>/dev/null || true; ' +
             buildWriteConfigSnippet(cfg);
-        return execChecked(cmd, 5000, 'writeHelperConfig');
+        if (captureVol) {
+            cmd += '; v=$(amixer -c 0 cget "name=speaker out gain" 2>/dev/null | awk -F= \'/values=/{v=$2} END{sub(/,.*/,x,v); gsub(/[^0-9]/,x,v); print v}\'); echo "SPK_VOL=$v"';
+        }
+        return execChecked(cmd, 5000, 'writeHelperConfig').then(function (r) {
+            if (captureVol && r && typeof r === 'object') {
+                r.speakerVolume = parseSpeakerVolumeLine(r.stdout);
+            }
+            return r;
+        });
     }
 
     function extractAndWriteConfig(cfg, forceStage) {
@@ -571,16 +597,17 @@ function createHelperManager(opts) {
         });
     }
 
-    function stepDownNightVolume(profile) {
+    function stepDownNightVolume(profile, minVol) {
+        var safeProfile = profile === 'gentle' ? 'gentle' : 'full';
         if (typeof execFn !== 'function') {
-            return Promise.resolve({ ok: false, adjusted: false, profile: profile === 'gentle' ? 'gentle' : 'full', reason: 'exec-unavailable' });
+            return Promise.resolve({ ok: false, adjusted: false, profile: safeProfile, reason: 'exec-unavailable' });
         }
-        var cmd = buildNightVolumeGuardCommand(profile);
+        var cmd = buildNightVolumeGuardCommand(safeProfile, minVol);
         return execFn(cmd, 4000).then(function (r) {
             if (r && r.timed_out) {
-                return { ok: false, adjusted: false, profile: profile === 'gentle' ? 'gentle' : 'full', reason: 'timeout' };
+                return { ok: false, adjusted: false, profile: safeProfile, reason: 'timeout' };
             }
-            return parseJsonLine(r && r.stdout) || { ok: false, adjusted: false, profile: profile === 'gentle' ? 'gentle' : 'full', reason: 'unparseable-reply' };
+            return parseJsonLine(r && r.stdout) || { ok: false, adjusted: false, profile: safeProfile, reason: 'unparseable-reply' };
         });
     }
 
@@ -644,6 +671,7 @@ module.exports = {
     LEGACY_UNIT_NAME: LEGACY_UNIT_NAME,
     RUNTIME_CONFIG_JSON: RUNTIME_CONFIG_JSON,
     parseJsonLine: parseJsonLine,
+    parseSpeakerVolumeLine: parseSpeakerVolumeLine,
     readParentStartTicks: readParentStartTicks,
     buildRestoreTvDspSnippet: buildRestoreTvDspSnippet,
     buildStopUnitCommand: buildStopUnitCommand,

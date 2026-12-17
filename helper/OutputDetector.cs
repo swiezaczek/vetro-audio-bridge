@@ -47,7 +47,8 @@ public sealed record AudioOutputState(
     int? MainOutDelayMs = null,
     int? SpdifOutDelayMs = null,
     string? SoundObjectGain = null,
-    string MainOutSourceName = "unknown")
+    string MainOutSourceName = "unknown",
+    int? SpeakerVolume = null)
 {
     public bool HasMainOutSourceTelemetry =>
         MainOutSource.HasValue ||
@@ -793,6 +794,9 @@ public static unsafe class OutputDetector
             bool earcOn = earcOk && earcVal;
             bool arcOn = arcOk && arcVal;
             bool externalSpk = spk.HasValue ? (spk.Value != 0) : (earcOn || arcOn || symphOn || wifiSymphOn || wifiOn || btOn);
+            int? speakerVol = (spk == 0 && !externalSpk && NativeAlsa.TryReadOptionalInt("speaker out gain", out int sv) && sv >= 0 && sv <= 100)
+                ? sv
+                : (int?)null;
 
             return new AudioOutputState(
                 true, spk, earcOn, arcOn, symphOn, wifiOn, btOn, externalSpk,
@@ -802,7 +806,7 @@ public static unsafe class OutputDetector
                 WifiSymphonyTv: wifiSymphOn, SymphonyMode: symphMode, SymphonyStereoMode: symphStereoMode,
                 SymphonyDspVersion: symphDspVersion, SymphonySoundbarInfo: symphSoundbarInfo,
                 MainOutDelayMs: mainOutDelayMs, SpdifOutDelayMs: spdifOutDelayMs, SoundObjectGain: soundObjectGain,
-                MainOutSourceName: mainOutSrcName);
+                MainOutSourceName: mainOutSrcName, SpeakerVolume: speakerVol);
         }
         catch
         {

@@ -2024,7 +2024,7 @@ public static class TvDspGuard
             }
 
             RecordEventLocked(nowUtc, "apply",
-                $"reason={applyReason} mode={FormatMode(mode)} sm={targetSm} av={targetAv} ai={targetAi} 3d={(target3d ? 1 : 0)} eq={(plan.AppliedBands != null ? 1 : 0)}{(plan.BouncedSm ? " bounceSm" : "")}{(plan.BouncedAv ? " bounceAv" : "")}{(plan.Script.Length == 0 ? " noop" : "")}");
+                $"reason={applyReason} mode={FormatMode(mode)} sm={targetSm} av={targetAv} ai={targetAi} 3d={(target3d ? 1 : 0)} eq={(plan.AppliedBands != null ? 1 : 0)}{(plan.BouncedSm ? " bounceSm" : "")}{(plan.BouncedAv ? " bounceAv" : "")}{(!plan.HasWork ? " noop" : "")}");
             return true;
         }
         catch (Exception ex)

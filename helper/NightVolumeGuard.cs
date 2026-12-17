@@ -67,19 +67,24 @@ public static class NightVolumeGuard
         string.Equals(profile, "gentle", StringComparison.OrdinalIgnoreCase) ? "gentle" : "full";
 
     /// <summary>
-    /// Computes downward-only TV Master Volume target when exiting Night Deep (AV=1)
+    /// Computes downward-only TV Master Volume target when exiting Night Deep/Spatial (AV=1)
     /// using Samsung's exact piecewise-logarithmic 100-step dB curve.
     /// Invariants:
     /// - currentVolume &lt;= 0 -> returns 0 (never raises 0 -> 1 on soft-mute!)
     /// - currentVolume == 1 -> returns 1 (never mutes 1 -> 0!)
-    /// - currentVolume &gt;= 2 -> strictly downward (1 &lt;= result &lt; currentVolume), matching
+    /// - When minVolume &gt; 0 (recorded pre-Night entry volume):
+    ///   * currentVolume &lt;= minVolume -> returns currentVolume (never drops if user did not raise volume!)
+    ///   * currentVolume &gt; minVolume -> steps down toward -9.5/-7.5 dB, clamped &gt;= minVolume (never ratchets below baseline!)
+    /// - Otherwise currentVolume &gt;= 2 -> strictly downward (1 &lt;= result &lt; currentVolume), matching
     ///   -9.5 dB ("full") or -7.5 dB ("gentle") with tie-break toward the safer lower volume.
     /// </summary>
-    public static int ComputeExitVolume(int currentVolume, string? profile = "full")
+    public static int ComputeExitVolume(int currentVolume, string? profile = "full", int? minVolume = null)
     {
         if (currentVolume <= 0) return 0;
         if (currentVolume == 1) return 1;
         int vol = Math.Min(currentVolume, 100);
+        int floor = minVolume.HasValue ? Math.Clamp(minVolume.Value, 0, 100) : 0;
+        if (floor > 0 && vol <= floor) return vol;
         int dropQdb = NormalizeProfile(profile) == "gentle"
             ? TargetGentleDropQuarterDb
             : TargetFullDropQuarterDb;
@@ -95,18 +100,24 @@ public static class NightVolumeGuard
                 bestVol = candidate;
             }
         }
-        return bestVol;
+        return floor > 0 ? Math.Max(floor, bestVol) : bestVol;
     }
 
     public static int RunCli(string[] args)
     {
         string profile = "full";
         bool dryRun = false;
+        int? minVol = null;
         for (int i = 1; i < args.Length; i++)
         {
             if (args[i] == "--profile" && i + 1 < args.Length)
             {
                 profile = NormalizeProfile(args[++i]);
+            }
+            else if (args[i] == "--min-vol" && i + 1 < args.Length)
+            {
+                if (int.TryParse(args[++i], out int parsedMin) && parsedMin > 0)
+                    minVol = Math.Clamp(parsedMin, 1, 100);
             }
             else if (args[i] == "--dry-run")
             {
@@ -169,7 +180,13 @@ public static class NightVolumeGuard
             return 0;
         }
 
-        int targetVol = ComputeExitVolume(curVol, profile);
+        if (minVol.HasValue && curVol <= minVol.Value)
+        {
+            WriteJson(new { ok = true, adjusted = false, dryRun, from = curVol, to = curVol, delta = 0, profile, minVol = minVol.Value, reason = "not-raised" });
+            return 0;
+        }
+
+        int targetVol = ComputeExitVolume(curVol, profile, minVol);
         if (targetVol >= curVol)
         {
             WriteJson(new { ok = true, adjusted = false, dryRun, from = curVol, to = curVol, delta = 0, profile, reason = "already-min" });

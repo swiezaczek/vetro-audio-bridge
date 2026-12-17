@@ -123,7 +123,7 @@ public static class Program
         {
             ok = true,
             selfTest = "PASS",
-            version = "1.5.5-beta",
+            version = "1.5.6-beta",
             patches = patches.Count,
             regionBytes = Trampoline.REGION_LEN,
             hdrBytes = Trampoline.HDR_LEN,
@@ -747,6 +747,7 @@ public static class Program
         bool? fastPrevLock = output.Dec0Locked;
         int? fastPrevSpk = output.SpeakerSelection;
         int? cachedSwCh = null;
+        bool nightAgcEverEngaged = false;
         TvDspGuardSnapshot guardSnap = TvDspGuard.GetSnapshot();
         HdmiPassthroughController? hdmiCtrl = null; // [H6]: Lazy-init only when opt-in HdmiPassthrough is enabled
         HdmiPassthroughSnapshot hdmiSnap = HdmiPassthroughSnapshot.Disabled;
@@ -795,6 +796,7 @@ public static class Program
                     symphonyOn = output.SymphonyOn,
                     wifiSymphonyTv = output.WifiSymphonyTv,
                     speakerSelection = output.SpeakerSelection,
+                    speakerVolume = output.SpeakerVolume,
                     spdifFormat = output.SpdifFormat,
                     passThrough = output.PassThrough,
                     mchPcmOutCh = output.MchPcmOutCh,
@@ -824,6 +826,7 @@ public static class Program
                     effectiveReason = plan.Reason,
                     nightMode = cfg.NightMode,
                     nightAutoVolActive = guardSnap.NightActive,
+                    nightAgcEverEngaged,
                     extraDialog = cfg.ExtraDialog,
                     tvDspGuardMode = cfg.TvDspGuardMode,
                     tvDspGuardState = guardSnap.State,
@@ -1237,8 +1240,11 @@ public static class Program
                     fastSpkChanged = true;
                 }
 
-                int fullSinkIntervalMs = (prevMmpcmOpen || prevHwComprOpen) ? 15000 : (alsaMonitor.IsActive ? 60000 : 1000);
-                bool needFullSinkScan = alsaDecision.ShouldFullSinkScan ||
+                int fullSinkIntervalMs = (prevMmpcmOpen || prevHwComprOpen)
+                    ? 15000
+                    : (alsaMonitor.HasComprInotify ? 15000 : (alsaMonitor.IsActive ? 5000 : 1000));
+                bool needFullSinkScan = cfgChanged ||
+                    alsaDecision.ShouldFullSinkScan ||
                     fastSrcChanged ||
                     fastLockChanged ||
                     curMusePid != trackedPid ||
@@ -1265,7 +1271,7 @@ public static class Program
                     prevHwComprOpen = sinkSnap.HwComprOpen;
                 }
                 bool periodicProbeDue = probeTask == null && (tickNowUtc - lastOutputProbeUtc).TotalMilliseconds >= periodicProbeMs;
-                if (alsaDecision.ShouldProbe || fastSrcChanged || fastLockChanged || fastSpkChanged || sinkChanged ||
+                if ((cfgChanged && NativeAlsa.IsAvailable) || alsaDecision.ShouldProbe || fastSrcChanged || fastLockChanged || fastSpkChanged || sinkChanged ||
                     (periodicProbeDue && NativeAlsa.IsAvailable))
                 {
                     var freshOut = OutputDetector.Probe();
@@ -1376,9 +1382,16 @@ public static class Program
                 // Update context-aware TV DSP Guard + RAM-only 7-band EQ + 3D Interlock strictly OUTSIDE stateLock
                 bool alsaMonitorQuiet = alsaMonitor.IsActive && rawAlsaWake == AlsaWakeKind.None;
                 var nextGuard = TvDspGuard.Update(cfgSnap, outSnap, plan, sinkSnap, swChannels: curSwCh, alsaMonitorQuiet: alsaMonitorQuiet);
+                bool isNightAgcCfg = cfgSnap.Enabled &&
+                    cfgSnap.SoundMode == "night" &&
+                    cfgSnap.TvDspGuardMode != "off" &&
+                    cfgSnap.NightStyle != "gentle";
+                bool nextNightAgcEver = isNightAgcCfg &&
+                    (nightAgcEverEngaged || nextGuard.NightActive || (nextGuard.Engaged && nextGuard.AutoVolActive));
+                bool nightAgcEverChanged = nextNightAgcEver != nightAgcEverEngaged;
                 string eqFp = nextGuard.EqBands != null ? string.Join(",", nextGuard.EqBands) : "";
-                string gfp = $"{nextGuard.State}|{nextGuard.Mode}|{nextGuard.Detail}|{nextGuard.MmpcmActive}|{nextGuard.NightActive}|{nextGuard.EqActive}|{nextGuard.ThreeDActive}|{nextGuard.AutoVolActive}|{nextGuard.AiBoostActive}|{eqFp}|{nextActivePath}|{curSwCh}|{nextGuard.EventSeq}";
-                bool guardChanged = gfp != lastGuardFp || pathChanged;
+                string gfp = $"{nextGuard.State}|{nextGuard.Mode}|{nextGuard.Detail}|{nextGuard.MmpcmActive}|{nextGuard.NightActive}|{nextNightAgcEver}|{nextGuard.EqActive}|{nextGuard.ThreeDActive}|{nextGuard.AutoVolActive}|{nextGuard.AiBoostActive}|{eqFp}|{nextActivePath}|{curSwCh}|{nextGuard.EventSeq}";
+                bool guardChanged = gfp != lastGuardFp || pathChanged || nightAgcEverChanged;
                 if (guardChanged) lastGuardFp = gfp;
                 if (nextGuard.EventSeq != lastGuardEventSeq)
                 {
@@ -1436,6 +1449,7 @@ public static class Program
                 {
                     activePath = nextActivePath;
                     lastSwChannels = curSwCh;
+                    nightAgcEverEngaged = nextNightAgcEver;
                     guardSnap = nextGuard;
                     hdmiSnap = nextHdmi;
                 }

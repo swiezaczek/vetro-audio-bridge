@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '1.5.5-beta').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '1.5.6-beta').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -137,6 +137,8 @@ function renderPage(version) {
         '  var dirty=false;\n' +
         '  var inFlight=false;\n' +
         '  var pendingRefresh=false;\n' +
+        '  var configInFlight=false;\n' +
+        '  var pendingConfig=null;\n' +
         '  var lastOutput="unknown";\n' +
         '  var lastSoundMode="cinema";\n' +
         '  var lastFingerprint="";\n' +
@@ -415,9 +417,28 @@ function renderPage(version) {
         '  }\n' +
         '  function postConfig(payload,okText){\n' +
         '    setMsg("Applying...");\n' +
+        '    if(configInFlight){\n' +
+        '      pendingConfig={payload:payload,okText:okText};\n' +
+        '      return Promise.resolve();\n' +
+        '    }\n' +
+        '    configInFlight=true;\n' +
         '    return req("config",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)})\n' +
-        '      .then(function(d){dirty=false;render(d,false);setMsg(okText||"Settings applied.");})\n' +
-        '      .catch(function(e){setMsg("Save failed: "+e.message);return refresh(true,false);});\n' +
+        '      .then(function(d){\n' +
+        '        configInFlight=false;\n' +
+        '        if(pendingConfig){\n' +
+        '          var nxt=pendingConfig;pendingConfig=null;\n' +
+        '          return postConfig(nxt.payload,nxt.okText);\n' +
+        '        }\n' +
+        '        dirty=false;render(d,false);setMsg(okText||"Settings applied.");\n' +
+        '      })\n' +
+        '      .catch(function(e){\n' +
+        '        configInFlight=false;\n' +
+        '        if(pendingConfig){\n' +
+        '          var nxt=pendingConfig;pendingConfig=null;\n' +
+        '          return postConfig(nxt.payload,nxt.okText);\n' +
+        '        }\n' +
+        '        setMsg("Save failed: "+e.message);return refresh(true,false);\n' +
+        '      });\n' +
         '  }\n' +
         '  function applyPreset(id){\n' +
         '    var ext=isExtOutput(lastOutput);\n' +
@@ -427,7 +448,7 @@ function renderPage(version) {
         '    else if(id==="preset.maxdialog"){p={soundMode:"dialog",tvParityGainDb:6,dialogBoostDb:9,extraDialog:false,limiterEnabled:true,nightMode:false};if(ext)p.earcDspMode="keep-dsp";}\n' +
         '    else if(id==="preset.night"){p={soundMode:"night",tvParityGainDb:6,dialogBoostDb:5,extraDialog:false,limiterEnabled:true,nightMode:true};if(ext)p.earcDspMode="keep-dsp";}\n' +
         '    else if(id==="preset.original")p={soundMode:"original",tvParityGainDb:6,dialogBoostDb:0,extraDialog:false,limiterEnabled:false,nightMode:false,earcDspMode:"bit-exact"};\n' +
-        '    if(p)postConfig(p,"Mode applied.");\n' +
+        '    if(p){updatePresetButtons(id);postConfig(p,"Mode applied.");}\n' +
         '  }\n' +
         '  var dirtyIds=["cfgEnabled","cfgAc3Boost","cfgEac3Boost","cfgCinemaStyle","cfgNightStyle","cfgNightVolGuard","cfgHttpRoute","cfgOutputMode","cfgGuard","cfgGain","cfgDialog","cfgLimiter","cfgEarc","cfgFr","cfgVod","cfgRingMb","cfgBufSec","cfgWrt","cfgHdmiPassthrough","cfgHdmiPassthroughEdid"];\n' +
         '  for(var i=0;i<dirtyIds.length;i++){\n' +
@@ -551,7 +572,7 @@ function renderPage(version) {
         '  }\n' +
         '  if($("btnCopyBundleUrl")){$("btnCopyBundleUrl").addEventListener("click",function(){copyBox($("bundleUrl"),"Bundle download URL");});}\n' +
         '  if($("btnCopyBundleCurl")){$("btnCopyBundleCurl").addEventListener("click",function(){copyBox($("bundleCurl"),"curl command");});}\n' +
-        '  if(typeof setInterval==="function"){pollTimer=setInterval(function(){if(typeof document!=="undefined"&&document.hidden)return;refresh(true,true);},3000);}\n' +
+        '  if(typeof setInterval==="function"){pollTimer=setInterval(function(){if(typeof document!=="undefined"&&document.hidden)return;if(configInFlight)return;refresh(true,true);},3000);}\n' +
         '  if(typeof document!=="undefined"&&typeof document.addEventListener==="function"){document.addEventListener("visibilitychange",function(){if(!document.hidden&&pollTimer)refresh(true,true);});}\n' +
         '  refresh(false,false);\n' +
         '})();\n' +

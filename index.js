@@ -10,7 +10,7 @@ var wrtProfile = require('./wrt-profile.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '1.5.5-beta';
+var VERSION = '1.5.6-beta';
 var MAX_BODY = 16384;
 var STOP_BUDGET_MS = 9000;
 var PARENT_GRACE_SEC = 45;
@@ -124,7 +124,28 @@ module.exports = function (ctx) {
     var refreshGen = 0;
     var lastDiagnosticReport = '';
     var lastNightVolumeGuard = null;
+    var nightSession = { active: false, entryVol: null, agcObserved: false };
     var queue = Promise.resolve();
+
+    function isFreshDiskHelper(h, maxAgeMs) {
+        if (!h || !h.updatedAtUtc) return false;
+        var ageMs = Date.now() - Date.parse(h.updatedAtUtc);
+        return isFinite(ageMs) && ageMs >= -1000 && ageMs < maxAgeMs;
+    }
+
+    function isDiskNightAgcEngaged(h) {
+        if (!h || typeof h !== 'object') return false;
+        if (h.nightAgcEverEngaged === true) return true;
+        if (h.nightAutoVolActive === true) return true;
+        if (h.tvDspGuardState === 'active' && (h.tvAutoVolActive === true || h.alsaAutoVol === 1)) return true;
+        return false;
+    }
+
+    function syncNightSessionFromHelper(h) {
+        if (nightSession.active && isDiskNightAgcEngaged(h)) {
+            nightSession.agcObserved = true;
+        }
+    }
 
     function invalidateStatusCache() {
         lastSysStatusAt = 0;
@@ -486,28 +507,56 @@ module.exports = function (ctx) {
             return Promise.resolve(null);
         }
         var profile = nightVolumeExitProfile(prev, next);
-        // [NV2]: Fast-skip root FIFO vconftool/dotnet spawn when fresh disk status.json (< 3 s) proves external output (speakerSelection != 0).
-        // Fail-closed: if status.json is missing, stale, or speakerSelection is null/0, always invoke helper.stepDownNightVolume(profile).
         var diskH = tryReadDiskHelper();
-        if (diskH && typeof diskH.speakerSelection === 'number' && diskH.speakerSelection !== 0 && diskH.updatedAtUtc) {
-            var ageMs = Date.now() - Date.parse(diskH.updatedAtUtc);
-            if (isFinite(ageMs) && ageMs >= -1000 && ageMs < 3000) {
-                var skipped = {
-                    at: new Date().toISOString(),
-                    ok: true,
-                    adjusted: false,
-                    from: null,
-                    to: null,
-                    delta: 0,
-                    profile: profile,
-                    reason: 'external-output-cached'
-                };
-                lastNightVolumeGuard = skipped;
-                log('night volume guard: external-output-cached (spk=' + diskH.speakerSelection + ', ' + profile + ')');
-                return Promise.resolve(skipped);
-            }
+        syncNightSessionFromHelper(diskH);
+        var entryVol = (nightSession.active && typeof nightSession.entryVol === 'number' && nightSession.entryVol > 0)
+            ? nightSession.entryVol
+            : null;
+        var agcObserved = Boolean(nightSession.agcObserved);
+        nightSession = { active: false, entryVol: null, agcObserved: false };
+
+        // [NV2]: Fast-skip root FIFO vconftool/dotnet spawn when fresh disk status.json (< 3 s) proves external output (speakerSelection != 0).
+        // Fail-closed: if status.json is missing, stale, or speakerSelection is null/0, always check volume guard.
+        if (diskH && typeof diskH.speakerSelection === 'number' && diskH.speakerSelection !== 0 && isFreshDiskHelper(diskH, 3000)) {
+            var skipped = {
+                at: new Date().toISOString(),
+                ok: true,
+                adjusted: false,
+                from: null,
+                to: null,
+                delta: 0,
+                profile: profile,
+                reason: 'external-output-cached'
+            };
+            lastNightVolumeGuard = skipped;
+            log('night volume guard: external-output-cached (spk=' + diskH.speakerSelection + ', ' + profile + ')');
+            return Promise.resolve(skipped);
         }
-        return helper.stepDownNightVolume(profile).then(function (vr) {
+        // If disk status.json matches the current Night config fingerprint and explicitly proves Night AGC (AV=1)
+        // never engaged during this Night session (watcher writes status.json immediately whenever nightAgcEverEngaged
+        // flips false -> true, so an unchanged idle status.json remains authoritative across idle periods),
+        // skip stepping down TV Master Volume.
+        if (!agcObserved && diskH &&
+            diskH.state === 'active' &&
+            diskH.configFingerprint === expectedHelperFingerprint(prev) &&
+            diskH.nightAgcEverEngaged === false &&
+            diskH.nightAutoVolActive !== true &&
+            diskH.alsaAutoVol !== 1) {
+            var skippedInactive = {
+                at: new Date().toISOString(),
+                ok: true,
+                adjusted: false,
+                from: null,
+                to: null,
+                delta: 0,
+                profile: profile,
+                reason: 'night-agc-inactive'
+            };
+            lastNightVolumeGuard = skippedInactive;
+            log('night volume guard: night-agc-inactive (' + profile + ')');
+            return Promise.resolve(skippedInactive);
+        }
+        return helper.stepDownNightVolume(profile, entryVol).then(function (vr) {
             if (vr && typeof vr === 'object') {
                 lastNightVolumeGuard = {
                     at: new Date().toISOString(),
@@ -520,9 +569,9 @@ module.exports = function (ctx) {
                     reason: vr.reason || ''
                 };
                 if (vr.adjusted) {
-                    log('night volume guard: TV volume ' + vr.from + ' -> ' + vr.to + ' (' + lastNightVolumeGuard.profile + ')');
+                    log('night volume guard: TV volume ' + vr.from + ' -> ' + vr.to + ' (' + lastNightVolumeGuard.profile + (entryVol ? ', floor=' + entryVol : '') + ')');
                 } else if (vr.reason) {
-                    log('night volume guard: ' + vr.reason + ' (' + lastNightVolumeGuard.profile + ')');
+                    log('night volume guard: ' + vr.reason + ' (' + lastNightVolumeGuard.profile + (entryVol ? ', floor=' + entryVol : '') + ')');
                 }
             }
             return vr;
@@ -584,6 +633,29 @@ module.exports = function (ctx) {
             if (!isFastDspPath) {
                 invalidateStatusCache();
             }
+            var enteringNightAgc = !isNightAgcActiveConfig(prev) && isNightAgcActiveConfig(next);
+            var stayingNightAgc = isNightAgcActiveConfig(prev) && isNightAgcActiveConfig(next);
+            var captureEntryVol = enteringNightAgc && next.nightVolumeGuard !== false;
+            if (enteringNightAgc) {
+                var preDiskH = tryReadDiskHelper();
+                var preVol = (preDiskH && isFreshDiskHelper(preDiskH, 3000) && typeof preDiskH.speakerVolume === 'number' && preDiskH.speakerVolume > 0)
+                    ? preDiskH.speakerVolume
+                    : null;
+                nightSession = { active: true, entryVol: preVol, agcObserved: false };
+            } else if (stayingNightAgc) {
+                nightSession.active = true;
+                syncNightSessionFromHelper(tryReadDiskHelper());
+            } else if (!isNightAgcActiveConfig(prev) && !isNightAgcActiveConfig(next)) {
+                nightSession = { active: false, entryVol: null, agcObserved: false };
+            }
+            function writeCfgAndRecordEntryVol() {
+                return helper.writeHelperConfig(next, captureEntryVol ? { captureSpeakerVolume: true } : null).then(function (wr) {
+                    if (captureEntryVol && nightSession.active && wr && typeof wr.speakerVolume === 'number' && wr.speakerVolume > 0) {
+                        nightSession.entryVol = wr.speakerVolume;
+                    }
+                    return wr;
+                });
+            }
             var p = runNightVolumeGuardIfNeeded(prev, next).then(function () {
                 if (!nextNeedsHelper) {
                     return stopAndRestoreIfNeeded({
@@ -596,7 +668,7 @@ module.exports = function (ctx) {
                     });
                 }
                 if (isFastDspPath) {
-                    return helper.writeHelperConfig(next);
+                    return writeCfgAndRecordEntryVol();
                 }
                 return helper.readStatus().catch(function () {
                     return { unitState: 'inactive', nativeAudioState: 'inactive', nativeAudioConflict: false, helper: null };
@@ -606,7 +678,7 @@ module.exports = function (ctx) {
                         watcherRestarted = true;
                         return helper.startWatcher(next, { parentGraceSec: PARENT_GRACE_SEC, ppWhitelistPath: lastHttpStatus.path || '' });
                     }
-                    return helper.writeHelperConfig(next);
+                    return writeCfgAndRecordEntryVol();
                 }).then(function () {
                     if (httpChangeNeeded || (watcherRestarted && nextWantHttp)) {
                         return syncHttpRouting(nextWantHttp).catch(function (hErr) {
@@ -632,7 +704,7 @@ module.exports = function (ctx) {
             return p.then(function () {
                 log('config updated: enabled=' + next.enabled + ' mode=' + next.soundMode + ' style=' + next.cinemaStyle + ' nightStyle=' + next.nightStyle + ' nightVolGuard=' + next.nightVolumeGuard + ' gain=+' + next.tvParityGainDb + 'dB fc=+' + next.dialogBoostDb + 'dB extra=' + next.extraDialog + ' night=' + next.nightMode + ' outMode=' + next.outputMode + ' guard=' + next.tvDspGuardMode + ' ac3=' + next.ac3DialogBoost + ' eac3=' + next.eac3DialogBoost + ' hdmiPt=' + next.hdmiPassthrough + ' hdmiEdid=' + next.hdmiPassthroughEdid + ' httpRoute=' + next.routeHttpToMuse + ' wrt=' + next.wrtDeviceProfile);
                 var expectedFp = expectedHelperFingerprint(next);
-                var syncBudget = hdmiChangeNeeded ? 35 : 12;
+                var syncBudget = hdmiChangeNeeded ? 70 : 24;
                 function isHdmiSettled(live) {
                     if (!hdmiChangeNeeded) return true;
                     var hp = live && live.helper && live.helper.hdmiPassthrough;
@@ -642,15 +714,18 @@ module.exports = function (ctx) {
                 }
                 function waitHelperSync(live, left) {
                     if (!nextNeedsHelper || !running || typeof ctx.execute !== 'function' || left <= 0) {
+                        syncNightSessionFromHelper(live && live.helper);
                         return live;
                     }
                     if (live.unitState !== 'active' || !live.helper || typeof live.helper.configFingerprint !== 'string') {
+                        syncNightSessionFromHelper(live && live.helper);
                         return live;
                     }
                     if (live.helper.configFingerprint === expectedFp && isHdmiSettled(live)) {
+                        syncNightSessionFromHelper(live.helper);
                         return live;
                     }
-                    return delayMs(100).then(function () {
+                    return delayMs(50).then(function () {
                         var diskHelper = tryReadDiskHelper();
                         if (diskHelper) {
                             return {
@@ -744,6 +819,12 @@ module.exports = function (ctx) {
         return serial(function () {
             running = true;
             lastError = null;
+            var bootCfg = getConfig();
+            if (isNightAgcActiveConfig(bootCfg)) {
+                nightSession = { active: true, entryVol: null, agcObserved: isDiskNightAgcEngaged(tryReadDiskHelper()) };
+            } else {
+                nightSession = { active: false, entryVol: null, agcObserved: false };
+            }
             log('starting Lossless Audio Bridge v' + VERSION);
             var prevVerify = tryReadLastVerify();
             if (prevVerify && typeof prevVerify.allRxpStock === 'boolean') {
@@ -899,7 +980,9 @@ module.exports = function (ctx) {
     }
 
     function readFreshHelper() {
-        return tryReadDiskHelper() || lastHelperStatus.helper || {};
+        var h = tryReadDiskHelper() || lastHelperStatus.helper || {};
+        syncNightSessionFromHelper(h);
+        return h;
     }
 
     function formatOutputLabel(outputName) {

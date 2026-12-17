@@ -1,6 +1,6 @@
 # Lossless Audio Bridge (`vetro-audio-bridge`)
 
-**System-wide lossless & cinema audio unlock, instant 0 ms live DSP, and 4K HDR10+ remux playback stability for Samsung Tizen TVs** — packaged as a 100% reversible, RAM-only [Vetro](https://github.com/andrearicci93/vetro) Shard (**`v1.5.5-beta`**).
+**System-wide lossless & cinema audio unlock, instant 0 ms live DSP, and 4K HDR10+ remux playback stability for Samsung Tizen TVs** — packaged as a 100% reversible, RAM-only [Vetro](https://github.com/andrearicci93/vetro) Shard (**`v1.5.6-beta`**).
 
 > *(Looking for the older standalone `v0.2.0-beta.2` engine? It is preserved on branches `legacy/dec1-0.2.0` and `beta`.)*
 
@@ -75,7 +75,7 @@ Additional live controls in the Web UI:
 
 ## Installation & Quick Start
 
-1. Download **`audio-bridge-1.5.5-beta.vplugin`** from [Releases](https://github.com/swiezaczek/vetro-audio-bridge/releases/tag/v1.5.5-beta).
+1. Download **`audio-bridge-1.5.6-beta.vplugin`** from [Releases](https://github.com/swiezaczek/vetro-audio-bridge/releases/tag/v1.5.6-beta).
 2. Open **Vetro Dashboard** (`http://<TV-IP>:8099/`) → **Vetro Shards** → **Install from file** and select the `.vplugin` bundle.
 3. Enable **Lossless Audio Bridge**.
 4. Use the **Audio Bridge** card in Vetro **Control Center** for 1-click preset switching, or open the **Audio Bridge** tab in Vetro Dashboard for full controls, live telemetry, and diagnostics.
@@ -84,9 +84,9 @@ Additional live controls in the Web UI:
 
 ## Help Us Support Your TV! (Testing on Other Tizen Versions & Models)
 
-The core Layer-0A engine (`v1.5.5-beta` baseline) is **verified live end-to-end on Samsung `QE65S90CATXXH` (2023 Tizen 9, `armv7l`) and Samsung S95H / RoseM (`T-RSMFDEUC-0090`, 2026 Tizen 9, `armv7l` + HW-Q995GH over eARC)**; the opt-in HDMI-IN eARC passthrough engine is **verified live end-to-end on NA Samsung S90C (`T-PTMCAKUC-0090`, HW-Q990C + PS5 Pro: Dolby TrueHD 7.1, DD+ Atmos, DTS-HD MA 7.1, DTS:X 7.1.4) and offline-verified (`VERDICT: PASS`) on both EU and NA S90C firmware dumps**, and engineered to adapt dynamically across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
+The core Layer-0A engine (`v1.5.6-beta` baseline) is **verified live end-to-end on Samsung `QE65S90CATXXH` (2023 Tizen 9, `armv7l`) and Samsung S95H / RoseM (`T-RSMFDEUC-0090`, 2026 Tizen 9, `armv7l` + HW-Q995GH over eARC)**; the opt-in HDMI-IN eARC passthrough engine is **verified live end-to-end on NA Samsung S90C (`T-PTMCAKUC-0090`, HW-Q990C + PS5 Pro: Dolby TrueHD 7.1, DD+ Atmos, DTS-HD MA 7.1, DTS:X 7.1.4) and offline-verified (`VERDICT: PASS`) on both EU and NA S90C firmware dumps**, and engineered to adapt dynamically across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
 
-If you test `v1.5.5-beta` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
+If you test `v1.5.6-beta` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
 
 ### Step 1 (10 seconds — needed from EVERY tester)
 1. Open **Vetro Dashboard → Vetro Shards → Audio Bridge** and scroll to **Cross-Tizen Support & Diagnostics**.

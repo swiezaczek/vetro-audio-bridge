@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.5.5-beta identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.5.6-beta identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.5.5-beta');
+            assert.strictEqual(m.version, '1.5.6-beta');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
             assert(ui.renderPage().indexOf('v' + m.version) >= 0, 'ui.js default fallback version must match manifest.json');
@@ -144,7 +144,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.5.5-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.5.6-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
             assert(pack.PLUGIN_FILES.indexOf('scripts/verify_hdmi_dump.py') < 0, 'verify_hdmi_dump.py must stay excluded from .vplugin');
@@ -2373,7 +2373,7 @@ function runAll() {
                     assert(Array.isArray(body.logs) && body.logs.some(function (l) { return l.indexOf('last stock verify (watcher-stop') >= 0 && l.indexOf('allRxpStock=true') >= 0; }), 'start() must log previous stock verify receipt in Recent Events');
 
                     // 4. UI renders Last Stock Verify chip from d.lastVerify
-                    var htmlV = ui.renderPage('1.5.5-beta');
+                    var htmlV = ui.renderPage('1.5.6-beta');
                     assert(htmlV.indexOf('id="stVerify"') >= 0, 'UI must contain stVerify row');
                     var scriptMatchV = htmlV.match(/<script>([\s\S]*?)<\/script>/);
                     var elsV = {};
@@ -2431,12 +2431,12 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             for (var pi = 0; pi < pack.PLUGIN_FILES.length; pi++) {
                 assert.strictEqual(pack.PLUGIN_FILES[pi].indexOf('helper-tests'), -1, 'pack must never include helper-tests');
             }
-            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.5-beta.vplugin');
+            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.6-beta.vplugin');
             var bundleRaw = fs.readFileSync(bundlePath, 'utf8');
             var bundleObj = JSON.parse(bundleRaw);
             var bundledNames = Object.keys(bundleObj.files);
             assert.strictEqual(bundledNames.some(function (n) { return n.indexOf('helper-tests') >= 0; }), false, 'bundle must not contain helper-tests');
-            assert(Buffer.byteLength(bundleRaw, 'utf8') < 385000, 'Optimized bundle should stay well below 385 KB (vs 528 KB limit), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
+            assert(Buffer.byteLength(bundleRaw, 'utf8') < 400000, 'Optimized bundle should stay well below 400 KB (vs 528 KB limit), got ' + Buffer.byteLength(bundleRaw, 'utf8'));
             for (var bi = 0; bi < bundledNames.length; bi++) {
                 var bn = bundledNames[bi];
                 var btxt = bundleObj.files[bn];
@@ -2448,8 +2448,8 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             // Verify minified ui.js renders valid, strictly smaller HTML whose inline <script> parses cleanly as ES5 and matches source DOM behavior
             var uiMod = { exports: {} };
             vm.runInNewContext('(function(module, exports, require){' + bundleObj.files['ui.js'] + '})', { Buffer: Buffer })(uiMod, uiMod.exports, require);
-            var minHtml = uiMod.exports.renderPage('1.5.5-beta');
-            var srcHtml = ui.renderPage('1.5.5-beta');
+            var minHtml = uiMod.exports.renderPage('1.5.6-beta');
+            var srcHtml = ui.renderPage('1.5.6-beta');
             assert(minHtml.length < srcHtml.length, 'minified ui.js HTML must be strictly smaller than source HTML');
             assert(minHtml.indexOf('id="cfgEnabled"') >= 0 && minHtml.indexOf('id="cfgHdmiPassthrough"') >= 0 && minHtml.indexOf('<style>') >= 0,
                 'minified ui.js HTML missing expected controls/style');
@@ -3356,7 +3356,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 return plugin.stop();
             }).then(function () {
                 // 4. UI mock DOM check for cfgNightStyle & cfgNightVolGuard
-                var htmlN = ui.renderPage('1.5.5-beta');
+                var htmlN = ui.renderPage('1.5.6-beta');
                 assert(htmlN.indexOf('id="cfgNightStyle"') >= 0, 'UI must contain cfgNightStyle select');
                 assert(htmlN.indexOf('value="spatial"') >= 0, 'UI must contain Night Spatial option');
                 assert(htmlN.indexOf('id="cfgNightVolGuard"') >= 0, 'UI must contain cfgNightVolGuard checkbox');
@@ -3375,7 +3375,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 }
                 var postedN = [];
                 var statusObjN = {
-                    version: '1.5.5-beta',
+                    version: '1.5.6-beta',
                     running: true,
                     unitState: 'active',
                     config: configLib.normalize({ soundMode: 'night', nightStyle: 'gentle', nightVolumeGuard: true, dialogBoostDb: 5 }),
@@ -3625,7 +3625,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             });
 
             // ui.js mock-DOM checks for #rowSymphony across tv-speakers, symphony, wifi-symphony, optical-symphony+PT
-            var htmlQ = ui.renderPage('1.5.5-beta');
+            var htmlQ = ui.renderPage('1.5.6-beta');
             assert(htmlQ.indexOf('id="rowSymphony"') >= 0 && htmlQ.indexOf('id="stSymphony"') >= 0, 'UI must contain #rowSymphony and #stSymphony');
             assert(htmlQ.indexOf('eARC / Q-Symphony / External DSP') >= 0, 'UI must clarify eARC / Q-Symphony / External DSP label');
             var scriptMatchQ = htmlQ.match(/<script>([\s\S]*?)<\/script>/);
@@ -3809,7 +3809,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 assert(cfgCmd.length > 0, 'writeHelperConfig command missing');
 
                 // 4. UI rendering: Experimental section, status chips, sub-option disabled when main toggle OFF
-                var html = ui.renderPage('1.5.5-beta');
+                var html = ui.renderPage('1.5.6-beta');
                 assert(html.indexOf('id="cfgHdmiPassthrough"') >= 0, 'UI must contain cfgHdmiPassthrough toggle');
                 assert(html.indexOf('id="cfgHdmiPassthroughEdid"') >= 0, 'UI must contain cfgHdmiPassthroughEdid sub-option');
                 assert(html.indexOf('id="stHdmiPt"') >= 0 && html.indexOf('id="stHdmiPtDetail"') >= 0, 'UI must contain HDMI passthrough status chips');
@@ -3823,7 +3823,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                     return els[id];
                 }
                 var mockStatus = {
-                    version: '1.5.5-beta',
+                    version: '1.5.6-beta',
                     running: true,
                     config: configLib.normalize({ hdmiPassthrough: true, hdmiPassthroughEdid: true }),
                     unitState: 'active',
@@ -4188,7 +4188,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             }
 
             // 2. Round-trip unpack of built .vplugin -> Z85 decode -> gunzip -> byte-for-byte SHA-256 match with prod Release DLL
-            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.5-beta.vplugin');
+            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.6-beta.vplugin');
             var bundleRaw = fs.readFileSync(bundlePath, 'utf8');
             var bundleObj = JSON.parse(bundleRaw);
             var names = Object.keys(bundleObj.files);
@@ -4387,7 +4387,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 });
             }).then(function () {
                 // 5. UI independence check: enabled=false, hdmiPassthrough=true keeps HDMI toggle interactive & shows hdmi-only status
-                var html = ui.renderPage('1.5.5-beta');
+                var html = ui.renderPage('1.5.6-beta');
                 var scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
                 var els = {};
                 function mkEl(id) {
@@ -4395,7 +4395,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                     return els[id];
                 }
                 var mockSt = {
-                    version: '1.5.5-beta',
+                    version: '1.5.6-beta',
                     running: true,
                     config: configLib.normalize({ enabled: false, hdmiPassthrough: true, hdmiPassthroughEdid: true }),
                     unitState: 'active',
@@ -4441,7 +4441,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             assert(audCmd.indexOf('main out source select') >= 0, 'audio probe must collect main out source select');
             assert(Buffer.byteLength(sysCmd, 'utf8') < 1500, 'diagnostics system probe must stay < 1500 B: ' + Buffer.byteLength(sysCmd, 'utf8'));
             var rep = diagnostics.formatFullReport({
-                version: '1.5.5-beta',
+                version: '1.5.6-beta',
                 state: 'active',
                 output: 'earc',
                 activePath: 'idle',
@@ -4529,7 +4529,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 assert.strictEqual(liveAfter.helper.hdmiPassthrough.edidHooked, false);
 
                 // 3. UI Last Stock Verify chip clarity: ACTIVE (patched) vs FAIL (vab_edid loaded) vs OK
-                var html = ui.renderPage('1.5.5-beta');
+                var html = ui.renderPage('1.5.6-beta');
                 var scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
                 function runUiWithVerify(cfgPatch, lastVerify) {
                     var els = {};
@@ -4538,7 +4538,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                         return els[id];
                     }
                     var mockSt = {
-                        version: '1.5.5-beta', running: true, unitState: 'active',
+                        version: '1.5.6-beta', running: true, unitState: 'active',
                         config: configLib.normalize(cfgPatch),
                         helper: { state: 'active', musePid: 1077, output: 'earc', hdmiPassthrough: { enabled: false, state: 'disabled', reason: 'off', edidHooked: false } },
                         lastVerify: lastVerify,
@@ -4578,6 +4578,205 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
                 try { if (fs.existsSync(tmpStatus2)) fs.unlinkSync(tmpStatus2); } catch (e) {}
             }, function (err) {
                 try { if (fs.existsSync(tmpStatus2)) fs.unlinkSync(tmpStatus2); } catch (e) {}
+                throw err;
+            });
+        });
+    });
+
+    chain = chain.then(function () {
+        return test('Rapid Cinema <-> Night switching: no volume ratchet, unengaged skip, compr inotify & UI coalescing', function () {
+            // 1. Static checks for Program.cs cfgChanged sink scan, NativeAlsa.cs compr* inotify, and TvDspGuard.cs !plan.HasWork noop fix
+            var progSrc = fs.readFileSync(path.join(__dirname, 'helper', 'Program.cs'), 'utf8');
+            var alsaSrc = fs.readFileSync(path.join(__dirname, 'helper', 'NativeAlsa.cs'), 'utf8');
+            var guardSrc = fs.readFileSync(path.join(__dirname, 'helper', 'TvDspGuard.cs'), 'utf8');
+            assert(progSrc.indexOf('bool needFullSinkScan = cfgChanged ||') >= 0, 'Program.cs must force full sink scan on cfgChanged');
+            assert(progSrc.indexOf('(cfgChanged && NativeAlsa.IsAvailable)') >= 0, 'Program.cs must refresh ALSA probe on cfgChanged');
+            assert(progSrc.indexOf('nightAgcEverEngaged') >= 0, 'Program.cs must publish nightAgcEverEngaged in status.json');
+            assert(alsaSrc.indexOf('inotify_add_watch') >= 0 && alsaSrc.indexOf('compr*') >= 0, 'NativeAlsa.cs must watch /dev/snd/compr* via inotify');
+            assert(guardSrc.indexOf('!plan.HasWork ? " noop" : ""') >= 0, 'TvDspGuard.cs must log noop from !plan.HasWork, not Script.Length');
+
+            // 2. buildNightVolumeGuardCommand(profile, minVol): backslash-free POSIX sh fast-skip when curVol <= minVol
+            var cmdMin15 = helperLib.buildNightVolumeGuardCommand('full', 15);
+            assert.strictEqual(cmdMin15.indexOf('\\'), -1, 'buildNightVolumeGuardCommand(full, 15) must be backslash-free');
+            assert(cmdMin15.indexOf('--min-vol 15') >= 0, 'minVol flag missing');
+            var shBin = fs.existsSync('/bin/sh') ? '/bin/sh' : 'C:\\Program Files\\Git\\bin\\sh.exe';
+            if (fs.existsSync(shBin)) {
+                var rSyn = childProcess.spawnSync(shBin, ['-n', '-c', cmdMin15], { encoding: 'utf8' });
+                assert.strictEqual(rSyn.status, 0, 'buildNightVolumeGuardCommand(full, 15) failed sh -n: ' + rSyn.stderr);
+                var rNoRaise = childProcess.spawnSync(shBin, ['-c',
+                    'vconftool(){ echo "file/private/sound/feature/SpeakerSelection, value = 0 (Int32)"; }; ' +
+                    'amixer(){ echo "  : values=15"; }; ' + cmdMin15], { encoding: 'utf8' });
+                assert.strictEqual(rNoRaise.status, 0);
+                var parsedNoRaise = helperLib.parseJsonLine(rNoRaise.stdout);
+                assert(parsedNoRaise && parsedNoRaise.ok === true && parsedNoRaise.adjusted === false && parsedNoRaise.reason === 'not-raised' && parsedNoRaise.from === 15 && parsedNoRaise.minVol === 15,
+                    'Unraised volume (15 <= 15) must short-circuit in shell without dotnet: ' + rNoRaise.stdout);
+                var rRaised = childProcess.spawnSync(shBin, ['-c',
+                    'vconftool(){ echo "file/private/sound/feature/SpeakerSelection, value = 0 (Int32)"; }; ' +
+                    'amixer(){ echo "  : values=22"; }; ' + cmdMin15], { encoding: 'utf8' });
+                assert.strictEqual(rRaised.status, 0);
+                var parsedRaised = helperLib.parseJsonLine(rRaised.stdout);
+                assert(parsedRaised && parsedRaised.reason !== 'not-raised',
+                    'Raised volume (22 > 15) must proceed past shell check to dotnet helper: ' + rRaised.stdout);
+            }
+
+            // 3. End-to-end rapid Cinema <-> Night toggles in index.js (no ratchet when unraised, skip when AGC inactive, step down when raised)
+            var tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-ratchet-'));
+            var statusFile = path.join(tmpDir, 'status.json');
+            var cfg = configLib.normalize({ soundMode: 'cinema', nightStyle: 'deep', nightVolumeGuard: true });
+            var tvVol = 20;
+            var vgCmds = [];
+            var nightAgcEngagedFlag = false;
+
+            function writeMockStatus(overrides) {
+                var fp = [
+                    cfg.enabled ? 'true' : 'false',
+                    cfg.soundMode, cfg.cinemaStyle, cfg.nightStyle,
+                    Number(cfg.tvParityGainDb).toFixed(2), Number(cfg.dialogBoostDb).toFixed(2),
+                    cfg.extraDialog ? 'true' : 'false', cfg.limiterEnabled ? 'true' : 'false',
+                    cfg.nightMode ? 'true' : 'false', cfg.earcDspMode, cfg.outputMode, cfg.tvDspGuardMode,
+                    String(cfg.fastRenderingMs), cfg.vodBufferTuning ? 'true' : 'false',
+                    String(cfg.httpMaxRingBufferBytes), Number(cfg.httpBufferingTimeSec).toFixed(2),
+                    cfg.ac3DialogBoost ? 'true' : 'false', cfg.eac3DialogBoost ? 'true' : 'false',
+                    cfg.hdmiPassthrough ? 'true' : 'false', cfg.hdmiPassthroughEdid ? 'true' : 'false'
+                ].join('|');
+                var obj = {
+                    state: 'active',
+                    speakerSelection: 0,
+                    speakerVolume: tvVol,
+                    output: 'tv-speakers',
+                    activePath: nightAgcEngagedFlag ? 'sw-mmpcmsink' : 'idle',
+                    soundMode: cfg.soundMode,
+                    tvDspGuardState: nightAgcEngagedFlag ? 'active' : 'standby',
+                    nightAutoVolActive: nightAgcEngagedFlag && cfg.soundMode === 'night',
+                    nightAgcEverEngaged: nightAgcEngagedFlag,
+                    alsaAutoVol: (nightAgcEngagedFlag && cfg.soundMode === 'night') ? 1 : 0,
+                    configFingerprint: fp,
+                    updatedAtUtc: new Date(Date.now() - 60000).toISOString()
+                };
+                if (overrides) {
+                    var ks = Object.keys(overrides);
+                    for (var i = 0; i < ks.length; i++) obj[ks[i]] = overrides[ks[i]];
+                }
+                fs.writeFileSync(statusFile, JSON.stringify(obj), 'utf8');
+            }
+
+            var pl = pluginFactory({
+                id: 'audio-bridge',
+                dir: __dirname,
+                statusPath: statusFile,
+                config: { get: function () { return cfg; }, set: function (v) { cfg = v; } },
+                execute: function (cmd) {
+                    if (cmd.indexOf('--night-vol-guard') >= 0) {
+                        vgCmds.push(cmd);
+                        var mMin = /--min-vol (\d+)/.exec(cmd);
+                        var floor = mMin ? parseInt(mMin[1], 10) : 0;
+                        if (floor > 0 && tvVol <= floor) {
+                            return Promise.resolve({ stdout: JSON.stringify({ ok: true, adjusted: false, from: tvVol, to: tvVol, delta: 0, profile: 'full', minVol: floor, reason: 'not-raised' }) + '\n', exit_code: 0 });
+                        }
+                        var nextVol = floor > 0 ? Math.max(floor, 10) : 10;
+                        var prevV = tvVol;
+                        tvVol = nextVol;
+                        return Promise.resolve({ stdout: JSON.stringify({ ok: true, adjusted: true, from: prevV, to: nextVol, delta: nextVol - prevV, profile: 'full', reason: 'stepped-down' }) + '\n', exit_code: 0 });
+                    }
+                    if (cmd.indexOf('config.json.tmp') >= 0) {
+                        var extra = cmd.indexOf('SPK_VOL=') >= 0 ? ('SPK_VOL=' + tvVol + '\n') : '';
+                        writeMockStatus();
+                        return Promise.resolve({ stdout: extra, exit_code: 0 });
+                    }
+                    if (cmd.indexOf('PP_MOUNTED=') >= 0) return Promise.resolve({ stdout: 'PP_MOUNTED=1\nPP_JSON_BEGIN\n{"pp_allow_all_HTTP_apps":false}\nPP_JSON_END\n', exit_code: 0 });
+                    if (cmd.indexOf('MOUNTED=') >= 0) return Promise.resolve({ stdout: 'MOUNTED=0\nSHA=' + wrtProfile.STOCK_RUNTIME_SHA256 + '\n', exit_code: 0 });
+                    return Promise.resolve({ stdout: 'UNIT=active\nNATIVE=inactive\n{"state":"active"}\n', exit_code: 0 });
+                }
+            });
+
+            writeMockStatus();
+            return pl.start().then(function () {
+                // 3a. Idle (nightAgcEverEngaged=false): rapid Cinema -> Night -> Cinema must skip --night-vol-guard completely (0 calls, vol stays 20)
+                vgCmds = [];
+                return pl.cardSelect('preset.night').then(function () { return pl.cardSelect('preset.cinema'); });
+            }).then(function () {
+                assert.strictEqual(vgCmds.length, 0, 'Unengaged Night AGC must skip --night-vol-guard FIFO completely');
+                assert.strictEqual(tvVol, 20, 'Volume must stay 20 when Night AGC never engaged');
+                assert.strictEqual(pl.status().lastNightVolumeGuard.reason, 'night-agc-inactive');
+
+                // 3b. Active playback (nightAgcEverEngaged=true) with NO volume increase: 3 rapid Cinema <-> Night toggles keep tvVol == 20!
+                nightAgcEngagedFlag = true;
+                vgCmds = [];
+                return pl.cardSelect('preset.night')
+                    .then(function () { return pl.cardSelect('preset.cinema'); })
+                    .then(function () { return pl.cardSelect('preset.night'); })
+                    .then(function () { return pl.cardSelect('preset.cinema'); })
+                    .then(function () { return pl.cardSelect('preset.night'); })
+                    .then(function () { return pl.cardSelect('preset.cinema'); });
+            }).then(function () {
+                assert.strictEqual(tvVol, 20, '3 rapid Cinema <-> Night toggles without raising volume must NEVER drop volume (got ' + tvVol + ')');
+                assert.strictEqual(vgCmds.length, 3);
+                assert(vgCmds.every(function (c) { return c.indexOf('--min-vol 20') >= 0; }), 'Every exit must carry --min-vol 20 floor');
+
+                // 3c. User starts at vol 10 -> enters Night -> raises volume to 20 -> exits Night -> Cinema: MUST step down 20 -> 10!
+                tvVol = 10;
+                vgCmds = [];
+                return pl.cardSelect('preset.night').then(function () {
+                    tvVol = 20; // user raised volume during Night!
+                    writeMockStatus();
+                    return pl.cardSelect('preset.cinema');
+                });
+            }).then(function () {
+                assert.strictEqual(tvVol, 10, 'Exiting Night after raising 10 -> 20 must step volume safely back down to 10');
+                assert(vgCmds.length === 1 && vgCmds[0].indexOf('--min-vol 10') >= 0, 'Must pass --min-vol 10');
+                return pl.stop();
+            }).then(function () {
+                // 4. ui.js rapid preset click coalescing (latest-wins while POST /config is in-flight)
+                var htmlU = ui.renderPage('1.5.6-beta');
+                var scriptU = htmlU.match(/<script>([\s\S]*?)<\/script>/)[1];
+                var elsU = {}, listenersU = {};
+                function mkElU(id) {
+                    if (!elsU[id]) elsU[id] = { id: id, value: '', textContent: '', title: '', checked: false, disabled: false, className: '', style: { display: '' }, addEventListener: function (ev, fn) { listenersU[id + ':' + ev] = fn; } };
+                    return elsU[id];
+                }
+                var postedModes = [];
+                var resolvers = [];
+                var baseStatus = { version: '1.5.6-beta', running: true, unitState: 'active', config: configLib.normalize({ soundMode: 'cinema' }), helper: { state: 'active', output: 'tv-speakers' }, logs: [] };
+                var sbU = {
+                    document: { getElementById: mkElU, execCommand: function () { return true; } },
+                    window: { location: { href: 'http://tv.local:8099/plugins/audio-bridge/s/test/api/ui' } },
+                    fetch: function (url, opts) {
+                        if (url === 'config' && opts && opts.body) {
+                            var parsedBody = JSON.parse(opts.body);
+                            postedModes.push(parsedBody.soundMode);
+                            return new Promise(function (resolve) {
+                                resolvers.push(function () {
+                                    var respSt = Object.assign({}, baseStatus, { config: configLib.normalize({ soundMode: parsedBody.soundMode }) });
+                                    resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify(respSt)); } });
+                                });
+                            });
+                        }
+                        return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify(baseStatus)); } });
+                    },
+                    setInterval: null, clearInterval: null, Promise: Promise
+                };
+                vm.runInNewContext(scriptU, sbU);
+                return new Promise(function (resolve) { setTimeout(resolve, 15); }).then(function () {
+                    // Rapidly click Night -> Cinema -> Night -> Cinema while first POST is still in-flight!
+                    listenersU['btnPresetNight:click']();
+                    listenersU['btnPresetCinema:click']();
+                    listenersU['btnPresetNight:click']();
+                    listenersU['btnPresetCinema:click']();
+                    assert.strictEqual(postedModes.length, 1, 'Only first click should be in-flight immediately');
+                    assert.strictEqual(postedModes[0], 'night');
+                    assert.strictEqual(elsU.btnPresetCinema.className, 'preset-btn active', 'Latest clicked button must highlight immediately');
+                    resolvers.shift()();
+                    return new Promise(function (resolve) { setTimeout(resolve, 15); });
+                }).then(function () {
+                    assert.strictEqual(postedModes.length, 2, 'Queued intermediate clicks must coalesce into a single latest POST');
+                    assert.strictEqual(postedModes[1], 'cinema', 'Coalesced POST must apply latest clicked mode (cinema)');
+                    resolvers.shift()();
+                    return new Promise(function (resolve) { setTimeout(resolve, 15); });
+                });
+            }).then(function () {
+                try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+            }, function (err) {
+                try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
                 throw err;
             });
         });

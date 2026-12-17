@@ -853,6 +853,25 @@ public static partial class TestRunner
             prevFull = vf;
             prevGentle = vg;
         }
+        // Verify minVolume (pre-Night entry volume baseline) prevents one-way ratchet on rapid Cinema <-> Night toggles
+        Assert(NightVolumeGuard.ComputeExitVolume(20, "full", minVolume: 20) == 20, "Unraised volume (20 <= 20) must NOT step down");
+        Assert(NightVolumeGuard.ComputeExitVolume(15, "full", minVolume: 20) == 15, "Lowered volume (15 <= 20) must NOT step down");
+        Assert(NightVolumeGuard.ComputeExitVolume(13, "full", minVolume: 10) == 10, "Slightly raised volume (13, floor 10) must clamp to floor 10 instead of dropping to 5");
+        Assert(NightVolumeGuard.ComputeExitVolume(20, "full", minVolume: 10) == 10, "Raised volume (20, floor 10) steps down to 10");
+        Assert(NightVolumeGuard.ComputeExitVolume(40, "full", minVolume: 10) == 17, "High raised volume (40, floor 10) steps down -9.5 dB to 17");
+        Assert(NightVolumeGuard.ComputeExitVolume(18, "gentle", minVolume: 10) == 11, "Gentle raised volume (18, floor 10) steps down -7.5 dB to 11");
+        Assert(NightVolumeGuard.ComputeExitVolume(0, "full", minVolume: 10) == 0, "Soft-mute 0 stays 0 even with minVolume");
+        Assert(NightVolumeGuard.ComputeExitVolume(1, "full", minVolume: 10) == 1, "Vol 1 stays 1 even with minVolume");
+        // Verify native BuildApplyPlan (buildScript: false) marks HasWork=true when SM/AV changes (fixes false 'noop' event log)
+        {
+            var batchCin = TvDspGuard.ParseAvocBatch("SM0=ui 5 0\nSM1=ui 5 0\nAV0=ui 0 0\nAV1=ui 0 0\nAI=ui 1 0\nSCN=values=1\nD3D=values=off\nAISOUND=values=0,0,0,0,0,0,0,0\nAVALSA=values=0\nSMALSA=values=5");
+            var nativePlan = TvDspGuard.BuildApplyPlan(
+                TvDspGuardMode.Full, targetSm: 1, targetAv: 1, target3d: false,
+                targetEqDeltas: new[] { -10, -8, 0, 0, 0, 0, -7 }, targetAi: 0, targetAiSound: null,
+                batchCin, soundModeForced: true, autoVolModified: true, aiSceneForced: true, aiSoundForced: false, threeDForced: false,
+                needLiveEq: true, eqPreviouslyActive: false, buildScript: false);
+            Assert(nativePlan.HasWork && nativePlan.Script.Length == 0, "Native ApplyCommandPlan must have HasWork=true with empty Script");
+        }
 
         // Verify live drift detection (DnseScene, Dnse3dOn, SoundMode, AutoVolume, 7-Band EQ)
         var driftOutClean = new AudioOutputState(true, 0, false, false, false, false, false, false, "PCM", "off", 10, true, "EAC3", false, 6, false, 0, false);
@@ -2297,7 +2316,7 @@ public static partial class TestRunner
         {
             ok = true,
             selfTest = "PASS",
-            version = "1.5.5-beta",
+            version = "1.5.6-beta",
             patches = patches.Count,
             regionBytes = Trampoline.REGION_LEN,
             hdrBytes = Trampoline.HDR_LEN,
