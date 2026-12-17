@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '1.5.6-beta').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '1.5.7-beta').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -181,6 +181,10 @@ function renderPage(version) {
         '  }\n' +
         '  function formatPath(h){\n' +
         '    var p=h.activePath||(h.mmpcmActive?"sw-mmpcmsink":"idle");\n' +
+        '    if(p==="hdmi-earc-loopback"){\n' +
+        '      var hp=h.hdmiPassthrough;\n' +
+        '      return "HDMI-IN → eARC Loopback"+(hp&&hp.activePort?(" · HDMI "+hp.activePort):"");\n' +
+        '    }\n' +
         '    var lbl=p==="sw-mmpcmsink"?"SW mmpcmsink":(p==="hw-mmaudiosink"?"HW mmaudiosink":(p==="plusplayer"?"PlusPlayer":(p==="dec1"?"DEC1":"Idle")));\n' +
         '    if(p==="idle")return lbl;\n' +
         '    var parts=[lbl];\n' +
@@ -266,7 +270,8 @@ function renderPage(version) {
         '    var ap=h.activePath||(h.mmpcmActive?"sw-mmpcmsink":"idle");\n' +
         '    var ext=isExtOutput(lastOutput);\n' +
         '    var dspText="-";\n' +
-        '    if(c.enabled===false){dspText=c.hdmiPassthrough?"Stock TV Apps (HDMI-IN Only)":"Stock (Engine Off)";}\n' +
+        '    if(ap==="hdmi-earc-loopback"){dspText="HDMI-IN → eARC Loopback (Bitstream)";}\n' +
+        '    else if(c.enabled===false){dspText=c.hdmiPassthrough?"Stock TV Apps (HDMI-IN Only)":"Stock (Engine Off)";}\n' +
         '    else if(lastSoundMode==="original"){dspText="Original (TV Stock) (24-bit Bypass / Stock TV)";}\n' +
         '    else if(d.helper){\n' +
         '      if(ap==="hw-mmaudiosink"||ap==="plusplayer"){\n' +

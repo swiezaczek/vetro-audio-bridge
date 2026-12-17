@@ -178,6 +178,12 @@ public static unsafe class OutputDetector
     [DllImport("libvconf.so.0", EntryPoint = "vconf_get_int", CallingConvention = CallingConvention.Cdecl)]
     private static extern int NativeVconfGetInt([MarshalAs(UnmanagedType.LPUTF8Str)] string key, out int intval);
 
+    [DllImport("libvconf.so.0", EntryPoint = "vconf_get_str", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr NativeVconfGetStr([MarshalAs(UnmanagedType.LPUTF8Str)] string key);
+
+    [DllImport("libc", EntryPoint = "free", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void NativeFree(IntPtr ptr);
+
     [DllImport("libcapi-media-sound-manager-tv.so.0", EntryPoint = "sound_manager_get_speaker_selection", CallingConvention = CallingConvention.Cdecl)]
     private static extern int NativeGetSpeakerSelection(out int speakerSelection);
 
@@ -245,15 +251,23 @@ public static unsafe class OutputDetector
     private static DateTime _cachedPmStateUtc = DateTime.MinValue;
     private static int? _cachedSourceType;
     private static DateTime _cachedSourceTypeUtc = DateTime.MinValue;
+    private static string? _cachedFullscreenApp;
+    private static DateTime _cachedFullscreenAppUtc = DateTime.MinValue;
+    private static string? _cachedPartialApp;
+    private static DateTime _cachedPartialAppUtc = DateTime.MinValue;
     private static bool _vconfUnavailable;
     private static bool _capiUnavailable;
     internal static bool DisableCapiFallback;
     internal static Func<bool, int?>? FastSpeakerSelectionOverride;
     internal static Func<bool, int?>? PmStateOverride;
     internal static Func<bool, int?>? SourceTypeOverride;
+    internal static Func<bool, string?>? FullscreenAppOverride;
+    internal static Func<bool, string?>? PartialAppOverride;
 
     private const string PmStateVconfKey = "memory/pm/state";
     private const string SourceTypeVconfKey = "memory/system/source_type";
+    private const string FullscreenAppVconfKey = "memory/appfw/current_fullscreen_appid";
+    private const string PartialAppVconfKey = "memory/appfw/current_partial_appid";
 
     private static int? TryGetCachedVconfInt(string key, ref int? cacheVal, ref DateTime cacheUtc, bool forceRefresh)
     {
@@ -314,6 +328,76 @@ public static unsafe class OutputDetector
     {
         if (SourceTypeOverride != null) return SourceTypeOverride(forceRefresh);
         return TryGetCachedVconfInt(SourceTypeVconfKey, ref _cachedSourceType, ref _cachedSourceTypeUtc, forceRefresh);
+    }
+
+    private static string? TryGetCachedVconfStr(string key, ref string? cacheVal, ref DateTime cacheUtc, bool forceRefresh)
+    {
+        if (!Compat.IsLinux()) return null;
+        DateTime now = DateTime.UtcNow;
+        if (!forceRefresh)
+        {
+            lock (_fastSpkLock)
+            {
+                if (cacheUtc != DateTime.MinValue &&
+                    (now - cacheUtc).TotalMilliseconds < FastHdmiVconfCacheMs)
+                {
+                    return cacheVal;
+                }
+            }
+        }
+        string? fresh = null;
+        if (!Volatile.Read(ref _vconfUnavailable))
+        {
+            IntPtr ptr = IntPtr.Zero;
+            try
+            {
+                ptr = NativeVconfGetStr(key);
+                if (ptr != IntPtr.Zero)
+                    fresh = (Marshal.PtrToStringUTF8(ptr) ?? "").Trim();
+            }
+            catch (DllNotFoundException)
+            {
+                Volatile.Write(ref _vconfUnavailable, true);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                Volatile.Write(ref _vconfUnavailable, true);
+            }
+            catch
+            {
+                fresh = null;
+            }
+            finally
+            {
+                if (ptr != IntPtr.Zero)
+                {
+                    try { NativeFree(ptr); } catch { }
+                }
+            }
+        }
+        if (fresh == null && Volatile.Read(ref _vconfUnavailable))
+        {
+            var sh = RunShellResult($"vconftool get {key} 2>/dev/null", 1000);
+            if (sh.Ok) fresh = ParseVconfString(sh.Stdout);
+        }
+        lock (_fastSpkLock)
+        {
+            cacheVal = fresh;
+            cacheUtc = DateTime.UtcNow;
+        }
+        return fresh;
+    }
+
+    public static string? TryGetFullscreenAppId(bool forceRefresh = false)
+    {
+        if (FullscreenAppOverride != null) return FullscreenAppOverride(forceRefresh);
+        return TryGetCachedVconfStr(FullscreenAppVconfKey, ref _cachedFullscreenApp, ref _cachedFullscreenAppUtc, forceRefresh);
+    }
+
+    public static string? TryGetPartialAppId(bool forceRefresh = false)
+    {
+        if (PartialAppOverride != null) return PartialAppOverride(forceRefresh);
+        return TryGetCachedVconfStr(PartialAppVconfKey, ref _cachedPartialApp, ref _cachedPartialAppUtc, forceRefresh);
     }
 
     internal static int? TryReadSpeakerSelectionCore(
@@ -982,6 +1066,13 @@ public static unsafe class OutputDetector
         if (string.IsNullOrWhiteSpace(s)) return null;
         var m = Regex.Match(s, @"(?:value\s*=\s*|:\s*Int32:\s*|Int32:\s*)(-?\d+)\b", RegexOptions.IgnoreCase);
         return m.Success && int.TryParse(m.Groups[1].Value, out int v) ? v : null;
+    }
+
+    public static string? ParseVconfString(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return null;
+        var m = Regex.Match(s, @"(?:value\s*=\s*|String:\s*)([^\s(\r\n]+)", RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value.Trim() : null;
     }
 
     // #79: Card-agnostic /dev/snd/comprC*D* and /dev/snd/pcmC*D*p matcher

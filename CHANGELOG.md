@@ -2,6 +2,22 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.7-beta] - 2026-12-17
+
+### Fixed
+- **Home Screen & TV App Loopback Release on S90C (Issue #2)**:
+  - Live `v1.5.5-beta` diagnostics on NA S90C showed that returning to Samsung Home leaves **both** `memory/system/source_type = 16` **and** ALSA `main out source select = 8 (HDMI)` latched to HDMI.
+  - Added zero-fork `vconf_get_str` telemetry in `OutputDetector` for `memory/appfw/current_fullscreen_appid` and `memory/appfw/current_partial_appid`, upgrading `HdmiPassthroughController`'s active HDMI viewing check to a 3-signal gate (`source_type 13..16` + foreground `org.tizen.tv-viewer` / no Samsung Home fullscreen or partial overlay + HDMI ALSA route; fails open on older firmware if keys are absent, avoids sticky `memory/eden/show_status=full`, and ignores non-Home overlays like Game Bar/Quick Settings/Volume OSD so HDMI viewing never false-drops).
+  - Returning to Samsung Home Screen or launching a TV app now reliably releases `vab_lp` after the `1.5 s` debounce (`armed-idle (home-screen)` / `armed-idle (tv-app-foreground)`).
+- **Standby (`memory/pm/state=4`) Zero-MMIO Loopback Release (Issue #2)**:
+  - Extended `KoHollower.BuildLoopbackModule(plan, enable: false, ramOnly: true)` to emit a strictly **zero-MMIO** RAM-only module (acquires `state_machine_thread_sem`, clears kernel RAM `is_enable_earc_loopback = 0` — plus RheaL `alsa_sw_dep = 1` — releases `up()`, returns `-ENOENT` with zero `fn_hmon` / `fn_set_state` calls and zero `sdp-hdmi/get` writes).
+  - Entering standby (`pmState != 1`) now immediately clears loopback in kernel RAM, flips `loopbackActive = false` (`standby-wait (standby(pm=4)) | loopback=false | edid=true`), persists `loopbackActive: false`, and schedules a single clean HMON/CLKMUX reset on wake (`pmState == 1`) without re-pulsing HPD.
+- **Eliminate HDMI Handshake Slowdowns (`Apple TV 4K Connection Test` / `PS5 Pro Cold Boot`) & Accurate Active Path Reporting (Issue #2)**:
+  - Split loopback release hysteresis: kept `1.5 s` for Home Screen / non-HDMI transitions and `0 ms` for internal TV app audio / TV Speakers / Optical / BT, while raising transient `"hdmi"` eARC-dip hold (`SpeakerSelection == 2`, `earcOn == false`) to **`8.0 s`** (`EarcTransientDipHoldSeconds`) so 2–5 s resolution/chroma/HDR/VRR renegotiations no longer trigger repeated `AUD_CHG_REACQ_STATE` ping-pong cycles.
+  - Shortened guarded HPD pulse duration from `1500 ms` to **`850 ms`** (`HpdPulseMs`, inside Samsung's validated `800..2000 ms` range, preserving Auto Game Mode / ALLM while cutting blackout nearly in half) and added a **`3.0 s`** post-HPD settle window (`HpdPostSettleSeconds`) so FRL 40 Gbps + HDCP 2.3 + ALLM finish cleanly before engaging loopback.
+  - Fixed `activePath` reporting (`Program.ResolveReportedActivePath`): when `tvAudioPath == "idle"` and HDMI loopback is active, `status.json`, diagnostics, Control Center (`eARC · HDMI-IN`), and Web UI now report **`hdmi-earc-loopback`** / **`HDMI-IN → eARC Loopback · HDMI <port>`** instead of `Path: idle`.
+  - Added `memory/appfw/current_fullscreen_appid` and `memory/eden/show_status` to `diagnostics.js` (`buildAudioProbeCommand()`).
+
 ## [1.5.6-beta] - 2026-12-17
 
 ### Fixed

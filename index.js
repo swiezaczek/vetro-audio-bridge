@@ -10,7 +10,7 @@ var wrtProfile = require('./wrt-profile.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '1.5.6-beta';
+var VERSION = '1.5.7-beta';
 var MAX_BODY = 16384;
 var STOP_BUDGET_MS = 9000;
 var PARENT_GRACE_SEC = 45;
@@ -1034,6 +1034,7 @@ module.exports = function (ctx) {
 
     function formatShortStream(activePath, codec, atmosPresent) {
         if (!activePath || activePath === 'idle') return '';
+        if (activePath === 'hdmi-earc-loopback') return 'HDMI-IN';
         var cRaw = String(codec || '').replace(/^\s+|\s+$/g, '');
         var cUp = cRaw.toUpperCase();
         if (atmosPresent && activePath !== 'sw-mmpcmsink' && isAtmosCapableCodec(cUp)) return 'Dolby Atmos';

@@ -37,6 +37,8 @@ function buildAudioProbeCommand() {
         'amixer -c 0 cget \'name=main out source select\' 2>/dev/null | grep -E "Item #|: *values=" || true',
         'echo "=== SPEAKER SELECTION ==="',
         'vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null || buxton2ctl get system file/private/sound/feature/SpeakerSelection 2>/dev/null || true',
+        'echo "=== FOREGROUND ==="',
+        'for k in memory/appfw/current_fullscreen_appid memory/appfw/current_partial_appid memory/eden/show_status; do vconftool get $k 2>/dev/null; done || true',
         'echo "=== AVOC ==="',
         'busctl introspect org.tizen.tv.avoc /org/tizen/tv/avoc 2>/dev/null | grep -E "SoundMode|AutoVolume|AiAudio|7band|Earc|GameMode|Nordig" || true'
     ].join('; ');

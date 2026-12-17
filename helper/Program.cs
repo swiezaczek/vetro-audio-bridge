@@ -123,7 +123,7 @@ public static class Program
         {
             ok = true,
             selfTest = "PASS",
-            version = "1.5.6-beta",
+            version = "1.5.7-beta",
             patches = patches.Count,
             regionBytes = Trampoline.REGION_LEN,
             hdrBytes = Trampoline.HDR_LEN,
@@ -814,7 +814,7 @@ public static class Program
                     atmosPresent = output.AtmosPresent,
                     dec0Channels = output.Dec0Channels,
                     swChannels = lastSwChannels,
-                    activePath,
+                    activePath = ResolveReportedActivePath(activePath, hdmiSnap),
                     soundMode = cfg.SoundMode,
                     cinemaStyle = cfg.CinemaStyle,
                     nightStyle = cfg.NightStyle,
@@ -2126,6 +2126,13 @@ public static class Program
 
     internal static string ResolveDisabledWatchState(bool hdmiPassthrough) =>
         hdmiPassthrough ? "hdmi-only" : "bypassed-stock";
+
+    internal static string ResolveReportedActivePath(string tvAudioPath, HdmiPassthroughSnapshot hdmiSnap) =>
+        (string.Equals(tvAudioPath, "idle", StringComparison.Ordinal) &&
+         hdmiSnap.LoopbackActive &&
+         string.Equals(hdmiSnap.State, "loopback-active", StringComparison.Ordinal))
+            ? "hdmi-earc-loopback"
+            : tvAudioPath;
 
     internal static int ComputeLoopWaitMs(
         DateTime nowUtc,

@@ -319,11 +319,14 @@ internal static class KoHollower
     }
 
     // Build one-shot vab_lp.ko (enable=true/false) synchronized under state_machine_thread_sem
-    // with runtime instruction guards + DMAC re-acq fix across states 4..7; returns -ENOENT (-2) on success
-    public static byte[] BuildLoopbackModule(HdmiDiscoveryPlan plan, bool enable)
+    // with runtime instruction guards + DMAC re-acq fix across states 4..7; returns -ENOENT (-2) on success.
+    // When ramOnly=true (only valid with enable=false, used during standby pm!=1), clears kernel RAM flags
+    // (is_enable_earc_loopback=0, RheaL alsa_sw_dep=1) under state_machine_thread_sem with ZERO MMIO calls!
+    public static byte[] BuildLoopbackModule(HdmiDiscoveryPlan plan, bool enable, bool ramOnly = false)
     {
         if (!plan.Ok) throw new InvalidOperationException("Cannot build vab_lp from failed discovery plan: " + plan.FailClosedReason);
         if (!plan.HasStateMachineSem) throw new InvalidOperationException("Cannot build synchronized vab_lp without state_machine_thread_sem offset");
+        if (ramOnly && enable) throw new ArgumentException("ramOnly is only valid when disabling loopback", nameof(ramOnly));
 
         var e = new ArmEmitter();
         uint initOff = e.CurrentOffset;
@@ -341,23 +344,26 @@ internal static class KoHollower
             e.B("lp_fail_enodev", NE);
         }
 
-        // Compute sdp_base = r4 - SdpLoopbackSymOff, then fn_hmon (r7) & fn_set_state (r8) with entry-instruction guards (before locking)
-        e.LdrLitU32(0, plan.SdpLoopbackSymOff);
-        e.SubReg(4, 4, 0); // r4 = sdp_base
+        if (!ramOnly)
+        {
+            // Compute sdp_base = r4 - SdpLoopbackSymOff, then fn_hmon (r7) & fn_set_state (r8) with entry-instruction guards (before locking)
+            e.LdrLitU32(0, plan.SdpLoopbackSymOff);
+            e.SubReg(4, 4, 0); // r4 = sdp_base
 
-        e.LdrLitU32(0, plan.SdpHmonSymOff);
-        e.AddReg(7, 4, 0); // r7 = fn_hmon
-        e.LdrImm(0, 7, 0);
-        e.LdrLitU32(1, plan.ExpectedHmonInsn);
-        e.CmpReg(0, 1);
-        e.B("lp_fail_einval", NE);
+            e.LdrLitU32(0, plan.SdpHmonSymOff);
+            e.AddReg(7, 4, 0); // r7 = fn_hmon
+            e.LdrImm(0, 7, 0);
+            e.LdrLitU32(1, plan.ExpectedHmonInsn);
+            e.CmpReg(0, 1);
+            e.B("lp_fail_einval", NE);
 
-        e.LdrLitU32(0, plan.SdpSetStateSymOff);
-        e.AddReg(8, 4, 0); // r8 = fn_set_state
-        e.LdrImm(0, 8, 0);
-        e.LdrLitU32(1, plan.ExpectedSetStateInsn);
-        e.CmpReg(0, 1);
-        e.B("lp_fail_einval", NE);
+            e.LdrLitU32(0, plan.SdpSetStateSymOff);
+            e.AddReg(8, 4, 0); // r8 = fn_set_state
+            e.LdrImm(0, 8, 0);
+            e.LdrLitU32(1, plan.ExpectedSetStateInsn);
+            e.CmpReg(0, 1);
+            e.B("lp_fail_einval", NE);
+        }
 
         // Compute r6 = &state_machine_thread_sem (PontusM: ctx + off; RheaL/RheaM: *(ctx + hopOff) + off)
         if (plan.SemPtrHopOff < 0)
@@ -379,18 +385,21 @@ internal static class KoHollower
         e.B("lp_fail_ebusy", NE);
 
         // === CRITICAL SECTION (holding state_machine_thread_sem) ===
-        // Check is_halt_earc_state_machine == 0
-        EmitAddOffsetU32(e, dstReg: 0, baseReg: 10, offset: plan.HrxHaltSmTotalOff, scratchReg: 1);
-        e.LdrbImm(0, 0, 0);
-        e.CmpImm(0, 0);
-        e.B("lp_unlock_ebusy", NE);
+        if (!ramOnly)
+        {
+            // Check is_halt_earc_state_machine == 0 (only required when invoking MMIO HMON / state-machine)
+            EmitAddOffsetU32(e, dstReg: 0, baseReg: 10, offset: plan.HrxHaltSmTotalOff, scratchReg: 1);
+            e.LdrbImm(0, 0, 0);
+            e.CmpImm(0, 0);
+            e.B("lp_unlock_ebusy", NE);
 
-        // Read earc_state into callee-saved r9 before touching HMON/loopback
-        EmitAddOffsetU32(e, dstReg: 0, baseReg: 10, offset: plan.HrxEarcStateTotalOff, scratchReg: 1);
-        e.LdrImm(9, 0, 0);
+            // Read earc_state into callee-saved r9 before touching HMON/loopback
+            EmitAddOffsetU32(e, dstReg: 0, baseReg: 10, offset: plan.HrxEarcStateTotalOff, scratchReg: 1);
+            e.LdrImm(9, 0, 0);
+        }
 
-        // 1. Atomically update earc_tx_info.dbg_opt.is_enable_earc_loopback (avoids calling rpm_tryuse under state_machine_thread_sem;
-        //    userspace already holds sdp-hdmi/get across finit_module!)
+        // 1. Atomically update earc_tx_info.dbg_opt.is_enable_earc_loopback (pure kernel RAM write;
+        //    userspace holds sdp-hdmi/get across finit_module when !ramOnly).
         EmitAddOffsetU32(e, dstReg: 0, baseReg: 10, offset: plan.EarcLoopbackFlagTotalOff, scratchReg: 1);
         e.MovImm(1, (byte)(enable ? 1 : 0));
         e.StrbImm(1, 0, 0);
@@ -404,37 +413,40 @@ internal static class KoHollower
             e.StrbImm(1, 0, 0);
         }
 
-        // 2. hrx_set_enable_arc_or_earc_hmon(ctx, is_arc=0, is_earc_en=1)
-        // CRITICAL: Passing is_earc_en=1 (NOT 0!) after clearing is_enable_earc_loopback=0 is REQUIRED
-        // so sdp_hdmi.ko writes HMON_ARC_SPDIF=0x0 (unmute ALSA) AND switches CLKMUX back from HDMI-RX to TV ALSA!
-        e.MovReg(0, 5);
-        e.MovImm(1, 0);
-        e.MovImm(2, 1);
-        e.BlxReg(7);
-
-        if (!enable)
+        if (!ramOnly)
         {
-            // If eARC was already disconnected/INIT(0) (e.g. switched to TV Speakers), re-mute HMON cleanly now that CLKMUX=0
-            e.CmpImm(9, 0);
-            e.B("lp_chk_reacq", NE);
+            // 2. hrx_set_enable_arc_or_earc_hmon(ctx, is_arc=0, is_earc_en=1)
+            // CRITICAL: Passing is_earc_en=1 (NOT 0!) after clearing is_enable_earc_loopback=0 is REQUIRED
+            // so sdp_hdmi.ko writes HMON_ARC_SPDIF=0x0 (unmute ALSA) AND switches CLKMUX back from HDMI-RX to TV ALSA!
             e.MovReg(0, 5);
             e.MovImm(1, 0);
-            e.MovImm(2, 0);
+            e.MovImm(2, 1);
             e.BlxReg(7);
-            e.B("lp_unlock_ok");
+
+            if (!enable)
+            {
+                // If eARC was already disconnected/INIT(0) (e.g. switched to TV Speakers), re-mute HMON cleanly now that CLKMUX=0
+                e.CmpImm(9, 0);
+                e.B("lp_chk_reacq", NE);
+                e.MovReg(0, 5);
+                e.MovImm(1, 0);
+                e.MovImm(2, 0);
+                e.BlxReg(7);
+                e.B("lp_unlock_ok");
+            }
+
+            // 3. Stale DMAC prevention: if earc_state is in [CONFIG_DMAC(4) .. NORMAL(7)], kick AUD_CHG_REACQ_STATE(1)
+            //    atomically while still holding state_machine_thread_sem so thread_hdmi_rx cannot race or clobber earc_state!
+            e.Label("lp_chk_reacq");
+            e.CmpImm(9, 4); // HDMI_EARC_CONFIG_DMAC_STATE
+            e.B("lp_unlock_ok", LO);
+            e.CmpImm(9, 7); // HDMI_EARC_NORMAL_STATE
+            e.B("lp_unlock_ok", HI);
+
+            e.MovReg(0, 5);
+            e.MovImm(1, 1); // HDMI_EARC_AUD_CHG_REACQ_STATE
+            e.BlxReg(8);
         }
-
-        // 3. Stale DMAC prevention: if earc_state is in [CONFIG_DMAC(4) .. NORMAL(7)], kick AUD_CHG_REACQ_STATE(1)
-        //    atomically while still holding state_machine_thread_sem so thread_hdmi_rx cannot race or clobber earc_state!
-        e.Label("lp_chk_reacq");
-        e.CmpImm(9, 4); // HDMI_EARC_CONFIG_DMAC_STATE
-        e.B("lp_unlock_ok", LO);
-        e.CmpImm(9, 7); // HDMI_EARC_NORMAL_STATE
-        e.B("lp_unlock_ok", HI);
-
-        e.MovReg(0, 5);
-        e.MovImm(1, 1); // HDMI_EARC_AUD_CHG_REACQ_STATE
-        e.BlxReg(8);
 
         e.Label("lp_unlock_ok");
         e.MovReg(0, 6);
@@ -442,9 +454,12 @@ internal static class KoHollower
         e.MvnImm(0, 1);  // -2 (-ENOENT) -> expected one-shot success!
         e.Pop(0x87F0u);
 
-        e.Label("lp_unlock_ebusy");
-        e.MovReg(0, 6);
-        e.BlExternal("up");
+        if (!ramOnly)
+        {
+            e.Label("lp_unlock_ebusy");
+            e.MovReg(0, 6);
+            e.BlExternal("up");
+        }
         e.Label("lp_fail_ebusy");
         e.MvnImm(0, 15); // -16 (-EBUSY)
         e.Pop(0x87F0u);

@@ -37,6 +37,8 @@ internal interface IHdmiSysOps
     bool TryGetSdpHdmiPmPaths(out string getPath, out string putPath);
     int? GetPmState();
     int? GetSourceType();
+    string? GetFullscreenAppId();
+    string? GetPartialAppId();
     bool IsModuleLoaded(string modName);
     int FinitModule(string modName, byte[] koBytes, out int errno);
     int DeleteModule(string modName, out int errno);
@@ -185,6 +187,8 @@ internal sealed unsafe class LinuxHdmiSysOps : IHdmiSysOps
 
     public int? GetPmState() => OutputDetector.TryGetPmState();
     public int? GetSourceType() => OutputDetector.TryGetSourceType();
+    public string? GetFullscreenAppId() => OutputDetector.TryGetFullscreenAppId();
+    public string? GetPartialAppId() => OutputDetector.TryGetPartialAppId();
 
     public bool IsModuleLoaded(string modName) => IsKernelModuleLoaded(modName);
 
@@ -468,7 +472,15 @@ internal sealed class HdmiPassthroughController
     // and Smart Hub / Home Screen loopback ping-pong while keeping internal TV app release immediate (0 ms).
     public const double LoopbackEngageSettleSeconds = 1.5;
     public const double LoopbackReleaseDebounceSeconds = 1.5;
+    // Hold loopback across 2-5 s HDMI/eARC dips during Apple TV 4K Connection Test / PS5 4K60-120-HDR-VRR switches
+    // (SpeakerSelection==2, Output=="hdmi") so AUD_CHG_REACQ_STATE never ping-pongs mid-handshake.
+    public const double EarcTransientDipHoldSeconds = 8.0;
     public const double HpdSettleSeconds = 1.5;
+    // Allow FRL 40 Gbps + HDCP 2.3 + ALLM / Game Mode to settle after any HPD pulse before engaging loopback.
+    public const double HpdPostSettleSeconds = 3.0;
+    // Samsung sdp_swi_toggle_port_hpd_w_time validates [800..2000] ms; 850 ms preserves ALLM/Game Mode while minimizing blackout.
+    public const int HpdPulseMs = 850;
+    private const string TvViewerAppId = "org.tizen.tv-viewer";
     // Live S90C dmesg proves VIDIOC_S_CTRL DATA_RELOAD wakes EdidTask asynchronously (~430 ms).
     // Holding sdp-hdmi/get across a 600 ms settle ensures EdidTask finishes WriteEDID before HPD or rmmod!
     public const int EdidReloadSettleMs = 600;
@@ -497,12 +509,15 @@ internal sealed class HdmiPassthroughController
     private string _failClosedReason = "";
     private bool _edidHooked;
     private bool _loopbackActive;
+    private bool _needWakeHmonCleanup;
     private readonly HashSet<int> _hpdRefreshedPorts = new();
     private readonly Dictionary<int, int> _hpdRetryCounts = new();
     private DateTime _nextHpdRetryUtc = DateTime.MinValue;
     private DateTime? _awakeSinceUtc;
     private DateTime? _wantLoopbackSinceUtc;
     private DateTime? _releaseLoopbackSinceUtc;
+    private DateTime? _earcDipSinceUtc;
+    private DateTime? _lastHpdPulseUtc;
     private int? _hpdCandidatePort;
     private DateTime? _hpdCandidateSinceUtc;
     private DateTime _nextEdidRetryUtc = DateTime.MinValue;
@@ -535,9 +550,19 @@ internal sealed class HdmiPassthroughController
         if (_awakeSinceUtc.HasValue && _snapshot.State == "standby-wait" && _snapshot.Reason == "wake-settle")
             Consider(_awakeSinceUtc.Value.AddSeconds(WakeSettleSeconds));
         if (!_loopbackActive && _wantLoopbackSinceUtc.HasValue)
-            Consider(_wantLoopbackSinceUtc.Value.AddSeconds(LoopbackEngageSettleSeconds));
+        {
+            DateTime engageAt = _wantLoopbackSinceUtc.Value.AddSeconds(LoopbackEngageSettleSeconds);
+            if (_lastHpdPulseUtc.HasValue)
+            {
+                DateTime postHpdAt = _lastHpdPulseUtc.Value.AddSeconds(HpdPostSettleSeconds);
+                if (postHpdAt > engageAt) engageAt = postHpdAt;
+            }
+            Consider(engageAt);
+        }
         if (_loopbackActive && _releaseLoopbackSinceUtc.HasValue)
             Consider(_releaseLoopbackSinceUtc.Value.AddSeconds(LoopbackReleaseDebounceSeconds));
+        if (_loopbackActive && _earcDipSinceUtc.HasValue)
+            Consider(_earcDipSinceUtc.Value.AddSeconds(EarcTransientDipHoldSeconds));
         if (_edidHooked && _hpdCandidatePort.HasValue && _hpdCandidateSinceUtc.HasValue &&
             !_hpdRefreshedPorts.Contains(_hpdCandidatePort.Value))
             Consider(_hpdCandidateSinceUtc.Value.AddSeconds(HpdSettleSeconds));
@@ -554,8 +579,19 @@ internal sealed class HdmiPassthroughController
     {
         _wantLoopbackSinceUtc = null;
         _releaseLoopbackSinceUtc = null;
+        _earcDipSinceUtc = null;
         _hpdCandidatePort = null;
         _hpdCandidateSinceUtc = null;
+    }
+
+    internal static bool IsSamsungHomeAppId(string? appId)
+    {
+        if (string.IsNullOrEmpty(appId)) return false;
+        return string.Equals(appId, "com.samsung.tv.csfs", StringComparison.OrdinalIgnoreCase) ||
+               appId.StartsWith("com.samsung.tv.home", StringComparison.OrdinalIgnoreCase) ||
+               appId.StartsWith("com.samsung.tv.coba", StringComparison.OrdinalIgnoreCase) ||
+               appId.StartsWith("com.samsung.tv.eden", StringComparison.OrdinalIgnoreCase) ||
+               appId.StartsWith("com.samsung.tv.smarthub", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool CanPulseHpd(HdmiDiscoveryPlan? plan) =>
@@ -664,7 +700,9 @@ internal sealed class HdmiPassthroughController
             _sdpPutPath = "";
             _preflightAttempted = false;
             _failClosedReason = "";
+            _needWakeHmonCleanup = false;
             _awakeSinceUtc = null;
+            _lastHpdPulseUtc = null;
             ResetStabilityTimers();
             _nextEdidRetryUtc = DateTime.MinValue;
             _lastTransientEdidErr = "";
@@ -735,17 +773,39 @@ internal sealed class HdmiPassthroughController
                 : (int?)null;
         }
 
-        // 3. Standby guard: NEVER touch HDMI MMIO registers (vab_lp) while pmState != 1!
-        // Writing HMON/DMAC registers when sdp_dp_main is clock-gated risks a bus error / MICOM WDC reboot.
-        // Keep _loopbackActive armed so it is cleanly cleared (inside sdp-hdmi/get..put) on wake (pmState == 1).
+        // 3. Standby guard: NEVER touch HDMI MMIO registers or sdp-hdmi/get while pmState != 1!
+        //    Writing HMON/DMAC registers when sdp_dp_main is clock-gated risks a bus error / MICOM WDC reboot.
+        //    Instead, perform a one-shot ZERO-MMIO RAM-only clear of is_enable_earc_loopback=0 under
+        //    state_machine_thread_sem so loopbackActive drops cleanly to false immediately on standby, and
+        //    schedule one HMON/CLKMUX reset on wake (pmState == 1) via _needWakeHmonCleanup.
         if (pmState != 1)
         {
             _awakeSinceUtc = null;
+            _lastHpdPulseUtc = null;
             ResetStabilityTimers();
             _nextEdidRetryUtc = DateTime.MinValue;
             _lastTransientEdidErr = "";
             _lastTransientLpErr = "";
-            _nextLpRetryUtc = DateTime.MinValue;
+            if (_loopbackActive)
+            {
+                if (nowUtc >= _nextLpRetryUtc)
+                {
+                    string? ramErr = ClearLoopbackRamOnly();
+                    if (string.IsNullOrEmpty(ramErr))
+                    {
+                        _needWakeHmonCleanup = true;
+                        _nextLpRetryUtc = DateTime.MinValue;
+                    }
+                    else
+                    {
+                        _nextLpRetryUtc = nowUtc.AddSeconds(TransientRetryCooldownSeconds);
+                    }
+                }
+            }
+            else
+            {
+                _nextLpRetryUtc = DateTime.MinValue;
+            }
             return UpdateSnapshot(
                 enabled: true,
                 state: "standby-wait",
@@ -763,11 +823,14 @@ internal sealed class HdmiPassthroughController
         double awakeSec = (nowUtc - _awakeSinceUtc.Value).TotalSeconds;
         if (awakeSec < WakeSettleSeconds)
         {
+            _lastHpdPulseUtc = null;
             ResetStabilityTimers();
-            if (_loopbackActive)
+            if (_loopbackActive || _needWakeHmonCleanup)
             {
                 activePort = ReadActivePort();
-                SetLoopback(false, activePort);
+                string? wakeErr = SetLoopback(false, activePort);
+                if (string.IsNullOrEmpty(wakeErr))
+                    _needWakeHmonCleanup = false;
             }
             return UpdateSnapshot(
                 enabled: true,
@@ -782,13 +845,16 @@ internal sealed class HdmiPassthroughController
         }
 
         // 5. Output gate: strictly require eARC output (never arm on TV speakers / BT / Optical).
-        //    When SpeakerSelection==2 ("hdmi") transiently loses earcOn during HDMI/CEC renegotiation,
-        //    debounce loopback release for 1.5 s so handshake blips never ping-pong vab_lp.
+        //    When SpeakerSelection==2 ("hdmi") transiently loses earcOn during HDMI/CEC/resolution renegotiation
+        //    (e.g. Apple TV 4K Connection Test or PS5 Pro 4K60/120/HDR/VRR switches, typically 2-5 s),
+        //    hold loopback for EarcTransientDipHoldSeconds (8.0 s) so AUD_CHG_REACQ_STATE never ping-pongs.
+        //    Explicit switch to TV Speakers / Optical / BT / Q-Symphony still releases immediately (0 ms).
         string outSummary = output.Summary();
         bool isEarc = string.Equals(outSummary, "earc", StringComparison.Ordinal);
         if (!isEarc)
         {
             _wantLoopbackSinceUtc = null;
+            _releaseLoopbackSinceUtc = null;
             _hpdCandidatePort = null;
             _hpdCandidateSinceUtc = null;
             if (_loopbackActive)
@@ -796,24 +862,24 @@ internal sealed class HdmiPassthroughController
                 bool transientEarcDip = string.Equals(outSummary, "hdmi", StringComparison.Ordinal);
                 if (transientEarcDip)
                 {
-                    _releaseLoopbackSinceUtc ??= nowUtc;
-                    if ((nowUtc - _releaseLoopbackSinceUtc.Value).TotalSeconds >= LoopbackReleaseDebounceSeconds)
+                    _earcDipSinceUtc ??= nowUtc;
+                    if ((nowUtc - _earcDipSinceUtc.Value).TotalSeconds >= EarcTransientDipHoldSeconds)
                     {
                         activePort = ReadActivePort();
                         SetLoopback(false, activePort);
-                        _releaseLoopbackSinceUtc = null;
+                        _earcDipSinceUtc = null;
                     }
                 }
                 else
                 {
-                    _releaseLoopbackSinceUtc = null;
+                    _earcDipSinceUtc = null;
                     activePort = ReadActivePort();
                     SetLoopback(false, activePort);
                 }
             }
             else
             {
-                _releaseLoopbackSinceUtc = null;
+                _earcDipSinceUtc = null;
             }
             if (_edidHooked && !cfg.HdmiPassthroughEdid)
                 UninstallEdidHook(pmState: 1, activePort: null);
@@ -828,9 +894,16 @@ internal sealed class HdmiPassthroughController
                 vermagic: _plan.Vermagic,
                 failClosedReason: "");
         }
+        _earcDipSinceUtc = null;
         activePort = ReadActivePort();
+        string? fgApp = activePort.HasValue ? _sys.GetFullscreenAppId() : null;
+        string? partialApp = activePort.HasValue ? _sys.GetPartialAppId() : null;
+        bool homeFullShown = IsSamsungHomeAppId(fgApp) || IsSamsungHomeAppId(partialApp);
+        bool fgIsOtherApp = !string.IsNullOrEmpty(fgApp) &&
+                            !IsSamsungHomeAppId(fgApp) &&
+                            !string.Equals(fgApp, TvViewerAppId, StringComparison.OrdinalIgnoreCase);
         bool hdmiAudioRouteActive = !output.HasMainOutSourceTelemetry || output.IsHdmiMainOutSource;
-        bool isHdmiViewing = activePort.HasValue && hdmiAudioRouteActive;
+        bool isHdmiViewing = activePort.HasValue && !homeFullShown && !fgIsOtherApp && hdmiAudioRouteActive;
 
         // [H2]: Do not begin new blocking EDID/HPD/loopback activation once shutdown (SIGTERM) has been signaled.
         if (isStopping != null && isStopping())
@@ -852,7 +925,7 @@ internal sealed class HdmiPassthroughController
                         vermagic: _plan.Vermagic, failClosedReason: "");
                     onBeforeBlockingWork(armSnap);
                 }
-                string? hookErr = InstallEdidHook(hpdPortForInstall);
+                string? hookErr = InstallEdidHook(hpdPortForInstall, nowUtc);
                 if (!string.IsNullOrEmpty(hookErr))
                 {
                     if (string.Equals(hookErr, "edid-lock-timeout", StringComparison.Ordinal))
@@ -937,8 +1010,10 @@ internal sealed class HdmiPassthroughController
                     (nowUtc - _hpdCandidateSinceUtc.Value).TotalSeconds >= HpdSettleSeconds;
                 if (hpdSettled && nowUtc >= _nextHpdRetryUtc)
                 {
-                    if (TriggerGuardedHpdPulse(activePort.Value, out int hpdErrno))
+                    if (TriggerGuardedHpdPulse(activePort.Value, out int hpdErrno, out bool hpdPulsed))
                     {
+                        if (hpdPulsed)
+                            _lastHpdPulseUtc = nowUtc;
                         _hpdRefreshedPorts.Add(activePort.Value);
                         _hpdRetryCounts.Remove(activePort.Value);
                         _nextHpdRetryUtc = DateTime.MinValue;
@@ -1013,7 +1088,9 @@ internal sealed class HdmiPassthroughController
                     return _snapshot;
                 _wantLoopbackSinceUtc ??= nowUtc;
                 bool settleDone = (nowUtc - _wantLoopbackSinceUtc.Value).TotalSeconds >= LoopbackEngageSettleSeconds;
-                if (!settleDone)
+                bool postHpdDone = !_lastHpdPulseUtc.HasValue ||
+                                   (nowUtc - _lastHpdPulseUtc.Value).TotalSeconds >= HpdPostSettleSeconds;
+                if (!settleDone || !postHpdDone)
                 {
                     settlingLoopback = true;
                 }
@@ -1088,11 +1165,15 @@ internal sealed class HdmiPassthroughController
                 ? "tv-app-source"
                 : (!tvAudioIdle
                     ? $"tv-audio-{activePath}"
-                    : (!hdmiAudioRouteActive
-                        ? "home-or-non-hdmi"
-                        : (settlingLoopback
-                            ? "hdmi-settling"
-                            : (!string.IsNullOrEmpty(_lastTransientLpErr) ? _lastTransientLpErr : "idle")))));
+                    : (homeFullShown
+                        ? "home-screen"
+                        : (fgIsOtherApp
+                            ? "tv-app-foreground"
+                            : (!hdmiAudioRouteActive
+                                ? "non-hdmi-audio"
+                                : (settlingLoopback
+                                    ? "hdmi-settling"
+                                    : (!string.IsNullOrEmpty(_lastTransientLpErr) ? _lastTransientLpErr : "idle")))))));
 
         return UpdateSnapshot(
             enabled: true,
@@ -1106,7 +1187,7 @@ internal sealed class HdmiPassthroughController
             failClosedReason: "");
     }
 
-    private string? InstallEdidHook(int? activePort)
+    private string? InstallEdidHook(int? activePort, DateTime nowUtc)
     {
         if (_plan == null || !_plan.Ok) return "no-plan";
         if (_sys.IsModuleLoaded(KoHollower.ModNameEdid))
@@ -1131,7 +1212,9 @@ internal sealed class HdmiPassthroughController
             _edidHooked = true;
             ResetHpdTracking();
             _sys.PersistStateFile(_edidHooked, _loopbackActive, activePort);
-            TriggerGuardedEdidReload(activePort, out bool hpdHandled, lockAlreadyHeld: true);
+            bool reloadOk = TriggerGuardedEdidReload(activePort, out bool hpdHandled, out bool hpdPulsed, lockAlreadyHeld: true);
+            if (activePort.HasValue && (reloadOk || hpdPulsed))
+                _lastHpdPulseUtc = nowUtc;
             if (activePort.HasValue && hpdHandled)
                 _hpdRefreshedPorts.Add(activePort.Value);
             return null;
@@ -1231,11 +1314,34 @@ internal sealed class HdmiPassthroughController
         return $"lp-insmod-failed(errno={errno})";
     }
 
-    // Guarded one-shot 1.5 s HPD pulse for a single HDMI port (1..4) inside cross-shard flock + sdp-hdmi/get..put.
+    // Standby-safe ZERO-MMIO RAM-only loopback clear (no sdp-hdmi/get, no fn_hmon, no fn_set_state).
+    // Clears kernel RAM is_enable_earc_loopback=0 under state_machine_thread_sem so standby cleanly reports loopback=false.
+    private string? ClearLoopbackRamOnly()
+    {
+        if (_plan == null || !_plan.Ok) return "no-plan";
+        byte[] ko = KoHollower.BuildLoopbackModule(_plan, enable: false, ramOnly: true);
+        int rc = _sys.FinitModule(KoHollower.ModNameLp, ko, out int errno);
+        if (rc == 0 || errno == ERRNO_ENOENT)
+        {
+            _loopbackActive = false;
+            if (_edidHooked)
+                _sys.PersistStateFile(_edidHooked, false, null);
+            else
+                _sys.DeleteStateFileAndKmodDir();
+            return null;
+        }
+        return $"lp-ram-clear-failed(errno={errno})";
+    }
+
+    // Guarded one-shot HPD pulse (HpdPulseMs = 850 ms) for a single HDMI port (1..4) inside cross-shard flock + sdp-hdmi/get..put.
     // Returns true if HPD pulsed (-ENOENT / 0) OR port was dynamically identified as earc_port_on_board (-EACCES).
-    internal bool TriggerGuardedHpdPulse(int port, out int errno)
+    internal bool TriggerGuardedHpdPulse(int port, out int errno) =>
+        TriggerGuardedHpdPulse(port, out errno, out _);
+
+    internal bool TriggerGuardedHpdPulse(int port, out int errno, out bool hpdPulsed)
     {
         errno = 0;
+        hpdPulsed = false;
         if (!CanPulseHpd(_plan) || port < 1 || port > 4)
             return false;
         if (string.IsNullOrEmpty(_sdpGetPath) || string.IsNullOrEmpty(_sdpPutPath))
@@ -1254,9 +1360,10 @@ internal sealed class HdmiPassthroughController
                 return false;
             try
             {
-                byte[] hpdKo = KoHollower.BuildHpdModule(_plan!, port - 1, 1500);
+                byte[] hpdKo = KoHollower.BuildHpdModule(_plan!, port - 1, HpdPulseMs);
                 int rc = _sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out errno);
-                return rc == 0 || errno == ERRNO_ENOENT || errno == ERRNO_EACCES;
+                hpdPulsed = rc == 0 || errno == ERRNO_ENOENT;
+                return hpdPulsed || errno == ERRNO_EACCES;
             }
             finally
             {
@@ -1271,11 +1378,15 @@ internal sealed class HdmiPassthroughController
 
     // Strict try/finally around cross-shard flock + sdp-hdmi/get .. VIDIOC_S_CTRL DATA_RELOAD .. HPD pulse .. sdp-hdmi/put
     // Prevents any sdp-hdmi power refcount leak (which would cause SIGBUS / MICOM WDC reboot in standby!)
-    internal bool TriggerGuardedEdidReload(int? activePort) => TriggerGuardedEdidReload(activePort, out _, lockAlreadyHeld: false);
+    internal bool TriggerGuardedEdidReload(int? activePort) => TriggerGuardedEdidReload(activePort, out _, out _, lockAlreadyHeld: false);
 
-    internal bool TriggerGuardedEdidReload(int? activePort, out bool hpdHandled, bool lockAlreadyHeld = false)
+    internal bool TriggerGuardedEdidReload(int? activePort, out bool hpdHandled, bool lockAlreadyHeld = false) =>
+        TriggerGuardedEdidReload(activePort, out hpdHandled, out _, lockAlreadyHeld);
+
+    internal bool TriggerGuardedEdidReload(int? activePort, out bool hpdHandled, out bool hpdPulsed, bool lockAlreadyHeld = false)
     {
         hpdHandled = false;
+        hpdPulsed = false;
         if (string.IsNullOrEmpty(_videoDev) || string.IsNullOrEmpty(_sdpGetPath) || string.IsNullOrEmpty(_sdpPutPath))
             return false;
         if (_sys.GetPmState() != 1)
@@ -1306,9 +1417,10 @@ internal sealed class HdmiPassthroughController
                         int portIdx = activePort.Value - 1;
                         if (portIdx >= 0 && portIdx <= 3)
                         {
-                            byte[] hpdKo = KoHollower.BuildHpdModule(_plan, portIdx, 1500);
+                            byte[] hpdKo = KoHollower.BuildHpdModule(_plan, portIdx, HpdPulseMs);
                             int rc = _sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out int hpdErrno);
-                            hpdHandled = rc == 0 || hpdErrno == ERRNO_ENOENT || hpdErrno == ERRNO_EACCES;
+                            hpdPulsed = rc == 0 || hpdErrno == ERRNO_ENOENT;
+                            hpdHandled = hpdPulsed || hpdErrno == ERRNO_EACCES;
                         }
                     }
                 }
@@ -1348,10 +1460,13 @@ internal sealed class HdmiPassthroughController
             }
             else
             {
-                // TV is in standby; skip MMIO safely (sdp_hdmi_init resets loopback on wake)
+                // TV is in standby; use zero-MMIO RAM-only clear so is_enable_earc_loopback returns to 0 safely.
+                _ = ClearLoopbackRamOnly();
                 _loopbackActive = false;
             }
         }
+        _needWakeHmonCleanup = false;
+        _lastHpdPulseUtc = null;
 
         if (_edidHooked || _sys.IsModuleLoaded(KoHollower.ModNameEdid))
         {
@@ -1412,6 +1527,15 @@ internal sealed class HdmiPassthroughController
                 }
             }
         }
+        else if (wasLoopback && pmState != 1)
+        {
+            plan = sys.TryLoadPersistedPlan();
+            if (plan != null && plan.Ok)
+            {
+                byte[] lpRamOff = KoHollower.BuildLoopbackModule(plan, enable: false, ramOnly: true);
+                sys.FinitModule(KoHollower.ModNameLp, lpRamOff, out _);
+            }
+        }
 
         if (modLoaded)
         {
@@ -1442,7 +1566,7 @@ internal sealed class HdmiPassthroughController
                                 int portIdx = activePort.Value - 1;
                                 if (CanPulseHpd(plan) && portIdx >= 0 && portIdx <= 3)
                                 {
-                                    byte[] hpdKo = KoHollower.BuildHpdModule(plan!, portIdx, 1500);
+                                    byte[] hpdKo = KoHollower.BuildHpdModule(plan!, portIdx, HpdPulseMs);
                                     sys.FinitModule(KoHollower.ModNameHpd, hpdKo, out _);
                                 }
                             }
