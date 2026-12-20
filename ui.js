@@ -343,8 +343,10 @@ function renderPage(version) {
         '    var sbText="off · stock";\n' +
         '    var sbCls="chip";\n' +
         '    if(sbSt==="active-v2b"){sbText="MS12_MAT Atmos Active"+(sb&&sb.atmosPresent?" (Atmos=1)":"")+" · frames="+(sb?sb.framesSent:0);sbCls="chip ok";}\n' +
+        '    else if(sbSt==="paused-v2b"){sbText="MS12_MAT Atmos Paused · frames="+(sb?sb.framesSent:0);sbCls="chip warn";}\n' +
         '    else if(sbSt==="active-v14-hbr"){sbText="eARC HBR Locked ("+((sb&&sb.codec)||"hbr")+") · frames="+(sb?sb.framesSent:0);sbCls="chip ok";}\n' +
         '    else if(sbSt==="active-v14-pcm512"){sbText="eARC 5.1.2 LPCM (CA=0x2F) · frames="+(sb?sb.framesSent:0);sbCls="chip ok";}\n' +
+        '    else if(sbSt==="fallback-no-earc"){sbText="No eARC (Layer 0A Fallback: "+((sb&&sb.failClosedReason)||sbSt)+")";sbCls="chip warn";}\n' +
         '    else if(sbSt==="fail-closed"||sbSt==="fallback"){sbText="Fail-Closed Fallback ("+((sb&&sb.failClosedReason)||sbSt)+")";sbCls="chip err";}\n' +
         '    else if(sbMode!=="off"){sbText=sbSt+" · "+sbMode;sbCls="chip warn";}\n' +
         '    if($("stHwSpatial")){$("stHwSpatial").textContent=sbText;$("stHwSpatial").className=sbCls;}\n' +

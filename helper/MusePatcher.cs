@@ -630,29 +630,18 @@ public static unsafe class MusePatcher
         {
             const string gstSub = "libgstreamer-1.0.so";
             const string gstDefaultPath = "/usr/lib/libgstreamer-1.0.so.0";
-            const string glibSub = "libglib-2.0.so";
-            const string glibDefaultPath = "/usr/lib/libglib-2.0.so.0";
             const string libcSub = "libc.so";
             const string libcDefaultPath = "/lib/libc.so.6";
 
             string gstPath = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, gstSub) && m.IsExec)?.Path ?? gstDefaultPath;
-            string glibPath = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, glibSub) && m.IsExec)?.Path ?? glibDefaultPath;
             string libcPath = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, libcSub) && m.IsExec)?.Path ?? libcDefaultPath;
 
             string[] gstNames =
             {
                 "gst_element_factory_make",
-                "gst_util_set_object_arg",
-                "gst_element_get_static_pad",
-                "gst_pad_add_probe",
-                "gst_object_unref",
                 "gst_buffer_map",
-                "gst_buffer_unmap"
-            };
-            string[] glibNames =
-            {
-                "g_malloc0",
-                "g_free"
+                "gst_buffer_unmap",
+                "gst_structure_get_name"
             };
             string[] libcNames =
             {
@@ -661,7 +650,6 @@ public static unsafe class MusePatcher
                 "close"
             };
             var gstResolved = ElfInspector.ResolveSymbolsFromFile(gstPath, maps, gstSub, gstNames);
-            var glibResolved = ElfInspector.ResolveSymbolsFromFile(glibPath, maps, glibSub, glibNames);
             var libcResolved = ElfInspector.ResolveSymbolsFromFile(libcPath, maps, libcSub, libcNames);
 
             uint ResolveSym(Dictionary<string, ulong> map, string libSubstr, string libPath, string symName)
@@ -672,23 +660,16 @@ public static unsafe class MusePatcher
             }
 
             var resolved = new Trampoline.SpatialCaveSymbols(
-                FnFactoryMake:  ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_element_factory_make"),
-                FnSetArg:       ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_util_set_object_arg"),
-                FnGetStaticPad: ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_element_get_static_pad"),
-                FnAddProbe:     ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_pad_add_probe"),
-                FnObjUnref:     ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_object_unref"),
-                FnBufferMap:    ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_buffer_map"),
-                FnBufferUnmap:  ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_buffer_unmap"),
-                FnOpen:         ResolveSym(libcResolved, libcSub, libcPath, "open"),
-                FnMmap:         ResolveSym(libcResolved, libcSub, libcPath, "mmap"),
-                FnClose:        ResolveSym(libcResolved, libcSub, libcPath, "close"),
-                FnMalloc0:      ResolveSym(glibResolved, glibSub, glibPath, "g_malloc0"),
-                FnFree:         ResolveSym(glibResolved, glibSub, glibPath, "g_free")
+                FnFactoryMake:   ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_element_factory_make"),
+                FnBufferMap:     ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_buffer_map"),
+                FnBufferUnmap:   ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_buffer_unmap"),
+                FnOpen:          ResolveSym(libcResolved, libcSub, libcPath, "open"),
+                FnMmap:          ResolveSym(libcResolved, libcSub, libcPath, "mmap"),
+                FnClose:         ResolveSym(libcResolved, libcSub, libcPath, "close"),
+                FnStructGetName: ResolveSym(gstResolved,  gstSub,  gstPath,  "gst_structure_get_name")
             );
-            if (resolved.FnFactoryMake == 0 || resolved.FnSetArg == 0 || resolved.FnGetStaticPad == 0 ||
-                resolved.FnAddProbe == 0 || resolved.FnObjUnref == 0 || resolved.FnBufferMap == 0 ||
-                resolved.FnBufferUnmap == 0 || resolved.FnOpen == 0 || resolved.FnMmap == 0 ||
-                resolved.FnClose == 0 || resolved.FnMalloc0 == 0 || resolved.FnFree == 0)
+            if (resolved.FnFactoryMake == 0 || resolved.FnBufferMap == 0 || resolved.FnBufferUnmap == 0 ||
+                resolved.FnOpen == 0 || resolved.FnMmap == 0 || resolved.FnClose == 0 || resolved.FnStructGetName == 0)
             {
                 err = "spatial-symbol-resolve-zero";
                 return false;
@@ -759,21 +740,21 @@ public static unsafe class MusePatcher
         SemanticPatcher.TryDecodeThumb2MovWImm(cur, out uint curRd, out _) &&
         curRd == expRd;
 
-    public static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null) =>
-        ApplyAll(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms, deviceCaps, null);
+    public static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null, bool spatialRingReady = false) =>
+        ApplyAll(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms, deviceCaps, null, spatialRingReady);
 
-    internal static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps, IReadOnlyList<ProcVma>? preParsedMaps)
+    internal static PatchApplyResult ApplyAll(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps, IReadOnlyList<ProcVma>? preParsedMaps, bool spatialRingReady = false)
     {
         lock (PatchLock)
         {
-            return ApplyAllUnlocked(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms, deviceCaps, preParsedMaps);
+            return ApplyAllUnlocked(musePid, cfg, plan, out mmfBase, out hdrMuseAddr, out syms, deviceCaps, preParsedMaps, spatialRingReady);
         }
     }
 
     private static RxpMapping? ToRxpMapping(ProcVma? vma) =>
         vma == null ? null : new RxpMapping((uint)vma.Start, (uint)vma.End, (uint)vma.FileOffset, vma.Path);
 
-    private static PatchApplyResult ApplyAllUnlocked(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null, IReadOnlyList<ProcVma>? preParsedMaps = null)
+    private static PatchApplyResult ApplyAllUnlocked(int musePid, DspConfig cfg, EffectiveDspPlan plan, out uint mmfBase, out uint hdrMuseAddr, out MuseSymbols? syms, DeviceCapabilities? deviceCaps = null, IReadOnlyList<ProcVma>? preParsedMaps = null, bool spatialRingReady = false)
     {
         mmfBase = hdrMuseAddr = 0;
         syms = null;
@@ -807,20 +788,26 @@ public static unsafe class MusePatcher
         // Verify libmmfplayer.so rw-p page covers our 4-byte swCh scratch cell immediately past .bss (before dl-minimal-malloc)
         bool swChCellOk = SemanticPatcher.TryMapRwVAddrToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.SwChannelsVaddr, 4u, out uint swChRuntimeAddr);
 
-        // Optional HW 3D Spatial ES tap cave in libgstffmpeg.so r-xp tail (opt-in only; fail-closed if cave or symbols unavailable)
+        // Optional HW 3D Spatial ES tap cave in libgstreamer-1.0.so r-xp tail (opt-in only; fail-closed if cave or symbols unavailable)
         uint spatialCaveRuntimeAddr = 0u;
         byte[]? spatialCaveBytes = null;
         uint spatialAttachAddr = 0u;
         uint spatialTapAddr = 0u;
         bool wantSpatialCave = !string.Equals(cfg.HwSpatialMode, "off", StringComparison.OrdinalIgnoreCase);
-        if (wantSpatialCave && fwPlan.HasSpatialCave &&
-            SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstffmpeg.so", fwPlan.FfSegments, fwPlan.SpatialCaveOffset, out uint scAddr, (uint)fwPlan.SpatialCaveLength) &&
-            ResolveSpatialCaveSymbols(musePid, allMaps, out var spSyms, out _) && spSyms != null)
+        if (wantSpatialCave)
         {
-            spatialCaveRuntimeAddr = scAddr;
-            spatialCaveBytes = Trampoline.BuildSpatialCave(spSyms);
-            spatialAttachAddr = (spatialCaveRuntimeAddr + Trampoline.SPATIAL_ATTACH_REL) | 1u;
-            spatialTapAddr = (spatialCaveRuntimeAddr + Trampoline.SPATIAL_TAP_REL) | 1u;
+            var gstMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstreamer-1.0.so")));
+            if (gstMap != null && !fwPlan.HasSpatialCave)
+                SemanticPatcher.DiscoverSpatialCaveInLibGst(fwPlan, gstMap.Path);
+            if (gstMap != null && fwPlan.HasSpatialCave &&
+                SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstreamer-1.0.so", fwPlan.GstSegments, fwPlan.SpatialCaveOffset, out uint scAddr, (uint)fwPlan.SpatialCaveLength) &&
+                ResolveSpatialCaveSymbols(musePid, allMaps, out var spSyms, out _) && spSyms != null)
+            {
+                spatialCaveRuntimeAddr = scAddr;
+                spatialCaveBytes = Trampoline.BuildSpatialCave(spSyms);
+                spatialAttachAddr = (spatialCaveRuntimeAddr + Trampoline.SPATIAL_ATTACH_REL) | 1u;
+                spatialTapAddr = (spatialCaveRuntimeAddr + Trampoline.SPATIAL_TAP_REL) | 1u;
+            }
         }
 
         var patches = fwPlan.AllPatches;
@@ -851,7 +838,7 @@ public static unsafe class MusePatcher
             audioBufferSplitAvailable: Trampoline.HasAudioBufferSplitPlugin(),
             deviceCaps: deviceCaps, fwPlan: fwPlan,
             swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null,
-            spatialRingReady: false,
+            spatialRingReady: spatialRingReady && spatialAttachAddr != 0u,
             spatialAttachFnAddr: spatialAttachAddr,
             spatialTapFnAddr: spatialTapAddr);
         byte[] initRegion = fwPlan.BuildInitRegion(initHdr);
@@ -945,7 +932,8 @@ public static unsafe class MusePatcher
                 {
                     bool spStock = IsZeroSlice(curSpatialCave, 0, curSpatialCave.Length);
                     bool spOurs = curSpatialCave.AsSpan(0, Trampoline.CodeSpatialCave.Length).SequenceEqual(Trampoline.CodeSpatialCave);
-                    if (spStock)
+                    bool spRetired = IsRetiredSpatialCave(curSpatialCave);
+                    if (spStock || spRetired)
                         spatialCaveNeedsWrite = true;
                     else if (spOurs)
                         spatialCaveNeedsWrite = !curSpatialCave.SequenceEqual(spatialCaveBytes);
@@ -1095,7 +1083,7 @@ public static unsafe class MusePatcher
                     }
                 }
 
-                if (!WriteHdrSeqlock(fd, musePid, museStartTime, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, swChCellOk, deviceCaps, fwPlan, swChCellOk ? swChRuntimeAddr : (uint?)null, spatialRingReady: false, spatialAttachFnAddr: spatialAttachAddr, spatialTapFnAddr: spatialTapAddr))
+                if (!WriteHdrSeqlock(fd, musePid, museStartTime, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmMap != null, swChCellOk, deviceCaps, fwPlan, swChCellOk ? swChRuntimeAddr : (uint?)null, spatialRingReady: spatialRingReady && spatialAttachAddr != 0u, spatialAttachFnAddr: spatialAttachAddr, spatialTapFnAddr: spatialTapAddr))
                     return new PatchApplyResult(false, false, musePid, 0, false, false, "write-hdr-seqlock-failed");
 
                 if (mmpcmMap != null && mmpcmCaveIsStock)
@@ -1569,7 +1557,51 @@ public static unsafe class MusePatcher
             if (fd < 0) return false;
             try
             {
-                return WriteHdrSeqlock(fd, musePid, museStart, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null, spatialRingReady: spatialRingReady, spatialAttachFnAddr: _cachedLiveSpatialAttachAddr, spatialTapFnAddr: _cachedLiveSpatialTapAddr);
+                // Live opt-in transition (hwSpatialMode 'off' -> 'v2b-atmos'/'v14-*'): lazily stage CodeSpatialCave in libgstreamer-1.0.so!
+                bool wantSpatial = !string.Equals(cfg.HwSpatialMode, "off", StringComparison.OrdinalIgnoreCase);
+                if (wantSpatial && _cachedLiveSpatialAttachAddr == 0u && fwPlan != null && fwPlan.Ok)
+                {
+                    var liveMaps = ElfInspector.ReadProcMaps(musePid);
+                    var gstMap = ToRxpMapping(liveMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstreamer-1.0.so")));
+                    if (gstMap != null && !fwPlan.HasSpatialCave)
+                        SemanticPatcher.DiscoverSpatialCaveInLibGst(fwPlan, gstMap.Path);
+                    if (gstMap != null && fwPlan.HasSpatialCave &&
+                        SemanticPatcher.TryMapFileOffsetToRuntimeAddr(liveMaps, "libgstreamer-1.0.so", fwPlan.GstSegments, fwPlan.SpatialCaveOffset, out uint scAddr, (uint)fwPlan.SpatialCaveLength) &&
+                        ResolveSpatialCaveSymbols(musePid, liveMaps, out var spSyms, out _) && spSyms != null)
+                    {
+                        byte[] spBytes = Trampoline.BuildSpatialCave(spSyms);
+                        byte[] curSp = new byte[spBytes.Length];
+                        if (ReadMem(fd, scAddr, curSp))
+                        {
+                            bool spStock = IsZeroSlice(curSp, 0, curSp.Length);
+                            bool spOurs = curSp.AsSpan(0, Trampoline.CodeSpatialCave.Length).SequenceEqual(Trampoline.CodeSpatialCave);
+                            bool spRetired = IsRetiredSpatialCave(curSp);
+                            if (spStock || spOurs || spRetired)
+                            {
+                                bool writeOk = curSp.SequenceEqual(spBytes);
+                                if (!writeOk)
+                                {
+                                    var saved = LoadAppliedPlan();
+                                    if (saved != null && saved.Pid == musePid)
+                                    {
+                                        saved.SpatialCaveAddress = scAddr;
+                                        saved.SpatialCaveLength = spBytes.Length;
+                                        SaveAppliedPlan(saved);
+                                    }
+                                    writeOk = RunUnderSigStopBracket(musePid, () => WriteMem(fd, scAddr, spBytes));
+                                }
+                                if (writeOk)
+                                {
+                                    _cachedLiveSpatialAttachAddr = (scAddr + Trampoline.SPATIAL_ATTACH_REL) | 1u;
+                                    _cachedLiveSpatialTapAddr = (scAddr + Trampoline.SPATIAL_TAP_REL) | 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                bool effSpatialReady = spatialRingReady && _cachedLiveSpatialAttachAddr != 0u;
+                return WriteHdrSeqlock(fd, musePid, museStart, mmfBase, hdrMuseAddr, syms, cfg, plan, mmpcmReady, swChCellAvailable: swChCellOk, deviceCaps: deviceCaps, fwPlan: fwPlan, swChRuntimeAddr: swChCellOk ? swChRuntimeAddr : (uint?)null, spatialRingReady: effSpatialReady, spatialAttachFnAddr: _cachedLiveSpatialAttachAddr, spatialTapFnAddr: _cachedLiveSpatialTapAddr);
             }
             finally
             {
@@ -1608,6 +1640,7 @@ public static unsafe class MusePatcher
         var mmfMap   = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libmmfplayer.so")));
         var ffMap    = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstffmpeg.so")));
         var mmpcmMap = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so")));
+        var gstMap   = ToRxpMapping(allMaps.FirstOrDefault(m => m.IsExec && ElfInspector.MatchesLibPrefix(m.Path, "libgstreamer-1.0.so")));
 
         // Build restore target list: prefer applied-plan.json (never needs re-scanning patched binaries); fall back to on-disk SemanticPatcher discovery.
         List<(string Label, uint Addr, byte[] Original)> restoreEntries;
@@ -1683,14 +1716,18 @@ public static unsafe class MusePatcher
                 mmpcmCaveAddr = mcAddr;
                 mmpcmCaveLen = fwPlan.MmpcmCaveBytes.Length;
             }
-            if (ffMap != null && fwPlan.HasSpatialCave && SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstffmpeg.so", fwPlan.FfSegments, fwPlan.SpatialCaveOffset, out uint spcAddr, (uint)fwPlan.SpatialCaveLength))
+            if (gstMap != null)
             {
-                spatialCaveAddr = spcAddr;
-                spatialCaveLen = fwPlan.SpatialCaveLength;
+                if (!fwPlan.HasSpatialCave) SemanticPatcher.DiscoverSpatialCaveInLibGst(fwPlan, gstMap.Path);
+                if (fwPlan.HasSpatialCave && SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libgstreamer-1.0.so", fwPlan.GstSegments, fwPlan.SpatialCaveOffset, out uint spcAddr, (uint)fwPlan.SpatialCaveLength))
+                {
+                    spatialCaveAddr = spcAddr;
+                    spatialCaveLen = fwPlan.SpatialCaveLength;
+                }
             }
         }
 
-        int total = restoreEntries.Count + (regionAddr != 0 ? 1 : 0) + (mmpcmMap != null && mmpcmCaveAddr != 0 ? 1 : 0) + (ffMap != null && spatialCaveAddr != 0 ? 1 : 0);
+        int total = restoreEntries.Count + (regionAddr != 0 ? 1 : 0) + (mmpcmMap != null && mmpcmCaveAddr != 0 ? 1 : 0) + (gstMap != null && spatialCaveAddr != 0 ? 1 : 0);
         int fd = open($"/proc/{musePid}/mem", O_RDWR | O_CLOEXEC);
         if (fd < 0)
             return new PatchRestoreResult(false, musePid, 0, total, $"open-mem-failed:errno={Marshal.GetLastWin32Error()}");
@@ -1709,7 +1746,9 @@ public static unsafe class MusePatcher
             }
 
             bool preserveRetiredProbe = false;
+            bool preserveRetiredSpatialTap = false;
             uint probeAddr = regionAddr + (uint)probeOff;
+            uint spatialTapAddr = spatialCaveAddr + Trampoline.SPATIAL_TAP_REL;
 
             // Step 1: Restore call-sites in REVERSE order under multi-thread SIGSTOP/SIGCONT bracket.
             // If libgstmmpcmsink.so is mapped, atomically retire active CodeProbe (+12: 01D10120 -> 00BF0220 = nop; movs r0, #2 = GST_PAD_PROBE_REMOVE)
@@ -1749,6 +1788,28 @@ public static unsafe class MusePatcher
                         else if (isAlreadyRetired)
                         {
                             preserveRetiredProbe = true;
+                        }
+                    }
+                }
+
+                // Live-teardown safety (SKILL.md Section 5): if CodeSpatialTap is staged in libgstreamer-1.0.so,
+                // retire its entry (+SPATIAL_TAP_REL) to 18-byte CodeProbeRetiredStub (GST_PAD_PROBE_REMOVE = 2)
+                // so any paused/active fakesink pad probe self-removes cleanly instead of faulting into zeroed memory.
+                if (gstMap != null && spatialCaveAddr != 0 && spatialCaveLen >= (int)Trampoline.SPATIAL_TAP_REL + Trampoline.CodeProbeRetiredStub.Length)
+                {
+                    byte[] tapHead = new byte[Trampoline.CodeProbeRetiredStub.Length];
+                    if (ReadMem(fd, spatialTapAddr, tapHead))
+                    {
+                        bool isActiveTap = tapHead.SequenceEqual(Trampoline.CodeSpatialCave.AsSpan((int)Trampoline.SPATIAL_TAP_REL, Trampoline.CodeProbeRetiredStub.Length).ToArray());
+                        bool isAlreadyRetiredTap = tapHead.SequenceEqual(Trampoline.CodeProbeRetiredStub);
+                        if (isActiveTap)
+                        {
+                            if (WriteMem(fd, spatialTapAddr, Trampoline.CodeProbeRetiredStub))
+                                preserveRetiredSpatialTap = true;
+                        }
+                        else if (isAlreadyRetiredTap)
+                        {
+                            preserveRetiredSpatialTap = true;
                         }
                     }
                 }
@@ -1822,18 +1883,35 @@ public static unsafe class MusePatcher
                     }
                 }
 
-                if (ffMap != null && spatialCaveAddr != 0)
+                if (gstMap != null && spatialCaveAddr != 0)
                 {
-                    byte[] stockSpatial = new byte[spatialCaveLen];
+                    byte[] expectedSpatial = new byte[spatialCaveLen];
+                    int tapOff = (int)Trampoline.SPATIAL_TAP_REL;
+                    int stubLen = Trampoline.CodeProbeRetiredStub.Length;
+                    if (preserveRetiredSpatialTap && tapOff + stubLen <= spatialCaveLen)
+                        Buffer.BlockCopy(Trampoline.CodeProbeRetiredStub, 0, expectedSpatial, tapOff, stubLen);
+
                     byte[] curSpatial = new byte[spatialCaveLen];
-                    if (ReadMem(fd, spatialCaveAddr, curSpatial) && curSpatial.SequenceEqual(stockSpatial))
+                    if (ReadMem(fd, spatialCaveAddr, curSpatial) && curSpatial.SequenceEqual(expectedSpatial))
                     {
                         ok++;
                     }
-                    else if (WriteMem(fd, spatialCaveAddr, stockSpatial))
+                    else if (preserveRetiredSpatialTap && tapOff + stubLen <= spatialCaveLen)
+                    {
+                        int tailOff = tapOff + stubLen;
+                        bool preOk = WriteMem(fd, spatialCaveAddr, expectedSpatial.AsSpan(0, tapOff).ToArray());
+                        bool postOk = WriteMem(fd, spatialCaveAddr + (uint)tailOff, expectedSpatial.AsSpan(tailOff).ToArray());
+                        if (preOk && postOk)
+                        {
+                            byte[] rb = new byte[spatialCaveLen];
+                            if (ReadMem(fd, spatialCaveAddr, rb) && rb.SequenceEqual(expectedSpatial))
+                                ok++;
+                        }
+                    }
+                    else if (WriteMem(fd, spatialCaveAddr, expectedSpatial))
                     {
                         byte[] rb = new byte[spatialCaveLen];
-                        if (ReadMem(fd, spatialCaveAddr, rb) && rb.SequenceEqual(stockSpatial))
+                        if (ReadMem(fd, spatialCaveAddr, rb) && rb.SequenceEqual(expectedSpatial))
                             ok++;
                     }
                 }
@@ -1852,6 +1930,16 @@ public static unsafe class MusePatcher
         {
             close(fd);
         }
+    }
+
+    internal static bool IsRetiredSpatialCave(byte[] cur)
+    {
+        int tapOff = (int)Trampoline.SPATIAL_TAP_REL;
+        int stubLen = Trampoline.CodeProbeRetiredStub.Length;
+        if (cur == null || cur.Length < tapOff + stubLen) return false;
+        if (!IsZeroSlice(cur, 0, tapOff)) return false;
+        if (!cur.AsSpan(tapOff, stubLen).SequenceEqual(Trampoline.CodeProbeRetiredStub)) return false;
+        return IsZeroSlice(cur, tapOff + stubLen, cur.Length - (tapOff + stubLen));
     }
 
     private static bool IsRelroWritableVma(ProcVma map, IReadOnlyList<ElfSegmentInfo>? segs)
@@ -1995,12 +2083,18 @@ public static unsafe class MusePatcher
         var results = new List<RxpVerifyEntry>();
         // #56, #62, #66, #83: Drop libgstomx.so, match libmmfplayer.so by prefix, use map.Path, clamp to fileLen - FileOffset
         // [D2]: Stream 64 KiB chunks via ArrayPool<byte> + IncrementalHash (0 LOH!) while preserving exact retired-probe-18B checks
-        var prefixes = new[] { "libmmfplayer.so", "libgstffmpeg.so", "libgstmmpcmsink.so" };
+        var prefixes = new[] { "libmmfplayer.so", "libgstffmpeg.so", "libgstmmpcmsink.so", "libgstreamer-1.0.so" };
         var maps = preParsedMaps ?? ElfInspector.ReadProcMaps(musePid);
         bool hasMmpcmMapped = maps.Any(m => ElfInspector.MatchesLibPrefix(m.Path, "libgstmmpcmsink.so") && m.IsExec);
         uint probeFileOffset = Trampoline.OFF_PROBE_CODE;
         var discovered = DiscoverFirmwareForProcess(musePid, maps);
-        if (discovered.Ok) probeFileOffset = discovered.ProbeOffset;
+        if (discovered.Ok)
+        {
+            probeFileOffset = discovered.ProbeOffset;
+            var gstMapV = maps.FirstOrDefault(m => ElfInspector.MatchesLibPrefix(m.Path, "libgstreamer-1.0.so") && m.IsExec);
+            if (gstMapV != null && discovered.GstSegments.Count == 0)
+                SemanticPatcher.DiscoverSpatialCaveInLibGst(discovered, gstMapV.Path);
+        }
 
         int fd = open($"/proc/{musePid}/mem", O_RDONLY | 0x80000);
         if (fd < 0) return results;
@@ -2010,7 +2104,8 @@ public static unsafe class MusePatcher
             {
                 IReadOnlyList<ElfSegmentInfo>? segs = discovered.Ok
                     ? (prefix == "libmmfplayer.so" ? discovered.MmfSegments
-                        : (prefix == "libgstffmpeg.so" ? discovered.FfSegments : discovered.MmpcmSegments))
+                        : (prefix == "libgstffmpeg.so" ? discovered.FfSegments
+                            : (prefix == "libgstreamer-1.0.so" ? discovered.GstSegments : discovered.MmpcmSegments)))
                     : null;
                 foreach (var map in maps)
                 {
@@ -2025,8 +2120,11 @@ public static unsafe class MusePatcher
                     if (avail <= 0 || avail > 64L * 1024 * 1024) continue;
                     int len = (int)avail;
 
-                    bool allowRetiredStub = hasMmpcmMapped && prefix == "libmmfplayer.so" && map.IsExec;
-                    long probeRel = (long)probeFileOffset - (long)map.FileOffset;
+                    bool allowRetiredStub = (hasMmpcmMapped && prefix == "libmmfplayer.so" && map.IsExec) ||
+                        (discovered.Ok && discovered.HasSpatialCave && prefix == "libgstreamer-1.0.so" && map.IsExec);
+                    long probeRel = (prefix == "libgstreamer-1.0.so" && discovered.Ok && discovered.HasSpatialCave)
+                        ? ((long)(discovered.SpatialCaveOffset + Trampoline.SPATIAL_TAP_REL) - (long)map.FileOffset)
+                        : ((long)probeFileOffset - (long)map.FileOffset);
                     ulong mapStart = map.Start;
 
                     try

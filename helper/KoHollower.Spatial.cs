@@ -481,7 +481,22 @@ internal static partial class KoHollower
         e.LdrLitU32(0, VabStatusMagic); e.StrImm(0, 13, 0);
         e.MovImm(0, 1);                 e.StrImm(0, 13, 4);
         e.LdrImm(0, 6, ST_MODE);        e.StrImm(0, 13, 8);
-        e.LdrImm(0, 6, ST_FLAGS);       e.StrImm(0, 13, 12);
+        e.LdrImm(0, 6, ST_FLAGS);
+        // Live earc_state telemetry from sdp_hdmi hrx (if resolved):
+        //   bits[19:16] = earc_state & 0xF, bit 12 (0x1000) = 1 iff earc_state == 7 (eARC active/locked!)
+        e.LdrImm(1, 6, ST_HRX_PTR);
+        e.CmpImm(1, 0);
+        e.B("read_store_flags", EQ);
+        e.LdrLitU32(2, plan.HrxEarcStateOffset);
+        e.LdrReg(1, 1, 2);
+        e.AndImm(2, 1, 0x0F);
+        e.OrrReg(0, 0, 2, 16, 0);
+        e.CmpImm(1, 7);
+        e.B("read_store_flags", NE);
+        e.LdrLitU32(2, 0x1000u);
+        e.OrrReg(0, 0, 2);
+        e.Label("read_store_flags");
+        e.StrImm(0, 13, 12);
         e.LdrLitU32(1, 0x2438u); e.LdrReg(0, 7, 1); e.StrImm(0, 13, 16);
         e.LdrLitU32(1, 0x243Cu); e.LdrReg(0, 7, 1); e.StrImm(0, 13, 20);
         e.LdrLitU32(1, 0x215Cu); e.LdrReg(0, 7, 1); e.StrImm(0, 13, 24);
@@ -804,11 +819,22 @@ internal static partial class KoHollower
         e.FlushLiteralPool();
         e.Label("wr_pool_skip_1");
 
-        // --- OP_START_V14 (3): arg0 = 10 (PS MAT HBR) or 7 (PS MCH PCM), arg1 = optional CA byte ---
+        // --- OP_START_V14 (3): arg0 = 10 (PS MAT HBR) or 7 (PS MCH PCM) [| 0x100 diag bypass], arg1 = optional CA byte ---
         e.Label("op_start_v14");
-        e.CmpImm(9, 10); e.B("v14_arg_ok", EQ);
-        e.CmpImm(9, 7);  e.B("wr_einval", NE);
-        e.Label("v14_arg_ok");
+        e.AndImm(0, 9, 0xFF);
+        e.CmpImm(0, 10); e.B("v14_chk_earc", EQ);
+        e.CmpImm(0, 7);  e.B("wr_einval", NE);
+        e.Label("v14_chk_earc");
+        // Fail-closed eARC guard: require live earc_state == 7 unless diagnostic bit 0x100 is explicitly passed
+        e.TstImm(9, 1, 12); // bit 8 (0x100)
+        e.B("v14_earc_ok", NE);
+        e.LdrImm(0, 6, ST_HRX_PTR);
+        e.CmpImm(0, 0); e.B("wr_ebusy", EQ);
+        e.LdrLitU32(1, plan.HrxEarcStateOffset);
+        e.LdrReg(0, 0, 1);
+        e.CmpImm(0, 7); e.B("wr_ebusy", NE);
+        e.Label("v14_earc_ok");
+        e.AndImm(9, 9, 0xFF); // normalize r9 to 10 or 7
         e.Bl("vab_stop_internal");
         e.MovImm(11, 0);
 

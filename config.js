@@ -79,6 +79,7 @@ function normalize(raw) {
     if (VALID_GUARD_MODES.indexOf(guardMode) < 0) guardMode = DEFAULTS.tvDspGuardMode;
 
     var hwSpatialMode = String(raw.hwSpatialMode || DEFAULTS.hwSpatialMode);
+    if (hwSpatialMode === 'v2b-ms12') hwSpatialMode = 'v2b-atmos';
     if (VALID_HW_SPATIAL_MODES.indexOf(hwSpatialMode) < 0) hwSpatialMode = DEFAULTS.hwSpatialMode;
 
     var hwDelay = Math.round(clampNumber(

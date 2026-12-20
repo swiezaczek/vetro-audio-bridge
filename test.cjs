@@ -240,7 +240,7 @@ function runAll() {
                 '    hex_str = "".join(re.findall(r"\\"([0-9A-Fa-f]+)\\"", m.group(1)))',
                 '    return bytes.fromhex(hex_str)',
                 'md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)',
-                'for name, base, expected_len in [("Code3B", 0x1393e0, 148), ("CodeSetArgDup", 0x139478, 34), ("CodeAutoplugAc3", 0x13949c, 68), ("Code3A", 0x1394e0, 56), ("CodeWaitMmpcm", 0x139518, 38), ("CodeIni", 0x139540, 60), ("CodeTrackCap", 0x13957c, 18), ("CodeTrackInfoCap", 0x139590, 12), ("Code3BHelper", 0x139ac0, 266), ("AttachProbe", 0x139bcc, 112), ("CodeProbe", 0x139c3c, 362)]:',
+                'for name, base, expected_len in [("Code3B", 0x1393e0, 168), ("CodeSetArgDup", 0x139488, 34), ("CodeAutoplugAc3", 0x1394ac, 68), ("Code3A", 0x1394f0, 52), ("CodeWaitMmpcm", 0x139524, 38), ("CodeIni", 0x13954c, 52), ("CodeTrackCap", 0x139580, 18), ("CodeTrackInfoCap", 0x139594, 12), ("Code3BHelper", 0x139ac0, 266), ("AttachProbe", 0x139bcc, 112), ("CodeProbe", 0x139c3c, 362), ("CodeSpatialCave", 0x0e6020, 856)]:',
                 '    b = parse_arr(name)',
                 '    assert len(b) == expected_len, f"{name} len {len(b)} != {expected_len}"',
                 '    code_slice = b[:52] if name == "CodeAutoplugAc3" else b',
@@ -250,7 +250,13 @@ function runAll() {
                 '    txt = "\\n".join(f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in insns)',
                 '    if name == "Code3B":',
                 '        assert "addw sb, r7, #0x4e0" in txt, "Code3B must read 5-slot CreateTable at HDR+0x4e0"',
-                '        assert "bl #0x139478" in txt and "bl #0x139ac0" in txt, "Code3B must branch to relocated CodeSetArgDup @ 0x139478 and Code3BHelper @ 0x139ac0"',
+                '        assert "bl #0x139488" in txt and "bl #0x139ac0" in txt, "Code3B must branch to relocated CodeSetArgDup @ 0x139488 and Code3BHelper @ 0x139ac0"',
+                '        assert "ldr r3, [r7, #0x7c]" in txt and "blx r3" in txt, "Code3B must conditionally call HDR+0x7c spatialAttachFnAddr"',
+                '    if name == "Code3A":',
+                '        assert "ldr r3, [r7, #0x7c]" in txt and "blx r3" in txt, "Code3A must conditionally call HDR+0x7c spatialAttachFnAddr"',
+                '    if name == "CodeSpatialCave":',
+                '        assert "movt r2, #0x3150" in txt or "0x3150" in txt, "CodeSpatialCave must check VSP1 LE magic 0x31505356"',
+                '        assert "dmb ish" in txt, "CodeSpatialCave must use dmb ish around SHM wp/rp"',
                 '    if name == "CodeAutoplugAc3":',
                 '        assert txt.count("blx #0x228c8") == 2, "CodeAutoplugAc3 must call strstr@plt twice (x-ac3 & x-eac3)"',
                 '        assert txt.count("cmp r1, #0x5f") == 2, "CodeAutoplugAc3 must guard against both audio/x-ac3_tz and audio/x-eac3_tz"',
@@ -282,13 +288,14 @@ function runAll() {
                 'assert m_ap, "mmf_autoplug_truehd_noini missing"',
                 'ap_rep = bytes.fromhex(m_ap.group(2))',
                 'assert len(ap_rep) == 84, f"autoplug replacement len {len(ap_rep)} != 84"',
-                'ap_ins = list(md.disasm(ap_rep[:48], 0x0b8564))',
-                'assert sum(i.size for i in ap_ins) == 48, "autoplug code undecoded bytes"',
+                'ap_ins = list(md.disasm(ap_rep[:68], 0x0b8564))',
+                'assert sum(i.size for i in ap_ins) == 68, "autoplug code undecoded bytes"',
                 'ap_txt = "\\n".join(f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in ap_ins)',
+                'assert "ldr r3, [r7, #0x7c]" in ap_txt and "blx r3" in ap_txt, "autoplug inline must call HDR+0x7c spatialAttachFnAddr"',
                 'assert ap_txt.count("blx #0x228c8") == 1, "autoplug inline must call strstr@plt once (true-hd)"',
-                'assert "b.w #0x13949c" in ap_txt, "autoplug inline must branch to CodeAutoplugAc3 @ 0x13949c"',
-                'assert ap_rep[48:52] == bytes.fromhex("1C110800"), "HDR+0x104 PC-rel offset mismatch"',
-                'assert ap_rep[52:60] == b"true-hd\\x00"',
+                'assert "b.w #0x1394ac" in ap_txt, "autoplug inline must branch to CodeAutoplugAc3 @ 0x1394ac"',
+                'assert ap_rep[68:72] == bytes.fromhex("36100800"), "HDR PC-rel offset mismatch"',
+                'assert ap_rep[72:80] == b"true-hd\\x00"',
                 'print("CAPSTONE_OK")'
             ].join('\n');
             var r = childProcess.spawnSync('python', ['-c', pyScript, path.join(__dirname, 'helper', 'Trampoline.cs')], {
@@ -4927,6 +4934,9 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
         assert.strictEqual(c1.hwSpatialAutoFallback, false);
         assert.strictEqual(c1.hwAudioDelayMs, 150, 'hwAudioDelayMs must clamp to +150');
 
+        var cAlias = configLib.normalize({ hwSpatialMode: 'v2b-ms12' });
+        assert.strictEqual(cAlias.hwSpatialMode, 'v2b-atmos', 'v2b-ms12 alias must normalize to v2b-atmos');
+
         var c2 = configLib.normalize({ hwSpatialMode: 'invalid-mode', hwAudioDelayMs: -500 });
         assert.strictEqual(c2.hwSpatialMode, 'off', 'invalid hwSpatialMode must fail closed to off');
         assert.strictEqual(c2.hwAudioDelayMs, -150, 'hwAudioDelayMs must clamp to -150');
@@ -5002,6 +5012,24 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
         }).then(function () {
             assert(els.stHwSpatial.textContent.indexOf('Fail-Closed Fallback') >= 0 && els.stHwSpatial.className === 'chip err',
                 'UI stHwSpatial fallback badge mismatch: ' + els.stHwSpatial.textContent);
+
+            statusPayload = Object.assign({}, statusPayload, {
+                helper: { state: 'active', output: 'tv-speakers', spatialBridge: { enabled: true, mode: 'v14-hbr', state: 'fallback-no-earc', failClosedReason: 'earc-not-ready-state-0' } }
+            });
+            sb._poll();
+            return new Promise(function (resolve) { setTimeout(resolve, 15); });
+        }).then(function () {
+            assert(els.stHwSpatial.textContent.indexOf('No eARC') >= 0 && els.stHwSpatial.className === 'chip warn',
+                'UI stHwSpatial fallback-no-earc badge mismatch: ' + els.stHwSpatial.textContent);
+
+            statusPayload = Object.assign({}, statusPayload, {
+                helper: { state: 'active', output: 'tv-speakers', spatialBridge: { enabled: true, mode: 'v2b-atmos', state: 'paused-v2b' } }
+            });
+            sb._poll();
+            return new Promise(function (resolve) { setTimeout(resolve, 15); });
+        }).then(function () {
+            assert(els.stHwSpatial.textContent.indexOf('Paused') >= 0 && els.stHwSpatial.className === 'chip warn',
+                'UI stHwSpatial paused-v2b badge mismatch: ' + els.stHwSpatial.textContent);
         });
         });
     });

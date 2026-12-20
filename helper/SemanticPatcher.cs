@@ -45,8 +45,10 @@ public sealed class ResolvedFirmwarePlan
     public int MmpcmMaxLatenessCount { get; set; }
 
     public bool HasSpatialCave { get; set; }
+    public string SpatialCaveLibPath { get; set; } = "";
     public uint SpatialCaveOffset { get; set; }
     public int SpatialCaveLength { get; set; }
+    public List<ElfSegmentInfo> GstSegments { get; set; } = new();
 
     public byte[] Code3B { get; set; } = Array.Empty<byte>();
     public byte[] CodeAutoplugAc3 { get; set; } = Array.Empty<byte>();
@@ -102,13 +104,16 @@ public static class SemanticPatcher
     public const uint REL_PROBE_CODE = Trampoline.OFF_PROBE_CODE - Trampoline.OFF_3B_CODE;
 
     // Relocatable 84-byte mmf_autoplug_truehd_noini template:
-    // +0x18: blx strstr@plt (4 B)
-    // +0x26: b.w CodeAutoplugAc3 (4 B)
-    // +0x30: int32 delta = (HDR + 0x104) - (site + 0x20 + 4) (4 B)
+    // +0x00: ldr r7,[pc,#0x40] (or #0x44 when apVa%4==2); +0x02: add r7,pc -> r7 = &HDR
+    // +0x04..+0x14: if HDR+0x7c (spatialAttachFnAddr) != 0 -> CodeSpatialAttach(1, fp=GstCaps*, HDR); if !=0 -> EXPOSE (r7=1)!
+    // +0x2c: blx strstr@plt (4 B)
+    // +0x38: b.w CodeAutoplugAc3 (4 B)
+    // +0x3e: b apSkipVa (2 B), +0x40: b apAllowVa (2 B)
+    // +0x44 (or +0x46): int32 delta = HDR - (apVa + 0x02 + 4), +0x48 (or +0x4a): "true-hd\0"
     private static readonly byte[] AutoplugReplacementTemplate = Compat.FromHexString(
-        "28786F2813D168786D2810D1A87878280DD166B1304607A10000000028B9044B" +
-        "7B441B681BB100000000022712E03BE000000000747275652D68640000000000" +
-        "0000000000000000000000000000000000000000");
+        "104F7F44FB6F33B1012059463A46984708B1012713E0288846F66F5188420FD1" +
+        "A87878280CD15EB1304607A10000000020B9D7F804311BB100000000022709E0" +
+        "32E000BF00000000747275652D68640000000000");
 
     // 10-byte mmf_sec_ctl_10_iso template (bytes +8..+9 are EncodeB16(site + 8, afterLogTarget))
     private static readonly byte[] SecCtlReplacementPrefix = Compat.FromHexString("0CBF0A2007206050");
@@ -225,6 +230,8 @@ public static class SemanticPatcher
             var mpRes = DiscoverMmpcmSink(mmpcmElf, plan);
             mmpcmElf = null; mmpcmBytes = null!;
             if (!mpRes.Ok) return Fail(mpRes.Error);
+
+            DiscoverSpatialCaveInLibGst(plan);
 
             return FinalizePlan(plan, ffRes.Patches, mmfRes.Patches, mpRes.Patches);
         }
@@ -397,15 +404,47 @@ public static class SemanticPatcher
             SliceCopy(elf.Data, (int)dts2BranchOff, 2),
             EncodeB16(dts2BranchVa, dts2TargetVa)));
 
-        // Optional single-page r-xp zero-cave in libgstffmpeg.so for HW 3D Spatial ES tap (684 B; fail-closed if absent)
-        if (TryFindSinglePageZeroCave(elf, Trampoline.SPATIAL_CAVE_LEN, Trampoline.OFF_FF_SPATIAL_CAVE, out uint spatialCaveOff, out _))
-        {
-            plan.HasSpatialCave = true;
-            plan.SpatialCaveOffset = spatialCaveOff;
-            plan.SpatialCaveLength = Trampoline.SPATIAL_CAVE_LEN;
-        }
-
         return (true, "", patches);
+    }
+
+    internal static bool DiscoverSpatialCaveInLibGst(ResolvedFirmwarePlan plan, string? gstPathOverride = null)
+    {
+        try
+        {
+            string? path = gstPathOverride;
+            if (string.IsNullOrEmpty(path))
+            {
+                string? dir = Path.GetDirectoryName(plan.MmfPath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    string cand = Path.Combine(dir, "libgstreamer-1.0.so.0");
+                    if (File.Exists(cand)) path = cand;
+                    else
+                    {
+                        var matches = Directory.GetFiles(dir, "libgstreamer-1.0.so.0.*");
+                        if (matches.Length > 0) path = matches[0];
+                    }
+                }
+                if (string.IsNullOrEmpty(path) && File.Exists(Trampoline.LIB_GST))
+                    path = Trampoline.LIB_GST;
+            }
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+
+            byte[] gstBytes = File.ReadAllBytes(path);
+            var gstElf = Elf32ArmImage.TryParse(gstBytes, out _);
+            if (gstElf == null) return false;
+            plan.GstSegments = gstElf.LoadSegments;
+            if (TryFindSinglePageZeroCave(gstElf, Trampoline.SPATIAL_CAVE_LEN, Trampoline.OFF_GST_SPATIAL_CAVE, out uint spatialCaveOff, out _))
+            {
+                plan.HasSpatialCave = true;
+                plan.SpatialCaveLibPath = path;
+                plan.SpatialCaveOffset = spatialCaveOff;
+                plan.SpatialCaveLength = Trampoline.SPATIAL_CAVE_LEN;
+                return true;
+            }
+        }
+        catch { }
+        return false;
     }
 
     // =========================================================================
@@ -845,22 +884,23 @@ public static class SemanticPatcher
             return (false, "mmf-autoplug-end-cbz-r6", corePatches);
 
         uint codeAutoplugVa = regionVa + REL_AUTOPLUG_AC3_CODE;
-        uint hdrForceSwMaskVa = regionVa + REL_HDR + 0x104u;
+        uint hdrVa = regionVa + REL_HDR;
         byte[] apRepl = (byte[])AutoplugReplacementTemplate.Clone();
-        Array.Copy(EncodeBLX(apVa + 0x18u, pltStrstr), 0, apRepl, 0x18, 4);
-        Array.Copy(EncodeBW(apVa + 0x26u, codeAutoplugVa), 0, apRepl, 0x26, 4);
-        // Dynamically relocate +0x2C (b apSkipVa) and +0x2E (b apAllowVa) so shifted allow-OMX blocks never mis-branch
-        Array.Copy(EncodeB16(apVa + 0x2Cu, apSkipVa), 0, apRepl, 0x2C, 2);
-        Array.Copy(EncodeB16(apVa + 0x2Eu, apAllowVa), 0, apRepl, 0x2E, 2);
-        // Align PC-relative literal pool (+0x1E ldr r3,[pc,#0x10]) & string (+0x16 adr r1,#0x1c) for both 4-byte & 2-byte aligned apVa
-        int litOff = (apVa & 3u) == 0u ? 0x30 : 0x32;
+        Array.Copy(EncodeBLX(apVa + 0x2Cu, pltStrstr), 0, apRepl, 0x2C, 4);
+        Array.Copy(EncodeBW(apVa + 0x38u, codeAutoplugVa), 0, apRepl, 0x38, 4);
+        // Dynamically relocate +0x3E (b apSkipVa) and +0x40 (b apAllowVa) so shifted allow-OMX blocks never mis-branch
+        Array.Copy(EncodeB16(apVa + 0x3Eu, apSkipVa), 0, apRepl, 0x3E, 2);
+        Array.Copy(EncodeB16(apVa + 0x40u, apAllowVa), 0, apRepl, 0x40, 2);
+        // Align PC-relative literal pool (+0x00 ldr r7,[pc,#0x40|#0x44]) & string (+0x2A adr r1,#0x1c) for both 4-byte & 2-byte aligned apVa
+        int litOff = (apVa & 3u) == 0u ? 0x44 : 0x46;
         int strOff = litOff + 4;
-        if (litOff != 0x30)
+        if (litOff != 0x44)
         {
-            Array.Clear(apRepl, 0x30, 16);
+            apRepl[0] = 0x11; // ldr r7, [pc, #0x44]
+            Array.Clear(apRepl, 0x44, 16);
             Encoding.ASCII.GetBytes("true-hd").CopyTo(apRepl, strOff);
         }
-        int hdrDelta = unchecked((int)hdrForceSwMaskVa - (int)(apVa + 0x20u + 4u));
+        int hdrDelta = unchecked((int)hdrVa - (int)(apVa + 0x02u + 4u));
         BinaryPrimitives.WriteInt32LittleEndian(apRepl.AsSpan(litOff, 4), hdrDelta);
         corePatches.Add(new PatchDef("mmf_autoplug_truehd_noini", Trampoline.LIB_MMF, apOff, SliceCopy(elf.Data, (int)apOff, 84), apRepl));
 
@@ -870,8 +910,8 @@ public static class SemanticPatcher
         // --- 9. Relocate Trampoline code blobs (Code3B, CodeAutoplugAc3, Code3A, CodeWaitMmpcm) ---
         uint code3bVa = regionVa + REL_3B_CODE;
         byte[] code3b = (byte[])Trampoline.Code3B.Clone();
-        Array.Copy(EncodeBL(code3bVa + 0x0Cu, swSetupStartVa), 0, code3b, 0x0C, 4);
-        Array.Copy(EncodeBL(code3bVa + 0x54u, audiobinCreateHelperVa), 0, code3b, 0x54, 4);
+        Array.Copy(EncodeBL(code3bVa + 0x26u, swSetupStartVa), 0, code3b, 0x26, 4);
+        Array.Copy(EncodeBL(code3bVa + 0x68u, audiobinCreateHelperVa), 0, code3b, 0x68, 4);
         plan.Code3B = code3b;
 
         byte[] codeAutoplug = (byte[])Trampoline.CodeAutoplugAc3.Clone();
@@ -884,9 +924,7 @@ public static class SemanticPatcher
         uint code3aVa = regionVa + REL_3A_CODE;
         byte[] code3a = (byte[])Trampoline.Code3A.Clone();
         Array.Copy(EncodeBccW(code3aVa + 0x00u, hook3a.EqTargetVa, cond: 0u), 0, code3a, 0x00, 4);
-        Array.Copy(EncodeBccW(code3aVa + 0x0Au, hook3a.Va + 4u, cond: 1u), 0, code3a, 0x0A, 4);
-        Array.Copy(EncodeBccW(code3aVa + 0x14u, hook3a.Va + 4u, cond: 1u), 0, code3a, 0x14, 4);
-        Array.Copy(EncodeBW(code3aVa + 0x34u, hook3a.AfterTargetVa), 0, code3a, 0x34, 4);
+        Array.Copy(EncodeBccW(code3aVa + 0x0Eu, hook3a.Va + 4u, cond: 1u), 0, code3a, 0x0E, 4);
         plan.Code3A = code3a;
 
         uint codeWaitVa = regionVa + REL_WAIT_MMPCM_CODE;

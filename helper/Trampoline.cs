@@ -90,6 +90,7 @@ public sealed class DspConfig
         if (double.IsNaN(HttpBufferingTimeSec) || double.IsInfinity(HttpBufferingTimeSec)) HttpBufferingTimeSec = 5.0;
         HttpBufferingTimeSec = Math.Clamp(HttpBufferingTimeSec, 1.0, 15.0);
 
+        if (HwSpatialMode == "v2b-ms12") HwSpatialMode = "v2b-atmos";
         if (HwSpatialMode != "off" && HwSpatialMode != "v2b-atmos" && HwSpatialMode != "v14-hbr" && HwSpatialMode != "v14-pcm512")
             HwSpatialMode = "off";
         HwAudioDelayMs = Math.Clamp(HwAudioDelayMs, -150, 150);
@@ -133,6 +134,7 @@ public static class Trampoline
     public const string LIB_FF    = "/usr/lib/gstreamer-1.0/libgstffmpeg.so";
     public const string LIB_OMX   = "/usr/lib/gstreamer-1.0/libgstomx.so";
     public const string LIB_MMPCM = "/usr/lib/gstreamer-1.0/libgstmmpcmsink.so";
+    public const string LIB_GST   = "/usr/lib/libgstreamer-1.0.so.0";
 
     // Verified Samsung QE65S90CATXXH (Tizen 9.0 armv7l) disk baselines
     public const string EXPECTED_MMF_FILE_SHA256   = "ab321fd8e0f5110946a3bc164afc413f18506a7978d66a35e796fc0b48e55f9a";
@@ -157,14 +159,14 @@ public static class Trampoline
     // Layout inside verified 0-xref zero-padding of libmmfplayer.so.0.0.0:
     // file+0x1393e0..0x139da6 (r-xp offset 0x001393e0..0x00139da6, 2502 B < 0x139da8)
     // Entire region [0x1393e0 .. 0x139da6) sits within a SINGLE 4 KiB page (0x139000..0x139fff, 0 new COW pages)!
-    public const uint OFF_3B_CODE           = 0x1393e0; // 148 B (-> 0x139474; tightened [M6], passes p_glist to Code3BHelper)
-    public const uint OFF_SETARGDUP_CODE    = 0x139478; //  34 B (-> 0x13949a; [M6] moved before CodeAutoplugAc3)
-    public const uint OFF_AUTOPLUG_AC3_CODE = 0x13949c; //  68 B (Option A/B AC-3 & E-AC-3 OMX skip helper -> 0x1394e0)
-    public const uint OFF_3A_CODE           = 0x1394e0; //  56 B (-> 0x139518)
-    public const uint OFF_WAIT_MMPCM_CODE   = 0x139518; //  38 B (relocated into 0x139518..0x139540 slack)
-    public const uint OFF_INI_CODE          = 0x139540; //  60 B (-> 0x13957c)
-    public const uint OFF_TRACKCAP_CODE     = 0x13957c; //  18 B (max  20 B -> 0x139590)
-    public const uint OFF_TRACKINFOCAP_CODE = 0x139590; //  12 B (max  16 B -> 0x1395a0)
+    public const uint OFF_3B_CODE           = 0x1393e0; // 168 B (-> 0x139488; conditional spatial ES bypass via HDR+0x7c)
+    public const uint OFF_SETARGDUP_CODE    = 0x139488; //  34 B (-> 0x1394aa; +2 B pad -> 0x1394ac)
+    public const uint OFF_AUTOPLUG_AC3_CODE = 0x1394ac; //  68 B (Option A/B AC-3 & E-AC-3 OMX skip helper -> 0x1394f0)
+    public const uint OFF_3A_CODE           = 0x1394f0; //  52 B (-> 0x139524; conditional spatial attach via HDR+0x7c)
+    public const uint OFF_WAIT_MMPCM_CODE   = 0x139524; //  38 B (-> 0x13954a; +2 B pad -> 0x13954c)
+    public const uint OFF_INI_CODE          = 0x13954c; //  52 B (-> 0x139580; tightened cbz)
+    public const uint OFF_TRACKCAP_CODE     = 0x139580; //  18 B (-> 0x139592; +2 B pad -> 0x139594)
+    public const uint OFF_TRACKINFOCAP_CODE = 0x139594; //  12 B (-> 0x1395a0 == OFF_HDR)
     public const uint OFF_HDR               = 0x1395a0; // 1312 B (0x520 -> ends at 0x139ac0; HDR+0x104 @ 0x1396a4 preserved!)
     public const int  HDR_LEN               = 1312;
     public const int  HDR_CREATE_TABLE_OFF  = 0x4e0;    // 5 * 12 B = 60 B -> +0x4e0..+0x51b (inside HDR_LEN = 0x520)
@@ -180,24 +182,26 @@ public static class Trampoline
     public const uint OFF_SW_CHANNELS_DISK  = 0x13c430;
     public static readonly byte[] EXPECTED_SW_CHANNELS_STOCK = Compat.FromHexString("44D50100");
 
-    // Capstone- & emulator-verified Thumb-2 machine code @ 0x1393e0 (148 B; [M6] ldm.w sb! + subs.w r8 + cbz):
-    // bl swSetup @ +0x0c, bl audiobinCreateHelper @ +0x54, CreateTable @ HDR+0x4e0 (addw sb, r7, #0x4e0 -> 07F2E049),
-    // PropTable @ HDR+0x90 (incl. [M3] slot 7 output-buffer-duration=8/375), passes r3=r6 (p_glist) to Code3BHelper.
+    // Capstone-verified Thumb-2 machine code @ 0x1393e0 (168 B):
+    // 0-overhead no-op when HDR+0x7c (spatialAttachFnAddr) == 0; otherwise calls CodeSpatialAttach(0, GstCaps*, HDR)
+    // and skips swSetup + DSP chain cleanly when returning 1 (raw ES Tap for TrueHD/DTS).
+    // Relocated call sites: bl swSetup @ +0x26, bl audiobinCreateHelper @ +0x68, bl CodeSetArgDup @ 0x139488.
     public static readonly byte[] Code3B = Compat.FromHexString(
-        "2DE9F04F85B004460D4616462AF79AFC03900FF2AC1732208046D7F88CA0BFF3" +
-        "5B8F1AF0010F07D0D7F8883023B164209847B8F10108F0D1786838B3B86870B1" +
-        "804607F2E049B9E80C10CDF800C0019620462946A3F7C4FBB8F10108F3D1F868" +
-        "70B1804607F29009B9E80700C0000430285810B13B4600F00FF8B8F10108F3D1" +
-        "28463946039A334600F02AFB002005B0BDE8F08F");
+        "2DE9F04F85B004460D4616460FF2B017FB6F43B1002008993A46984700283FD1" +
+        "2046294632462AF78DFC039032208046D7F88C00BFF35B8FC00707D5D7F88830" +
+        "23B164209847B8F10108F1D1786838B3B86870B1804607F2E049B9E80C10CDF8" +
+        "00C0019620462946A3F7BAFBB8F10108F3D1F86870B1804607F29009B9E80700" +
+        "C0000430285810B13B4600F00DF8B8F10108F3D128463946039A334600F020FB" +
+        "002005B0BDE8F08F");
 
-    // Capstone-verified Thumb-2 wrapper @ 0x139478 (34 B):
+    // Capstone-verified Thumb-2 wrapper @ 0x139488 (34 B):
     // void CodeSetArgDup(GObject *obj, const char *prop, const char *val, uint32 *hdr)
     // Always g_strdup's val into writable heap before gst_util_set_object_arg (because libgstreamer 1.22
     // gst_value_deserialize temporarily writes NUL over ')' in-place when parsing "(float)..."!).
     public static readonly byte[] CodeSetArgDup = Compat.FromHexString(
         "F8B504460D461E461046336998470746204629463A4633689847384673699847F8BD");
 
-    // Capstone- & emulator-verified Thumb-2 helper @ 0x139ac0 (266 B):
+    // Capstone- & emulator-verified Thumb-2 helper @ 0x139ac0 (266 B; 4x bl -> CodeSetArgDup @ 0x139488):
     // 1) [M1] Stage 1: in-place doubly-linked GList splice moving slot 7 (vab-split) right BEFORE slot 13 (audioresample)
     //    (immediately after slot 9 F32LE interleaved) when both exist — ~51x fewer audioresample calls on 96/192 kHz TrueHD!
     // 2) Dispatches ch 6/8/5/3/4/other to explicit (mx, vol, slot9Pad6), sets slot 9 override for 3/4/5ch, slot 4 & slot 8.
@@ -209,34 +213,37 @@ public static class Trampoline
         "06D04A6002B191604760B8607B609F6000208146062E01D12F6A02E0082E03D1" +
         "6F6AD5F828801AE0052E02D1D5F80C7103E0032E06D1D5F81871D5F82880D5F8" +
         "14910CE0042E06D1D5F81C71D5F81081D5F8149103E0D5F80071D5F82C80B9F1" +
-        "000F07D0E06C28B1D5F8E8104A462B46FFF782FC37B1606A20B1296B3A462B46" +
-        "FFF77AFCB8F1000F06D0606C20B1696B42462B46FFF770FCD4F88C0058B1D5F8" +
-        "F010D5F8F420731E012B98BFD5F884202B46FFF761FC204629460122002E08BF" +
+        "000F07D0E06C28B1D5F8E8104A462B46FFF78AFC37B1606A20B1296B3A462B46" +
+        "FFF782FCB8F1000F06D0606C20B1696B42462B46FFF778FCD4F88C0058B1D5F8" +
+        "F010D5F8F420731E012B98BFD5F884202B46FFF769FC204629460122002E08BF" +
         "002200F003F8BDE8F087");
 
+    // Capstone-verified Thumb-2 stub @ 0x1394f0 (52 B):
+    // Checks sb[2..3] == "pc" (mmpcmsink); when HDR+0x7c (spatialAttachFnAddr) != 0, calls CodeSpatialAttach(slots, caps, HDR)
+    // and skips mmpcmsink fast-rendering / CodeWaitMmpcm if fakesink was attached (cbnz -> CodeWaitMmpcm+0x1e pop/b.w).
     public static readonly byte[] Code3A = Compat.FromHexString(
-        "0CF40F8E99F8020070284CF42E8999F8030063284CF429892DE9905028A7BA69" +
-        "002A05D0686E002802D0F9693B68984700F002B88CF749BE");
+        "0CF4078EB9F8020046F2703188424CF424892DE9905026A7FB6F23B128460199" +
+        "3A469847A8B9BA6922B1686E10B1F9693B689847");
 
-    // Capstone-verified Thumb-2 helper @ 0x13949c (68 B), entered via b.w from mmf_autoplug_truehd_noini:
+    // Capstone-verified Thumb-2 helper @ 0x1394ac (68 B), entered via b.w from mmf_autoplug_truehd_noini:
     // Checks HDR+0x104 bitmask (r3 -> callee-saved r7):
     //   bit 0 (0x1): match "x-ac3"  with [r0+5] != '_' (rejects DRM audio/x-ac3_tz)
     //   bit 1 (0x2): match "x-eac3" with [r0+6] != '_' (rejects DRM audio/x-eac3_tz)
     // Exits via b.w 0xb85b8 (r7=2, skip OMX -> ffdec_ac3/ffdec_eac3) or b.w 0xb860c (allow OMX).
     public static readonly byte[] CodeAutoplugAc3 = Compat.FromHexString(
-        "1F46FA0707D530460AA1E9F610EA10B141795F2909D1BA070AD5304607A1E9F6" +
-        "06EA28B181795F2902D002277FF776B87FF79EB8782D616333000000782D6561" +
+        "1F46FA0707D530460AA1E9F608EA10B141795F2909D1BA070AD5304607A1E9F6" +
+        "FEE928B181795F2902D002277FF76EB87FF796B8782D616333000000782D6561" +
         "63330000");
 
-    // Capstone-verified Thumb-2 stub @ 0x139518 (38 B), entered from Code3A right after mmpcmsink is created:
+    // Capstone-verified Thumb-2 stub @ 0x139524 (38 B), entered by fall-through from Code3A right after mmpcmsink is created:
     // If HDR+0x54 (mmpcmReady) == 0 on cold boot, yields in 1 ms steps via g_usleep (HDR+0x88) up to 150 ms
     // so inotify+ApplyMmpcmIfMapped finishes BEFORE mmpcmsink enters PAUSED -> set_caps -> alloc_ringbuffer -> FirstFeed.
     public static readonly byte[] CodeWaitMmpcm = Compat.FromHexString(
-        "786D60B960B4D7F888503DB19626786D20B94FF47A70A847013EF8D160BCBDE890508CF736BE");
+        "786D60B960B4D7F888503DB19626786D20B94FF47A70A847013EF8D160BCBDE890508CF730BE");
 
     public static readonly byte[] CodeIni = Compat.FromHexString(
-        "17A18A6B002A15D004F628238A6C1A60CA6C5A600A6D9A6042F268632344CA6B" +
-        "002A01D01A601A614A6C002A02D0086C9861DA610020BDE8F08F00BF");
+        "14A18A6B9AB104F628238A6C1A60CA6C5A600A6D9A6042F268632344CA6B0AB1" +
+        "1A601A614A6C12B1086C9861DA610020BDE8F08F");
 
     public static readonly byte[] CodeTrackCap = Compat.FromHexString(
         "034620B92A68202A01DD20222A60206D7047");
@@ -259,7 +266,7 @@ public static class Trampoline
         "5368D3F88C10D2F800C0614500BF02207047");
     public static readonly byte[] CodeProbeRetirePatch = Compat.FromHexString("00BF0220");
 
-    // Capstone- & emulator-verified Thumb-2 GST_PAD_PROBE_TYPE_BUFFER callback @ 0x139c3c (362 B):
+    // Capstone- & emulator-verified Thumb-2 GST_PAD_PROBE_TYPE_BUFFER callback @ 0x139c3c (362 B; 4x bl -> CodeSetArgDup @ 0x139488):
     // Fast-path: exits in 5 instructions when hdrSeq == state->lastGen.
     // Slow-path: seqlock LDM/STM HDR snapshot (dmb ish, skip on odd or s1 != s2), reads channel count on slot 4 sinkpad,
     // writes live in_ch into *swChPtr (rw-p), dispatches ch 6/8/5/3/4/other (explicit 6x3/6x4/6x5/6x6/8x8;
@@ -273,65 +280,73 @@ public static class Trampoline
         "984728B1D7F8E41001AAD7F8D43098470198D7F8083103B118604B46062801D1" +
         "029A02E0082802D1039A049914E0052801D1069A02E0032803D1099A0499089B" +
         "0AE0042803D10A9A0799089B04E0D7F800210599D7F8848000920B93E86828B1" +
-        "21B10A46796B3B46FFF7A8FB686940B1B8F1000F05D0D7F8F01042463B46FFF7" +
-        "9DFBA86848B3009A1AB1396B3B46FFF795FBA86982450BD0C5F818A02869E0B1" +
-        "0B9AD2B1D7F8E8103B46FFF787FB14E0A868D0F8BC0080B1D7F8CC3098478046" +
+        "21B10A46796B3B46FFF7B0FB686940B1B8F1000F05D0D7F8F01042463B46FFF7" +
+        "A5FBA86848B3009A1AB1396B3B46FFF79DFBA86982450BD0C5F818A02869E0B1" +
+        "0B9AD2B1D7F8E8103B46FFF78FFB14E0A868D0F8BC0080B1D7F8CC3098478046" +
         "58B1A8680368D3F80C3113B15946424698474046D7F8D83098475846D7F8D830" +
         "984701200DB0BDE8F08F");
 
-    // Verified 704 B executable (PF_R|PF_X) zero-padding cave in libgstffmpeg.so r-xp tail: 0x7dd40..0x7e000
-    // (NOTE: libmmfplayer.so 0x13bd00..0x13c000 sits in PT_LOAD[2] .got RW-P with NO PF_X; using libgstffmpeg.so r-xp avoids NX SIGSEGV!)
-    public const uint OFF_FF_SPATIAL_CAVE     = 0x7dd40u;
-    public const uint OFF_FF_SPATIAL_CAVE_END = 0x7e000u;
-    public const uint SPATIAL_ATTACH_REL      = 0x000u;
-    public const uint SPATIAL_TAP_REL         = 0x0fcu;
-    public const uint SPATIAL_TABLE_REL       = 0x22cu;
-    public const int  SPATIAL_TABLE_LEN       = 0x080;  // 128 B
-    public const int  SPATIAL_CAVE_LEN        = (int)SPATIAL_TABLE_REL + SPATIAL_TABLE_LEN; // 684 B <= 704 B
+    // Verified 1,796 B executable (PF_R|PF_X) zero-padding cave in libgstreamer-1.0.so.0 r-xp tail: 0x0e6020..0x0e6724
+    // (Single 4 KiB page 0x0e6000..0x0e6fff; always mapped in muse-server from process start, 836 B headroom!)
+    public const uint OFF_GST_SPATIAL_CAVE     = 0x0e6020u;
+    public const uint OFF_GST_SPATIAL_CAVE_END = 0x0e6724u;
+    public const uint SPATIAL_ATTACH_REL       = 0x000u;
+    public const uint SPATIAL_TAP_REL          = 0x218u;
+    public const uint SPATIAL_TABLE_REL        = 0x358u;
+    public const int  SPATIAL_TABLE_LEN        = 0x068;  // 104 B (7 fn ptrs + 9 inline strings)
+    public const int  SPATIAL_CAVE_LEN         = (int)SPATIAL_TABLE_REL + SPATIAL_TABLE_LEN; // 960 B <= 1,796 B
 
-    // Capstone-verified Thumb-2 CodeSpatialAttach (252 B @ +0x000) + CodeSpatialTap (304 B @ +0x0fc) = 556 B:
-    // Creates signed fakesink(sync=true, qos=false, max-lateness=-1), mmaps /dev/shm/vab_es_ring (VSP1),
-    // and attaches wrap-safe ESPK BUFFER|EVENT_DOWNSTREAM (0x50) pad probe writing ES + PTS + FLUSH/EOS to shm!
+    // Capstone-verified Thumb-2 CodeSpatialAttach (536 B @ +0x000) + CodeSpatialTap (320 B @ +0x218) = 856 B:
+    // Unified 3-mode entry CodeSpatialAttach(mode_or_slots [r0], GstCaps *caps [r1], uint32 *hdr [r2]):
+    //   r0==0 (Code3B): returns 1 if Spatial ES (audio/x-true-hd or audio/x-dts) & shm openable, else 0 (Layer 0A).
+    //   r0==1 (autoplug-select): returns 1 (GST_AUTOPLUG_SELECT_EXPOSE) for Spatial ES (rejecting >48kHz in V2b), else 0.
+    //   r0>=0x1000 (Code3A slots): mmaps /dev/shm/vab_es_ring (VSP1 LE 0x31505356, readyState>=2), creates fakesink
+    //     (sync=true, qos=false, max-lateness=-1, ts-offset=shm+0x60), attaches wrap-safe ESPK BUFFER|EVENT_DOWNSTREAM (0x50)
+    //     pad probe (with shm+0x70==0 GST_PAD_PROBE_REMOVE self-retire guard), unrefs & swaps [slots+0x64].
     public static readonly byte[] CodeSpatialCave = Compat.FromHexString(
-        "2DE9F04784B004460D460FF220263046303002210022F36998470746002F68DB" +
-        "00970020019040F28001C0F2040103220123D6F82080C04780463846736A9847" +
-        "4046401C002854D04046002851D0D8F8000045F23101C5F25361884249D1D8F8" +
-        "7000022845D33046453031464E31336898478146E8B348463146553132465A32" +
-        "73689847484631465F3132466332736898474846314669313246763273689847" +
-        "1020B36A9847824600B3CAF80080CAF80450CAF80C60484631467931B3689847" +
-        "074698B1F06A0090384650210FF22C02521C5346D6F80CC0E047384633699847" +
-        "C4F80090012004B0BDE8F087484633699847002004B0BDE8F08700BF2DE9F04F" +
-        "93B00C461546002A00F08C802E68EF68002E00F08780206810F0100F1ED110F0" +
-        "400F00F07F80A068002800F07B80416A090A142905D10122AB685B1CAB60F361" +
-        "03E06E2940F06E80022212920020804681468246401E109011901AE0D4F80880" +
-        "404600285ED04046694601227B699847002857D0029881460398824600284CD0" +
-        "D8F828001090D8F82C00119068680002129050461F3020F0070BB06A316C421A" +
-        "02EB0B02B1688A4234D8491E06F1800402460A4045F2453CC4F6503C44F802C0" +
-        "121D0A4044F802A0121D0A40109B44F80230121D0A40119B44F80230121D0A40" +
-        "AB6844F80230121D0A40129B44F80230121D0023534507D20A4019F803C004F8" +
-        "02C05B1C521CF5E7BFF35B8F00EB0B00B06202E0306D401C3065404610B16946" +
-        "BB699847012013B0BDE8F08F");
+        "2DE9F04784B004460D4617460FF24836002D00F0FC80B86F002800F0F8808046" +
+        "28460021D7F8D0309847002800F0EF808146B3699847002800F0E98001786129" +
+        "40F0E58041792F2940F0E1808179782940F0DD80C1792D2940F0D980017A427A" +
+        "74291ED1722A40F0D280404610F0080F00F0CD8040460323184001280FD10020" +
+        "00904846314662316A46D7F8D430984728B100984BF68031884200F2B8800125" +
+        "18E0642909D1742A40F0B180404610F0100F00F0AC8002250CE0722940F0A780" +
+        "612A40F0A480404603231840032840F09E800325012C11D8032D00F098803046" +
+        "1C3000210022F36898470028C0F28F8073699847012004B0BDE8F08730461C30" +
+        "02210022F368984781460028C0F27F8000900020019040F28001C0F204010322" +
+        "0123D6F810C0E04780464846736998474046401C00286AD04046002867D0D8F8" +
+        "000045F25631C3F2501188425FD1D8F8700002285BD330463130002133689847" +
+        "8146002853D0484631463A3132463F323B689847484631464431D7F884203B68" +
+        "9847484631464831324655323B68984748463146583108F160023B6898471020" +
+        "D7F8DC309847824668B3CAF80080CAF80450CAF80C604846D7F8E010D7F8C030" +
+        "984700B302907969009150210FF24802521C5346D7F8C4C0E0470298D7F8C830" +
+        "9847606E10B1D7F8C8309847C4F86490C8F81050D8F81400401CC8F814000120" +
+        "04B0BDE8F0874846D7F8C8309847002004B0BDE8F08700BF2DE9F04F93B00C46" +
+        "1546002A00F090802E68EF68002E00F08B80306F002800F08B80206810F0100F" +
+        "1ED110F0400F00F07F80A068002800F07B80416A090A142905D10122AB685B1C" +
+        "AB60F36103E06E2940F06E80022212920020804681468246401E109011901AE0" +
+        "D4F80880404600285ED04046694601227B689847002857D00298814603988246" +
+        "00284CD0D8F828001090D8F82C00119068680002129050461F3020F0070BB06A" +
+        "316C421A02EB0B02B1688A4234D8491E06F1800402460A4045F2453CC4F6503C" +
+        "44F802C0121D0A4044F802A0121D0A40109B44F80230121D0A40119B44F80230" +
+        "121D0A40AB6844F80230121D0A40129B44F80230121D0023534507D20A4019F8" +
+        "03C004F802C05B1C521CF5E7BFF35B8F00EB0B00B06202E0306D401C30654046" +
+        "10B16946BB689847012013B0BDE8F08F022013B0BDE8F08F");
 
     public sealed record SpatialCaveSymbols(
         uint FnFactoryMake,
-        uint FnSetArg,
-        uint FnGetStaticPad,
-        uint FnAddProbe,
-        uint FnObjUnref,
         uint FnBufferMap,
         uint FnBufferUnmap,
         uint FnOpen,
         uint FnMmap,
         uint FnClose,
-        uint FnMalloc0,
-        uint FnFree);
+        uint FnStructGetName);
 
     public static uint ComputeHwSpatialFlags(DspConfig cfg, bool spatialRingReady)
     {
         if (cfg == null || !cfg.Enabled || !spatialRingReady) return 0u;
         uint modeId = cfg.HwSpatialMode switch
         {
-            "v2b-atmos" => 1u,
+            "v2b-atmos" or "v2b-ms12" => 1u,
             "v14-hbr" => 2u,
             "v14-pcm512" => 3u,
             _ => 0u
@@ -347,28 +362,22 @@ public static class Trampoline
         Array.Copy(CodeSpatialCave, 0, cave, 0, CodeSpatialCave.Length);
         int t = (int)SPATIAL_TABLE_REL;
         BitConverter.GetBytes(syms.FnFactoryMake).CopyTo(cave, t + 0x00);
-        BitConverter.GetBytes(syms.FnSetArg).CopyTo(cave, t + 0x04);
-        BitConverter.GetBytes(syms.FnGetStaticPad).CopyTo(cave, t + 0x08);
-        BitConverter.GetBytes(syms.FnAddProbe).CopyTo(cave, t + 0x0c);
-        BitConverter.GetBytes(syms.FnObjUnref).CopyTo(cave, t + 0x10);
-        BitConverter.GetBytes(syms.FnBufferMap).CopyTo(cave, t + 0x14);
-        BitConverter.GetBytes(syms.FnBufferUnmap).CopyTo(cave, t + 0x18);
-        BitConverter.GetBytes(syms.FnOpen).CopyTo(cave, t + 0x1c);
-        BitConverter.GetBytes(syms.FnMmap).CopyTo(cave, t + 0x20);
-        BitConverter.GetBytes(syms.FnClose).CopyTo(cave, t + 0x24);
-        BitConverter.GetBytes(syms.FnMalloc0).CopyTo(cave, t + 0x28);
-        BitConverter.GetBytes(syms.FnFree).CopyTo(cave, t + 0x2c);
+        BitConverter.GetBytes(syms.FnBufferMap).CopyTo(cave, t + 0x04);
+        BitConverter.GetBytes(syms.FnBufferUnmap).CopyTo(cave, t + 0x08);
+        BitConverter.GetBytes(syms.FnOpen).CopyTo(cave, t + 0x0c);
+        BitConverter.GetBytes(syms.FnMmap).CopyTo(cave, t + 0x10);
+        BitConverter.GetBytes(syms.FnClose).CopyTo(cave, t + 0x14);
+        BitConverter.GetBytes(syms.FnStructGetName).CopyTo(cave, t + 0x18);
 
-        Encoding.ASCII.GetBytes("/dev/shm/vab_es_ring").CopyTo(cave, t + 0x30);
-        Encoding.ASCII.GetBytes("fakesink").CopyTo(cave, t + 0x45);
-        Encoding.ASCII.GetBytes("vab-es").CopyTo(cave, t + 0x4e);
-        Encoding.ASCII.GetBytes("sync").CopyTo(cave, t + 0x55);
-        Encoding.ASCII.GetBytes("true").CopyTo(cave, t + 0x5a);
-        Encoding.ASCII.GetBytes("qos").CopyTo(cave, t + 0x5f);
-        Encoding.ASCII.GetBytes("false").CopyTo(cave, t + 0x63);
-        Encoding.ASCII.GetBytes("max-lateness").CopyTo(cave, t + 0x69);
-        Encoding.ASCII.GetBytes("-1").CopyTo(cave, t + 0x76);
-        Encoding.ASCII.GetBytes("sink").CopyTo(cave, t + 0x79);
+        Encoding.ASCII.GetBytes("/dev/shm/vab_es_ring").CopyTo(cave, t + 0x1c);
+        Encoding.ASCII.GetBytes("fakesink").CopyTo(cave, t + 0x31);
+        Encoding.ASCII.GetBytes("sync").CopyTo(cave, t + 0x3a);
+        Encoding.ASCII.GetBytes("true").CopyTo(cave, t + 0x3f);
+        Encoding.ASCII.GetBytes("qos").CopyTo(cave, t + 0x44);
+        Encoding.ASCII.GetBytes("max-lateness").CopyTo(cave, t + 0x48);
+        Encoding.ASCII.GetBytes("-1").CopyTo(cave, t + 0x55);
+        Encoding.ASCII.GetBytes("ts-offset").CopyTo(cave, t + 0x58);
+        Encoding.ASCII.GetBytes("rate").CopyTo(cave, t + 0x62);
         return cave;
     }
 
@@ -407,7 +416,7 @@ public static class Trampoline
             new("mmf_setvol_devvol",          LIB_MMF, 0x09f136, H("D4EDB77A"), H("3AE000BF")),
             new("mmf_autoplug_truehd_noini",  LIB_MMF, 0x0b8564,
                 H("42F6D453E718E35623B94DE017F9643F002B49D0394628466AF7A4E90028F5D0236844F6C22203930220DFF8503C032102927B440193DFF8483CDFF8482C7B440093DFF8443C7A44059707467B4404956AF726E9"),
-                H("28786F2813D168786D2810D1A87878280DD166B1304607A16AF7A4E928B9044B7B441B681BB180F087BF022712E03BE01C110800747275652D686400000000000000000000000000000000000000000000000000")),
+                H("104F7F44FB6F33B1012059463A46984708B1012713E0288846F66F5188420FD1A87878280CD15EB1304607A16AF79AE920B9D7F804311BB180F086BF022709E032E000BF36100800747275652D68640000000000")),
 
             // Unlock true 64 MB forward read-ahead in gstqueue2 (bypass 5 MB caller immediates & 15 MB adaptive ceiling;
             // skip 0x043754 to avoid signed int32 overflow with movt r7, #0xa980 — streaming_update_buffer_setting never shrinks)
@@ -420,10 +429,10 @@ public static class Trampoline
 
             // Trampoline hooks (installed AFTER 0-xref code+HDR region is populated!)
             new("mmf_hook_3b",                LIB_MMF, 0x0c5eee, H("9DF719FF"), H("73F077FA")),
-            new("mmf_hook_3a",                LIB_MMF, 0x0c5746, H("00F0DC84"), H("73F0CBBE")),
-            new("mmf_hook_ini",               LIB_MMF, 0x058e8a, H("BDE8F08F"), H("E0F059BB")),
-            new("mmf_hook_track_info_cap",    LIB_MMF, 0x041e0c, H("D8F8D03D"), H("F7F0C0FB")),
-            new("mmf_hook_track_cap",         LIB_MMF, 0x0e691e, H("0346206D"), H("52F02DFE")),
+            new("mmf_hook_3a",                LIB_MMF, 0x0c5746, H("00F0DC84"), H("73F0D3BE")),
+            new("mmf_hook_ini",               LIB_MMF, 0x058e8a, H("BDE8F08F"), H("E0F05FBB")),
+            new("mmf_hook_track_info_cap",    LIB_MMF, 0x041e0c, H("D8F8D03D"), H("F7F0C2FB")),
+            new("mmf_hook_track_cap",         LIB_MMF, 0x0e691e, H("0346206D"), H("52F02FFE")),
 
             // libgstmmpcmsink.so S24LE frame-alignment & dynamic bit-depth patches (6 patches; installed AFTER 76 B MmpcmCave!)
             new("mmpcm_alloc_ringbuf",        LIB_MMPCM, 0x005258, H("38BF400303D34FF4A043"), H("34BF4FF440534FF4C043")),
@@ -963,9 +972,10 @@ public static class Trampoline
         Encoding.ASCII.GetBytes("output-buffer-duration").CopyTo(buf, 0x58); // +0x58..+0x6e (23 B incl. NUL)
         Encoding.ASCII.GetBytes("8/375").CopyTo(buf, 0x6f);                  // +0x6f..+0x74 ( 6 B incl. NUL)
         ms.Position = 0x78;
-        bw.Write(ComputeHwSpatialFlags(cfg, spatialRingReady)); // +0x78..+0x7b hwSpatialFlags (0 when off/fail-closed)
-        bw.Write(spatialAttachFnAddr);                          // +0x7c..+0x7f CodeSpatialAttach|1 (in libgstffmpeg.so r-xp cave)
-        bw.Write(spatialTapFnAddr);                             // +0x80..+0x83 CodeSpatialTap|1
+        uint hwSpFlags = ComputeHwSpatialFlags(cfg, spatialRingReady);
+        bw.Write(hwSpFlags);                                           // +0x78..+0x7b hwSpatialFlags (0 when off/fail-closed)
+        bw.Write(hwSpFlags != 0u ? spatialAttachFnAddr : 0u);          // +0x7c..+0x7f CodeSpatialAttach|1 (0 when off/fail-closed -> 0-overhead no-op!)
+        bw.Write(hwSpFlags != 0u ? spatialTapFnAddr : 0u);             // +0x80..+0x83 CodeSpatialTap|1
         bw.Write(falsePtr); // +0x84..+0x87 falsePtr ("false" for [M2] 1.0/2.0 rglimiter disable)
 
         // CreateTable @ +0x4e0 (up to 5 * 12 B = 60 B -> +0x4e0..+0x51b)

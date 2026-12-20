@@ -1206,6 +1206,7 @@ public static class Program
         SpatialBridgeController? spatialCtrl = null; // Lazy-init only when opt-in HwSpatialMode != 'off'
         SpatialBridgeSnapshot spatialSnap = SpatialBridgeSnapshot.Disabled;
         string lastSpatialFp = "";
+        bool lastSpatialRingReady = false;
         Task<AudioOutputState>? probeTask = null;
         int probeEpoch = 0;
         int activeProbeEpoch = 0;
@@ -1832,28 +1833,8 @@ public static class Program
                 }
                 int? curSwCh = cachedSwCh;
 
-                // Push live HDR update BEFORE TvDspGuard.Update() when already patched so SW DSP switches in <2 ms
-                // instead of waiting ~500 ms for synchronous TV D-Bus AVOC calls!
-                bool hdrUpdatedEarly = false;
-                if (cfgEnabled && curMusePid > 1 && curMusePid == trackedPid &&
-                    (trackedStart <= 0 || curMuseStart <= 0 || curMuseStart == trackedStart) &&
-                    (cfgChanged || outChanged))
-                {
-                    bool mmpcmReadySnap;
-                    DeviceCapabilities? capsSnap;
-                    lock (stateLock) { mmpcmReadySnap = mmpcmPatched; capsSnap = deviceCaps; }
-                    if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap, capsSnap, curSwChAddr > 0 ? curSwChAddr : (uint?)null, curMuseStart, spatialRingReady: spatialCtrl?.IsRingReady == true))
-                    {
-                        hdrUpdatedEarly = true;
-                        lock (stateLock)
-                        {
-                            lastMsg = $"hdr-live-updated (output={outSnap.Summary()}, mode={cfgSnap.SoundMode}, dsp={plan.Reason}, outMode={plan.OutputMode})";
-                            Console.WriteLine($"[audio-bridge] {lastMsg}");
-                        }
-                    }
-                }
-
                 // Update opt-in HW 3D Spatial Audio bridge strictly OUTSIDE stateLock (0 alloc / 0 work when 'off')
+                // Run BEFORE live HDR update so newly created /dev/shm/vab_es_ring & live earc_state==7 immediately propagate into HDR+0x78..0x83!
                 SpatialBridgeSnapshot nextSpatial;
                 if (spatialCtrl == null && string.Equals(cfgSnap.HwSpatialMode, "off", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1867,6 +1848,30 @@ public static class Program
                 string spFp = nextSpatial.Fingerprint();
                 bool spatialChanged = spFp != lastSpatialFp;
                 if (spatialChanged) lastSpatialFp = spFp;
+                bool curSpatialRingReady = spatialCtrl?.IsRingReady == true;
+                bool spatialRingChanged = curSpatialRingReady != lastSpatialRingReady;
+                if (spatialRingChanged) lastSpatialRingReady = curSpatialRingReady;
+
+                // Push live HDR update BEFORE TvDspGuard.Update() when already patched so SW DSP / HW spatial switches in <2 ms
+                // instead of waiting ~500 ms for synchronous TV D-Bus AVOC calls!
+                bool hdrUpdatedEarly = false;
+                if (cfgEnabled && curMusePid > 1 && curMusePid == trackedPid &&
+                    (trackedStart <= 0 || curMuseStart <= 0 || curMuseStart == trackedStart) &&
+                    (cfgChanged || outChanged || spatialRingChanged))
+                {
+                    bool mmpcmReadySnap;
+                    DeviceCapabilities? capsSnap;
+                    lock (stateLock) { mmpcmReadySnap = mmpcmPatched; capsSnap = deviceCaps; }
+                    if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap, capsSnap, curSwChAddr > 0 ? curSwChAddr : (uint?)null, curMuseStart, spatialRingReady: curSpatialRingReady))
+                    {
+                        hdrUpdatedEarly = true;
+                        lock (stateLock)
+                        {
+                            lastMsg = $"hdr-live-updated (output={outSnap.Summary()}, mode={cfgSnap.SoundMode}, dsp={plan.Reason}, outMode={plan.OutputMode}, spatial={cfgSnap.HwSpatialMode}:{(curSpatialRingReady ? "ready" : "off")})";
+                            Console.WriteLine($"[audio-bridge] {lastMsg}");
+                        }
+                    }
+                }
 
                 // Update context-aware TV DSP Guard + RAM-only 7-band EQ + 3D Interlock strictly OUTSIDE stateLock
                 bool alsaMonitorQuiet = alsaMonitor.IsActive && rawAlsaWake == AlsaWakeKind.None;
@@ -2050,7 +2055,7 @@ public static class Program
                     }
                     else
                     {
-                    var ar = MusePatcher.ApplyAll(curMusePid, cfgSnap, plan, out mmfBase, out hdrAddr, out syms, probedCaps, preParsedMaps: probedMaps);
+                    var ar = MusePatcher.ApplyAll(curMusePid, cfgSnap, plan, out mmfBase, out hdrAddr, out syms, probedCaps, preParsedMaps: probedMaps, spatialRingReady: curSpatialRingReady);
                     if (ar.Ok)
                     {
                         waitingMmfPid = 0;
@@ -2144,12 +2149,12 @@ public static class Program
                 else
                 {
                     bool wroteStatus = false;
-                    if (!hdrUpdatedEarly && (cfgChanged || outChanged))
+                    if (!hdrUpdatedEarly && (cfgChanged || outChanged || spatialRingChanged))
                     {
                         bool mmpcmReadySnap;
                         DeviceCapabilities? capsSnap;
                         lock (stateLock) { mmpcmReadySnap = mmpcmPatched; capsSnap = deviceCaps; }
-                        if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap, capsSnap, curSwChAddr > 0 ? curSwChAddr : (uint?)null, curMuseStart, spatialRingReady: spatialCtrl?.IsRingReady == true))
+                        if (MusePatcher.UpdateLiveHdr(trackedPid, mmfBase, hdrAddr, syms, cfgSnap, plan, mmpcmReadySnap, capsSnap, curSwChAddr > 0 ? curSwChAddr : (uint?)null, curMuseStart, spatialRingReady: curSpatialRingReady))
                         {
                             lock (stateLock)
                             {

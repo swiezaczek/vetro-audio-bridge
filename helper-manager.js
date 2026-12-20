@@ -131,14 +131,14 @@ function shellQuote(s) {
 // NEVER calls Reset7bandEqualizer (hardcodes save_type=1 -> flash write to .avoc.db!).
 // [H3]/[N7]: Runs amixer -c 0 controls ONCE into PID-scoped /tmp/vab.$$ (eliminates 2x redundant controls scans) and compacts shell syntax for >170 B headroom under 1,997 B CI limit.
 function buildRestoreTvDspSnippet() {
-    return 'set -- x $(vconftool get file/private/sound/feature/SpeakerSelection 2>/dev/null);case $5 in 0) ' +
-        'p=/tmp/vab.$$;m(){ amixer -c 0 $*;};m controls>$p;' +
+    return 'set -- x $(vconftool get file/private/sound/feature/SpeakerSelection);case $5 in 0) ' +
+        'p=/tmp/v.$$;m(){ amixer -c 0 $*;};m controls>$p;' +
         'c(){ s=$(grep -m1 $1 $p);case $s in n*) m $2 ${s%%,*} $3;;esac;};' +
         'c dnse.3d.sound.enable.$ cset off;' +
         'a=org.tizen.tv.avoc;f(){ busctl --timeout=1 call $a /org/tizen/tv/avoc $a.AvOutputControl $*;};' +
         'g(){ set -- x $(f $*);[ x$4 = x0 ]&&echo $3;};' +
         't=0;h(){ d=$(g Get$1 u 1);l=$(g Get$1 u 0);};' +
-        'h SoundMode;case x$d in x$l);;x[0-9]|x[0-9][0-9]) f SetSoundMode uu $d 0;t=1;sleep 0.35 2>/dev/null||sleep 1;;esac;' +
+        'h SoundMode;case x$d in x$l);;x[0-9]|x[0-9][0-9]) f SetSoundMode uu $d 0;t=1;sleep 0.35||sleep 1;;esac;' +
         'h AutoVolume;case $t$d in 0$l);;?[012]) f SetAutoVolume uu $d 0;;esac;' +
         'i=$(g GetAiAudioSceneBased);set -- x $(c dnse.scene.info.$ cget|grep :.values=);' +
         'case $i$t:$3 in 01:*|11:*|10:*=0*|10:|00:*=[1-9]*) f SetAiAudioSceneBased ii $i 0;;esac;' +
@@ -510,7 +510,7 @@ function createHelperManager(opts) {
             // Unmounts pp-whitelist RAM bind-mount and runs --restore-only (with shell AVOC DB fallback) ONLY if the watcher did not exit cleanly via clean-stopped sentinel.
             var stopPostCmd = '/bin/sh -c "' + ppWhitelist.buildExecStopPostSnippet(startOpts.ppWhitelistPath) +
                 ';[ -f /tmp/vab.ok ]||{ d=' + DLL_PATH + ';[ -f $d ]&&' + DOTNET_BIN +
-                ' $d --restore-only||{ ' + buildRestoreTvDspSnippet() + ';rmmod vab_edid;};};true"';
+                ' $d --restore-only||{ ' + buildRestoreTvDspSnippet() + ';rm -f /dev/shm/vab_*;rmmod vab_edid vab_spatial;};};true"';
             var args = [
                 'systemd-run',
                 '--unit=' + UNIT_NAME,
@@ -573,7 +573,7 @@ function createHelperManager(opts) {
 
     function restoreNow() {
         return ensureExec().then(function () {
-            var cmd = 'if [ -f ' + DLL_PATH + ' ]; then DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --restore-only; else ' + buildRestoreTvDspSnippet() + '; rmmod vab_edid >/dev/null 2>&1 || true; echo \'{"ok":true,"message":"helper-not-staged"}\'; fi';
+            var cmd = 'if [ -f ' + DLL_PATH + ' ]; then DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --restore-only; else ' + buildRestoreTvDspSnippet() + '; rm -f /dev/shm/vab_es_ring; rmmod vab_edid vab_spatial >/dev/null 2>&1 || true; echo \'{"ok":true,"message":"helper-not-staged"}\'; fi';
             return execFn(cmd, 10000).then(function (r) {
                 return parseJsonLine(r && r.stdout) || { ok: false, raw: String((r && r.stdout) || '') };
             });

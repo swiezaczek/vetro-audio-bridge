@@ -62,6 +62,8 @@ public readonly record struct VabKernelStatus(
     public bool V14Active => Mode == 2u || Mode == 3u;
     public bool Tx4Active => (StateFlags & 0x02u) != 0;
     public bool V3CaApplied => (StateFlags & 0x08u) != 0;
+    public bool EarcReady => (StateFlags & 0x1000u) != 0;
+    public uint EarcState => (StateFlags >> 16) & 0xFu;
     public uint LoopbackMatchedBytes => LastRc;
     public uint V2bMidMainNonZeroWords => Mode == 1u ? (Tx4Rp & 0xFFFFu) : 0u;
     public uint V2bPriMainNonZeroWords => Mode == 1u ? ((Tx4Rp >> 16) & 0xFFFFu) : 0u;
@@ -366,17 +368,22 @@ public sealed class SpatialEsShmRing : IDisposable
 
     public void InitHeader(ulong initialHeartbeatNs)
     {
-        WriteU32(0x00, VabProtocol.VSP1_MAGIC);
-        WriteU32(0x04, 1u);
-        WriteU32(0x08, VabProtocol.SHM_RING_CAP);
+        WriteU32(0x00, VabProtocol.VSP1_MAGIC);   // "VSP1" LE (0x31505356)
+        WriteU32(0x04, 1u);                       // version
+        WriteU32(0x08, VabProtocol.SHM_RING_CAP); // 262144
         WriteU32(0x0c, VabProtocol.SHM_RING_MASK);
-        WriteU32(0x10, 0u); // wp
-        WriteU32(0x14, 0u); // rp
+        WriteU32(0x10, 0u); // activeCodec (written by CodeSpatialAttach)
+        WriteU32(0x14, 0u); // attachCount (incremented by CodeSpatialAttach)
         WriteU32(0x18, 1u); // flags: enabled
-        WriteU32(0x1c, 0u); // codec
+        WriteU32(0x1c, 0u); // flushSeq (written by CodeSpatialTap)
         WriteU64(0x20, initialHeartbeatNs);
-        WriteU32(0x28, 0u);
+        WriteU32(0x28, 0u); // wp (producer write pointer, CodeSpatialTap +0x28)
         WriteU32(0x2c, 0u);
+        WriteU32(0x40, 0u); // rp (consumer read pointer, CodeSpatialTap +0x40)
+        WriteU32(0x50, 0u); // dropCount (CodeSpatialTap +0x50)
+        WriteU32(0x58, 0u); // delaySeq
+        SetDelayMs(0);      // tsOffsetStr @ +0x60..+0x6f ("0\0")
+        WriteU32(0x70, 0u); // readyState (0=not ready, 2=ready for CodeSpatialAttach)
     }
 
     public void UpdateHeartbeat(ulong monotonicNs, bool enabled = true)
@@ -385,40 +392,70 @@ public sealed class SpatialEsShmRing : IDisposable
         WriteU64(0x20, monotonicNs);
     }
 
-    public uint ReadWp() => ReadU32(0x10);
-    public uint ReadRp() => ReadU32(0x14);
-    public void WriteRp(uint rp) => WriteU32(0x14, rp);
-    public uint ReadActiveCodec() => ReadU32(0x28);
+    public void SetReady(bool ready) => WriteU32(0x70, ready ? 2u : 0u);
+    public uint ReadReadyState() => ReadU32(0x70);
 
-    /// <summary>Producer helper (for unit tests mimicking CodeSpatialTap).</summary>
+    public void SetDelayMs(int delayMs)
+    {
+        long delayNs = (long)Math.Clamp(delayMs, -150, 150) * 1_000_000L;
+        string s = delayNs.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        Span<byte> buf = stackalloc byte[16];
+        buf.Clear();
+        int n = Math.Min(s.Length, 15);
+        for (int i = 0; i < n; i++) buf[i] = (byte)s[i];
+        WriteBytes(0x60, buf);
+        WriteU32(0x58, unchecked(ReadU32(0x58) + 1u));
+    }
+
+    public string ReadTsOffsetString()
+    {
+        Span<byte> buf = stackalloc byte[16];
+        ReadBytes(0x60, buf);
+        int len = buf.IndexOf((byte)0);
+        if (len < 0) len = 16;
+        return System.Text.Encoding.ASCII.GetString(buf.Slice(0, len));
+    }
+
+    public uint ReadWp() => ReadU32(0x28);
+    public uint ReadRp() => ReadU32(0x40);
+    public void WriteRp(uint rp) => WriteU32(0x40, rp);
+    public uint ReadActiveCodec() => ReadU32(0x10);
+    public uint ReadAttachCount() => ReadU32(0x14);
+    public uint ReadDropCount() => ReadU32(0x50);
+
+    public static uint AlignUp8(int bytes) => (uint)((bytes + 7) & ~7);
+
+    /// <summary>Producer helper (for unit tests mimicking CodeSpatialTap byte-for-byte).</summary>
     public bool TryPushPacket(ReadOnlySpan<byte> payload, ulong ptsNs = 0, uint flags = 0, uint seq = 0)
     {
-        uint total = (uint)(VabProtocol.ESPK_HDR_SIZE + payload.Length);
-        uint wp = ReadU32(0x10);
-        uint rp = ReadU32(0x14);
+        uint recBytes = AlignUp8(VabProtocol.ESPK_HDR_SIZE + payload.Length);
+        uint wp = ReadU32(0x28);
+        uint rp = ReadU32(0x40);
         uint used = unchecked(wp - rp);
-        if (used + total > VabProtocol.SHM_RING_CAP) return false;
+        if (used + recBytes > VabProtocol.SHM_RING_CAP) return false;
 
         Span<byte> hdr = stackalloc byte[VabProtocol.ESPK_HDR_SIZE];
         BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(0x00, 4), VabProtocol.ESPK_MAGIC);
         BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(0x04, 4), (uint)payload.Length);
         BinaryPrimitives.WriteUInt64LittleEndian(hdr.Slice(0x08, 8), ptsNs);
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(0x10, 4), flags);
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(0x14, 4), seq);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(0x10, 4), seq);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(0x14, 4), flags);
 
         WriteRingWrapped(wp, hdr);
         if (payload.Length > 0)
             WriteRingWrapped(unchecked(wp + (uint)VabProtocol.ESPK_HDR_SIZE), payload);
-        WriteU32(0x10, unchecked(wp + total));
+        Thread.MemoryBarrier();
+        WriteU32(0x28, unchecked(wp + recBytes));
         return true;
     }
 
-    /// <summary>Consumer helper: drains next ESPK packet into caller-provided buffer (0 heap alloc).</summary>
+    /// <summary>Consumer helper: drains next ESPK packet into caller-provided buffer (0 heap alloc, matches CodeSpatialTap).</summary>
     public bool TryPopPacket(Span<byte> payloadBuf, out int payloadLen, out ulong ptsNs, out uint flags, out uint seq)
     {
         payloadLen = 0; ptsNs = 0; flags = 0; seq = 0;
-        uint rp = ReadU32(0x14);
-        uint wp = ReadU32(0x10);
+        uint rp = ReadU32(0x40);
+        uint wp = ReadU32(0x28);
+        Thread.MemoryBarrier();
         uint avail = unchecked(wp - rp);
         if (avail < VabProtocol.ESPK_HDR_SIZE) return false;
 
@@ -428,16 +465,17 @@ public sealed class SpatialEsShmRing : IDisposable
         if (magic != VabProtocol.ESPK_MAGIC)
         {
             // Desync recovery: catch rp up to wp
-            WriteU32(0x14, wp);
+            WriteU32(0x40, wp);
             return false;
         }
         uint sz = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(0x04, 4));
-        if (sz > VabProtocol.SHM_RING_CAP - VabProtocol.ESPK_HDR_SIZE || avail < VabProtocol.ESPK_HDR_SIZE + sz)
+        uint recBytes = AlignUp8(VabProtocol.ESPK_HDR_SIZE + (int)sz);
+        if (sz > VabProtocol.SHM_RING_CAP - VabProtocol.ESPK_HDR_SIZE || avail < recBytes)
             return false;
 
         ptsNs = BinaryPrimitives.ReadUInt64LittleEndian(hdr.Slice(0x08, 8));
-        flags = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(0x10, 4));
-        seq = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(0x14, 4));
+        seq = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(0x10, 4));
+        flags = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(0x14, 4));
 
         if (sz > 0)
         {
@@ -445,7 +483,7 @@ public sealed class SpatialEsShmRing : IDisposable
             ReadRingWrapped(unchecked(rp + (uint)VabProtocol.ESPK_HDR_SIZE), payloadBuf.Slice(0, copyLen));
             payloadLen = copyLen;
         }
-        WriteU32(0x14, unchecked(rp + (uint)VabProtocol.ESPK_HDR_SIZE + sz));
+        WriteU32(0x40, unchecked(rp + recBytes));
         return true;
     }
 
@@ -516,6 +554,7 @@ public sealed class SpatialEsShmRing : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        try { WriteU32(0x70, 0u); } catch { } // triggers GST_PAD_PROBE_REMOVE in CodeSpatialTap!
         try { WriteU32(0x18, 0u); } catch { }
         try { _view?.Dispose(); } catch { }
         try { _mmf?.Dispose(); } catch { }
@@ -555,6 +594,11 @@ public sealed class SpatialBridgeController : IDisposable
     private string _state = "disabled";
     private string _failClosedReason = "";
     private bool _streamStarted;
+    private bool _paused;
+    private ulong _lastDataPacketNs;
+    private int _lastDelayWritten = int.MinValue;
+    private bool _earcReady;
+    private uint _earcState;
     private bool _atmosPresent;
     private uint _framesSent;
     private uint _underruns;
@@ -566,6 +610,10 @@ public sealed class SpatialBridgeController : IDisposable
 
     private Thread? _pumpThread;
     private volatile bool _pumpStop;
+
+    private static bool IsV14Mode(string mode) =>
+        string.Equals(mode, "v14-hbr", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(mode, "v14-pcm512", StringComparison.OrdinalIgnoreCase);
 
     public SpatialBridgeController() : this(new LinuxSpatialSysOps()) { }
     internal SpatialBridgeController(ISpatialSysOps sys, SpatialEsShmRing? injectedRing = null)
@@ -581,8 +629,21 @@ public sealed class SpatialBridgeController : IDisposable
 
     public bool IsRingReady
     {
-        get { lock (_lock) { return _ring != null && _debugfsFd >= 0 && string.IsNullOrEmpty(_failClosedReason); } }
+        get
+        {
+            lock (_lock)
+            {
+                if (_ring == null || _debugfsFd < 0 || !string.IsNullOrEmpty(_failClosedReason))
+                    return false;
+                if (IsV14Mode(_activeMode) && !_earcReady)
+                    return false;
+                return _ring.ReadReadyState() >= 2u;
+            }
+        }
     }
+
+    public uint EarcState { get { lock (_lock) { return _earcState; } } }
+    public bool IsPaused { get { lock (_lock) { return _paused; } } }
 
     public SpatialBridgeSnapshot GetSnapshot()
     {
@@ -685,6 +746,7 @@ public sealed class SpatialBridgeController : IDisposable
                 {
                     _ring = SpatialEsShmRing.CreateOrOpenFile(VabProtocol.SHM_RING_PATH);
                     _ring.UpdateHeartbeat(_sys.MonotonicNs(), enabled: true);
+                    _lastDelayWritten = int.MinValue;
                 }
                 catch (Exception ex)
                 {
@@ -696,6 +758,12 @@ public sealed class SpatialBridgeController : IDisposable
                 _ring.UpdateHeartbeat(_sys.MonotonicNs(), enabled: true);
             }
 
+            if (_lastDelayWritten != _delayMs)
+            {
+                _ring.SetDelayMs(_delayMs);
+                _lastDelayWritten = _delayMs;
+            }
+
             if (_pumpThread == null && !_ring.IsInMemory)
             {
                 _pumpStop = false;
@@ -703,8 +771,25 @@ public sealed class SpatialBridgeController : IDisposable
                 _pumpThread.Start();
             }
 
-            // Poll kernel status when idle/active
+            // Poll live kernel status (incl. live earc_state from sdp_hdmi hrx)
             PollKernelStatusLocked();
+
+            // Fail-closed eARC gate for V14 modes: require live kernel earc_state == 7 (and output.EarcOn if probed).
+            // When eARC is absent, fall back seamlessly to Layer 0A (ring readyState = 0 -> IsRingReady = false -> 0 audio loss).
+            if (IsV14Mode(wantMode))
+            {
+                bool outputBlocksEarc = output != null && output.Ok && !output.EarcOn;
+                if (!_earcReady || outputBlocksEarc)
+                {
+                    if (_streamStarted) StopStreamLocked("no-earc");
+                    _ring.SetReady(false);
+                    _failClosedReason = $"earc-not-connected(state={_earcState})";
+                    _state = "fallback-no-earc";
+                    return GetSnapshot();
+                }
+            }
+
+            _ring.SetReady(true);
             if (!_streamStarted)
                 _state = "ready";
 
@@ -742,17 +827,47 @@ public sealed class SpatialBridgeController : IDisposable
                         SendSimpleCmdLocked(VabProtocol.OP_PAUSE_RESUME, arg0: 1u, arg1: 1u); // pause + flush VR 0x243c = 0x2438
                         SendSimpleCmdLocked(VabProtocol.OP_PAUSE_RESUME, arg0: 0u, arg1: 0u); // resume DEC0
                     }
+                    _paused = false;
                     continue;
                 }
                 if (len <= 0) continue;
 
-                ProcessEsPacketLocked(cfg, _pktBuf.AsSpan(0, len));
+                _lastDataPacketNs = _sys.MonotonicNs();
+                if (_paused && _streamStarted && string.Equals(_activeMode, "v2b-atmos", StringComparison.OrdinalIgnoreCase))
+                {
+                    SendSimpleCmdLocked(VabProtocol.OP_PAUSE_RESUME, arg0: 0u, arg1: 0u);
+                    _paused = false;
+                    _state = "active-v2b";
+                }
+
+                uint codecHint = (flags >> 8) & 0xFFu;
+                ProcessEsPacketLocked(cfg, _pktBuf.AsSpan(0, len), codecHint);
             }
         }
         return processed;
     }
 
-    private void ProcessEsPacketLocked(DspConfig cfg, ReadOnlySpan<byte> packet)
+    /// <summary>Auto-pauses V2b DEC0 if fakesink stops emitting buffers (e.g. GStreamer PAUSED) for >= idleThresholdMs.</summary>
+    internal void CheckIdlePause(ulong idleThresholdNs = 180_000_000UL)
+    {
+        lock (_lock)
+        {
+            if (!_streamStarted || _paused || _debugfsFd < 0) return;
+            if (!string.Equals(_activeMode, "v2b-atmos", StringComparison.OrdinalIgnoreCase)) return;
+            if (_lastDataPacketNs == 0) return;
+            ulong now = _sys.MonotonicNs();
+            if (now >= _lastDataPacketNs && (now - _lastDataPacketNs) >= idleThresholdNs)
+            {
+                if (SendSimpleCmdLocked(VabProtocol.OP_PAUSE_RESUME, arg0: 1u, arg1: 0u))
+                {
+                    _paused = true;
+                    _state = "paused-v2b";
+                }
+            }
+        }
+    }
+
+    private void ProcessEsPacketLocked(DspConfig cfg, ReadOnlySpan<byte> packet, uint codecHint = 0u)
     {
         if (string.Equals(_activeMode, "v2b-atmos", StringComparison.OrdinalIgnoreCase))
         {
@@ -792,8 +907,14 @@ public sealed class SpatialBridgeController : IDisposable
         }
         else if (string.Equals(_activeMode, "v14-hbr", StringComparison.OrdinalIgnoreCase))
         {
-            bool isDts = Iec61937Packer.TryParseDtsHdFrame(packet, out _, out _, out _) ||
+            bool isDts = codecHint == 2u ||
+                         Iec61937Packer.TryParseDtsHdFrame(packet, out _, out _, out _) ||
                          (packet.Length >= 4 && packet[0] == 0x7F && packet[1] == 0xFE);
+            string wantCodec = isDts ? "dtshd-hbr" : "truehd-hbr";
+            if (_streamStarted && !string.Equals(_activeCodec, wantCodec, StringComparison.Ordinal))
+            {
+                StopStreamLocked("codec-switch");
+            }
 
             if (!_streamStarted)
             {
@@ -805,7 +926,7 @@ public sealed class SpatialBridgeController : IDisposable
                     return;
                 }
                 _streamStarted = true;
-                _activeCodec = isDts ? "dtshd-hbr" : "truehd-hbr";
+                _activeCodec = wantCodec;
                 _state = "active-v14-hbr";
                 _packer.Reset();
             }
@@ -907,6 +1028,8 @@ public sealed class SpatialBridgeController : IDisposable
                 _dec0CodecId = st.Dec0Codec;
                 _vr2438Rp = st.Vr2438Rp;
                 _vr243cWp = st.Vr243cWp;
+                _earcReady = st.EarcReady;
+                _earcState = st.EarcState;
             }
         }
     }
@@ -962,6 +1085,7 @@ public sealed class SpatialBridgeController : IDisposable
             SendSimpleCmdLocked(VabProtocol.OP_STOP);
         }
         _streamStarted = false;
+        _paused = false;
         _atmosPresent = false;
         _activeCodec = "none";
         _packer.Reset();
@@ -1034,7 +1158,10 @@ public sealed class SpatialBridgeController : IDisposable
                 dummyCfg.HwSpatialMode = _activeMode;
                 int n = DrainRingOnce(dummyCfg);
                 if (n == 0)
+                {
+                    CheckIdlePause();
                     _sys.SleepMs(10); // < 20 ms heartbeat cadence!
+                }
             }
             catch
             {
