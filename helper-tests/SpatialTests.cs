@@ -97,8 +97,10 @@ public static partial class TestRunner
         }
         public int? GetPmState() => PmState;
         public int? GetSourceType() => SourceType;
+        public List<bool> MuteWrites { get; } = new();
         public ulong MonotonicNs() { _monoNs += 10_000_000UL; return _monoNs; }
         public void SleepMs(int ms) { }
+        public bool SetMainOutMute(bool muted) { MuteWrites.Add(muted); return true; }
     }
 
     internal static AlsaDiscoveryPlan CreateSyntheticAlsaPlan() => new()
@@ -613,6 +615,11 @@ public static partial class TestRunner
             var snapNonArm = ctrl.Update(cfg);
             Assert(snapNonArm.State == "fail-closed" && snapNonArm.FailClosedReason == "non-armv7-linux",
                 "Non-ARMv7 must fail closed");
+
+            // Verify V2b main out mute lifecycle: unmute on start (false), mute on pause/stop (true),
+            // and never re-mute when releasing for nativeSinkActive (Layer 0A / E-AC-3 fallback)
+            Assert(sys.MuteWrites.Count >= 2 && sys.MuteWrites[0] == false && sys.MuteWrites.Contains(true),
+                $"V2b must unmute on start and restore mute on pause/stop (writes={string.Join(",", sys.MuteWrites)})");
         }
 
         // E. TvDspGuard HW MS12 Atmos V2b cooperation

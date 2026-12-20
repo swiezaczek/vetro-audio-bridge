@@ -149,6 +149,7 @@ internal interface ISpatialSysOps
     int? GetSourceType();
     ulong MonotonicNs();
     void SleepMs(int ms);
+    bool SetMainOutMute(bool muted);
 }
 
 internal sealed unsafe class LinuxSpatialSysOps : ISpatialSysOps
@@ -309,6 +310,20 @@ internal sealed unsafe class LinuxSpatialSysOps : ISpatialSysOps
     }
 
     public void SleepMs(int ms) => Thread.Sleep(ms);
+
+    public bool SetMainOutMute(bool muted)
+    {
+        if (!Compat.IsLinux()) return false;
+        try
+        {
+            var res = OutputDetector.RunProcessResult(
+                "/usr/bin/amixer",
+                new[] { "-c", "0", "cset", "name=main out mute", muted ? "on" : "off" },
+                1500);
+            return res.Ok;
+        }
+        catch { return false; }
+    }
 
     public static void ApplySmackStar(string path)
     {
@@ -595,6 +610,7 @@ public sealed class SpatialBridgeController : IDisposable
     private string _failClosedReason = "";
     private bool _streamStarted;
     private bool _paused;
+    private bool _unmutedByV2b;
     private bool _autoFallback = true;
     private ulong _lastDataPacketNs;
     private uint _lastAttachCount;
@@ -801,7 +817,7 @@ public sealed class SpatialBridgeController : IDisposable
             // immediately release any held V2b/V14 DEC0/TX4 state so native playback never sees EBUSY!
             if (nativeSinkActive && _streamStarted)
             {
-                StopStreamLocked("native-sink-active");
+                StopStreamLocked("native-sink-active", restoreMute: false);
             }
 
             _ring.SetReady(true);
@@ -864,6 +880,7 @@ public sealed class SpatialBridgeController : IDisposable
                 if (_paused && _streamStarted && string.Equals(_activeMode, "v2b-atmos", StringComparison.OrdinalIgnoreCase))
                 {
                     SendSimpleCmdLocked(VabProtocol.OP_PAUSE_RESUME, arg0: 0u, arg1: 0u);
+                    if (_sys.SetMainOutMute(false)) _unmutedByV2b = true;
                     _paused = false;
                     _state = "active-v2b";
                 }
@@ -903,6 +920,7 @@ public sealed class SpatialBridgeController : IDisposable
             {
                 if (SendSimpleCmdLocked(VabProtocol.OP_PAUSE_RESUME, arg0: 1u, arg1: 0u))
                 {
+                    if (_unmutedByV2b) { _sys.SetMainOutMute(true); _unmutedByV2b = false; }
                     _paused = true;
                     _state = "paused-v2b";
                 }
@@ -940,6 +958,9 @@ public sealed class SpatialBridgeController : IDisposable
                 _activeCodec = "truehd-atmos";
                 _state = "active-v2b";
                 _packer.Reset();
+                // fakesink bypasses mmaudiosink, so alsa_avoc selects MULTIMEDIA DEC0 while leaving main out mute=ON;
+                // unmute explicitly on V2b start and restore on pause/stop/teardown (never touching mute on native fallback).
+                if (_sys.SetMainOutMute(false)) _unmutedByV2b = true;
             }
 
             // Pack TrueHD AU into 61,440 B BE16 MAT 2.0 frame(s) and push via OP_PUSH_MAT
@@ -1128,8 +1149,17 @@ public sealed class SpatialBridgeController : IDisposable
         return true;
     }
 
-    private void StopStreamLocked(string reason)
+    private void StopStreamLocked(string reason, bool restoreMute = true)
     {
+        if (restoreMute && _unmutedByV2b)
+        {
+            _sys.SetMainOutMute(true);
+            _unmutedByV2b = false;
+        }
+        else if (!restoreMute)
+        {
+            _unmutedByV2b = false;
+        }
         if (_streamStarted && _debugfsFd >= 0)
         {
             SendSimpleCmdLocked(VabProtocol.OP_STOP);
