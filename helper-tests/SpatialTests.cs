@@ -266,33 +266,42 @@ public static partial class TestRunner
 
         // B. Trampoline Spatial Cave (libgstreamer-1.0.so.0 single-page cave) & HDR spatial fields + 0-regression proof
         {
-            Assert(Trampoline.SPATIAL_CAVE_LEN == 960 && Trampoline.OFF_GST_SPATIAL_CAVE + (uint)Trampoline.SPATIAL_CAVE_LEN <= Trampoline.OFF_GST_SPATIAL_CAVE_END,
+            Assert(Trampoline.SPATIAL_CAVE_LEN == 1100 && Trampoline.OFF_GST_SPATIAL_CAVE + (uint)Trampoline.SPATIAL_CAVE_LEN <= Trampoline.OFF_GST_SPATIAL_CAVE_END,
                 "Spatial cave geometry inside libgstreamer-1.0.so.0 r-xp tail");
             Assert((Trampoline.OFF_GST_SPATIAL_CAVE >> 12) == ((Trampoline.OFF_GST_SPATIAL_CAVE + (uint)Trampoline.SPATIAL_CAVE_LEN - 1) >> 12),
                 "Spatial cave must sit in a single 4 KiB page");
 
             var spSyms = new Trampoline.SpatialCaveSymbols(
-                0x71010001u, 0x71020001u, 0x71030001u, 0x72010001u, 0x72020001u, 0x72030001u, 0x71040001u);
+                0x71010001u, 0x71020001u, 0x71030001u, 0x72010001u, 0x72020001u, 0x72030001u, 0x71040001u, 0x72040001u, 0x71050001u);
             byte[] cave = Trampoline.BuildSpatialCave(spSyms);
             Assert(cave.Length == Trampoline.SPATIAL_CAVE_LEN, "BuildSpatialCave length");
             Assert(BinaryPrimitives.ReadUInt32LittleEndian(cave.AsSpan((int)Trampoline.SPATIAL_TABLE_REL, 4)) == 0x71010001u,
                 "BuildSpatialCave FnFactoryMake");
             Assert(BinaryPrimitives.ReadUInt32LittleEndian(cave.AsSpan((int)Trampoline.SPATIAL_TABLE_REL + 0x18, 4)) == 0x71040001u,
                 "BuildSpatialCave FnStructGetName");
-            Assert(System.Text.Encoding.ASCII.GetString(cave, (int)Trampoline.SPATIAL_TABLE_REL + 0x1c, 20) == "/dev/shm/vab_es_ring",
+            Assert(BinaryPrimitives.ReadUInt32LittleEndian(cave.AsSpan((int)Trampoline.SPATIAL_TABLE_REL + 0x1c, 4)) == 0x72040001u,
+                "BuildSpatialCave FnMunmap");
+            Assert(BinaryPrimitives.ReadUInt32LittleEndian(cave.AsSpan((int)Trampoline.SPATIAL_TABLE_REL + 0x20, 4)) == 0x71050001u,
+                "BuildSpatialCave FnSetArg");
+            Assert(System.Text.Encoding.ASCII.GetString(cave, (int)Trampoline.SPATIAL_TABLE_REL + 0x24, 20) == "/dev/shm/vab_es_ring",
                 "BuildSpatialCave shm path");
-            Assert(System.Text.Encoding.ASCII.GetString(cave, (int)Trampoline.SPATIAL_TABLE_REL + 0x31, 8) == "fakesink",
+            Assert(System.Text.Encoding.ASCII.GetString(cave, (int)Trampoline.SPATIAL_TABLE_REL + 0x39, 8) == "fakesink",
                 "BuildSpatialCave fakesink string");
-            Assert(System.Text.Encoding.ASCII.GetString(cave, (int)Trampoline.SPATIAL_TABLE_REL + 0x58, 9) == "ts-offset",
+            Assert(System.Text.Encoding.ASCII.GetString(cave, (int)Trampoline.SPATIAL_TABLE_REL + 0x60, 9) == "ts-offset",
                 "BuildSpatialCave ts-offset string");
+            Assert(System.Text.Encoding.ASCII.GetString(cave, (int)Trampoline.SPATIAL_TABLE_REL + 0x6f, 8) == "channels",
+                "BuildSpatialCave channels string");
 
-            // Verify live-teardown retired spatial tap stub recognizer (SKILL.md Section 5)
+            // Verify live-teardown 4B retired spatial tap stub recognizer (02207047 = movs r0, #2; bx lr; 0 memory derefs!)
+            Assert(Trampoline.CodeSpatialTapRetiredStub.Length == 4 &&
+                   Trampoline.CodeSpatialTapRetiredStub.SequenceEqual(Compat.FromHexString("02207047")),
+                "CodeSpatialTapRetiredStub must be 4B movs r0,#2; bx lr");
             byte[] retiredSpatial = new byte[Trampoline.SPATIAL_CAVE_LEN];
             Assert(!MusePatcher.IsRetiredSpatialCave(retiredSpatial), "All-zero spatial cave is stock, not retired");
-            Buffer.BlockCopy(Trampoline.CodeProbeRetiredStub, 0, retiredSpatial, (int)Trampoline.SPATIAL_TAP_REL, Trampoline.CodeProbeRetiredStub.Length);
-            Assert(MusePatcher.IsRetiredSpatialCave(retiredSpatial), "Retired 18B CodeSpatialTap stub must be recognized");
+            Buffer.BlockCopy(Trampoline.CodeSpatialTapRetiredStub, 0, retiredSpatial, (int)Trampoline.SPATIAL_TAP_REL, Trampoline.CodeSpatialTapRetiredStub.Length);
+            Assert(MusePatcher.IsRetiredSpatialCave(retiredSpatial), "Retired 4B CodeSpatialTap stub must be recognized");
             retiredSpatial[0] = 0xAA;
-            Assert(!MusePatcher.IsRetiredSpatialCave(retiredSpatial), "Stray byte outside 18B retired spatial tap window must be rejected");
+            Assert(!MusePatcher.IsRetiredSpatialCave(retiredSpatial), "Stray byte outside 4B retired spatial tap window must be rejected");
 
             var cfgOff = new DspConfig();
             Assert(cfgOff.HwSpatialMode == "off" && cfgOff.HwSpatialAutoFallback && cfgOff.HwAudioDelayMs == 0,
@@ -456,6 +465,8 @@ public static partial class TestRunner
                 "SpatialBridgeController off must do zero work");
 
             // Controller V2b -> discovers, loads vab_spatial.ko, sets readyState=2 & ts-offset, packs 24 TrueHD 48 kHz AUs -> OP_START_V2B + OP_PUSH_MAT
+            // Also verify Tizen SmartTV default SourceType = -1 is NOT misclassified as HDMI-IN!
+            sys.SourceType = -1;
             cfg.HwSpatialMode = "v2b-atmos";
             cfg.HwAudioDelayMs = -40;
             var snapReady = ctrl.Update(cfg);
@@ -487,6 +498,30 @@ public static partial class TestRunner
                    sys.Commands[0].Arg0 == 0u && sys.Commands[0].Arg1 == 0u && ctrl.GetSnapshot().State == "active-v2b",
                 "Next packet after idle pause must auto-resume OP_PAUSE_RESUME(0, 0)");
 
+            // Extended idle (>= 1000 ms, e.g. movie Stop/Back) -> OP_STOP releases DEC0 cleanly, and next buffer seamlessly restarts OP_START_V2B!
+            sys.Commands.Clear();
+            sys.AdvanceMonoNs(1_100_000_000UL);
+            ctrl.CheckIdlePause();
+            Assert(!ctrl.IsV2bActive && ctrl.GetSnapshot().State == "ready" &&
+                   sys.Commands.Any(c => c.Op == VabProtocol.OP_STOP),
+                $"Extended idle must release DEC0 via OP_STOP and return to ready, got state={ctrl.GetSnapshot().State}");
+            sys.Commands.Clear();
+            ring.TryPushPacket(MakeTrueHdAu(512, 0, majorSync: true, rateBits: 0), 0, 0, 96);
+            ctrl.DrainRingOnce(cfg);
+            Assert(ctrl.IsV2bActive && sys.Commands.Any(c => c.Op == VabProtocol.OP_START_V2B),
+                "Next buffer after idle release must seamlessly restart OP_START_V2B");
+
+            // Native sink active (e.g. switch to E-AC-3 or DTS Layer 0A) -> immediately releases DEC0 via OP_STOP!
+            sys.Commands.Clear();
+            var snapNative = ctrl.Update(cfg, nativeSinkActive: true);
+            Assert(!ctrl.IsV2bActive && snapNative.State == "ready" && sys.Commands.Any(c => c.Op == VabProtocol.OP_STOP),
+                "nativeSinkActive=true must immediately release held V2b DEC0");
+            // Restart V2b briefly for subsequent seek/96kHz tests
+            sys.Commands.Clear();
+            ring.TryPushPacket(MakeTrueHdAu(512, 0, majorSync: true, rateBits: 0), 0, 0, 95);
+            ctrl.DrainRingOnce(cfg);
+            Assert(ctrl.IsV2bActive, "V2b restart before flush test");
+
             // Seek/flush in V2b mode must pause+flush (arg0=1, arg1=1) AND resume (arg0=0, arg1=0)
             sys.Commands.Clear();
             ring.TryPushPacket(ReadOnlySpan<byte>.Empty, 0, VabProtocol.ESPK_FLAG_FLUSH, 98);
@@ -496,19 +531,19 @@ public static partial class TestRunner
                    sys.Commands[1].Op == VabProtocol.OP_PAUSE_RESUME && sys.Commands[1].Arg0 == 0u && sys.Commands[1].Arg1 == 0u,
                 "V2b ESPK_FLAG_FLUSH must issue pause+flush then resume");
 
-            // TrueHD 96 kHz in V2b mode -> fail-closed fallback to mmpcmsink!
+            // TrueHD 96 kHz in V2b mode -> fail-closed fallback to mmpcmsink (and ring readyState=0)!
             ring.TryPushPacket(MakeTrueHdAu(512, 0, majorSync: true, rateBits: 1), 0, 0, 99);
             ctrl.DrainRingOnce(cfg);
             var snapFb = ctrl.GetSnapshot();
-            Assert(!ctrl.IsV2bActive && snapFb.State == "fallback" && snapFb.FailClosedReason.Contains("96000"),
+            Assert(!ctrl.IsV2bActive && !snapFb.RingReady && snapFb.State == "fallback" && snapFb.FailClosedReason.Contains("96000"),
                 $"TrueHD 96 kHz must fail closed in V2b, got {snapFb.State}/{snapFb.FailClosedReason}");
 
-            // V14-HBR fail-closed when earc_state != 7 -> fallback-no-earc & IsRingReady == false & readyState == 0!
+            // V14-HBR fail-closed when earc_state != 7 -> fallback-no-earc & IsRingReady == false & Snapshot.RingReady == false & readyState == 0!
             sys.Commands.Clear();
             sys.FakeEarcState = 0; // no eARC link
             cfg.HwSpatialMode = "v14-hbr";
             var snapNoEarc = ctrl.Update(cfg);
-            Assert(snapNoEarc.State == "fallback-no-earc" && !ctrl.IsRingReady && ring.ReadReadyState() == 0u &&
+            Assert(snapNoEarc.State == "fallback-no-earc" && !ctrl.IsRingReady && !snapNoEarc.RingReady && ring.ReadReadyState() == 0u &&
                    snapNoEarc.FailClosedReason.Contains("earc-not-connected"),
                 $"V14-HBR without earc_state==7 must fail closed to Layer 0A, got {snapNoEarc.State}/{snapNoEarc.FailClosedReason}");
 
@@ -544,22 +579,23 @@ public static partial class TestRunner
             sys.FakeEarcState = 7;
             sys.Commands.Clear();
             ctrl.Update(cfg);
-            ring.TryPushPacket(new byte[1024], 0, 0, 101);
+            ring.TryPushPacket(new byte[65520], 0, 0, 101); // 2730 * 24 B (> 61440 B -> must chunk into 61440 + 4080, 0 truncation!)
             ctrl.DrainRingOnce(cfg);
             Assert(sys.Commands.Any(c => c.Op == VabProtocol.OP_START_V14 && c.Arg0 == VabProtocol.V14_MODE_PS_MCH_PCM && c.Arg1 == 0x2Fu),
                 "V14-PCM512 must issue OP_START_V14(7, 0x2F)");
-            Assert(sys.Commands.Any(c => c.Op == VabProtocol.OP_PUSH_PCM && c.PayloadLen == 1024),
-                "V14-PCM512 must issue OP_PUSH_PCM");
+            var pcmPushes = sys.Commands.Where(c => c.Op == VabProtocol.OP_PUSH_PCM).ToList();
+            Assert(pcmPushes.Count == 2 && pcmPushes[0].PayloadLen == 61440 && pcmPushes[1].PayloadLen == 4080,
+                $"V14-PCM512 must emit 24B-aligned multi-chunk OP_PUSH_PCM (61440+4080), got count={pcmPushes.Count} lens={string.Join(",", pcmPushes.Select(x => x.PayloadLen))}");
 
-            // Safety interlock: HDMI-IN (SourceType=2) -> auto OP_STOP
+            // Safety interlock: HDMI-IN (SourceType=13 = HDMI 1) -> auto OP_STOP
             sys.Commands.Clear();
-            sys.SourceType = 2;
+            sys.SourceType = 13;
             var snapHdmi = ctrl.Update(cfg);
             Assert(snapHdmi.State == "paused-hdmi-in" && sys.Commands.Any(c => c.Op == VabProtocol.OP_STOP),
-                "HDMI-IN must auto-stop active HW spatial stream");
+                $"HDMI-IN (13) must auto-stop active HW spatial stream, got {snapHdmi.State}");
 
             // Safety interlock: Standby (PmState=4)
-            sys.SourceType = 0;
+            sys.SourceType = -1;
             sys.PmState = 4;
             var snapStby = ctrl.Update(cfg);
             Assert(snapStby.State == "standby", "Standby must pause HW spatial");

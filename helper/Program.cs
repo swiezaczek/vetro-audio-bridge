@@ -1843,7 +1843,7 @@ public static class Program
                 else
                 {
                     spatialCtrl ??= new SpatialBridgeController();
-                    nextSpatial = spatialCtrl.Update(cfgSnap, outSnap);
+                    nextSpatial = spatialCtrl.Update(cfgSnap, outSnap, nativeSinkActive: sinkSnap.MmpcmOpen || sinkSnap.HwComprOpen);
                 }
                 string spFp = nextSpatial.Fingerprint();
                 bool spatialChanged = spFp != lastSpatialFp;

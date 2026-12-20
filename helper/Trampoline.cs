@@ -287,50 +287,60 @@ public static class Trampoline
         "984701200DB0BDE8F08F");
 
     // Verified 1,796 B executable (PF_R|PF_X) zero-padding cave in libgstreamer-1.0.so.0 r-xp tail: 0x0e6020..0x0e6724
-    // (Single 4 KiB page 0x0e6000..0x0e6fff; always mapped in muse-server from process start, 836 B headroom!)
+    // (Single 4 KiB page 0x0e6000..0x0e6fff; always mapped in muse-server from process start, 696 B headroom!)
     public const uint OFF_GST_SPATIAL_CAVE     = 0x0e6020u;
     public const uint OFF_GST_SPATIAL_CAVE_END = 0x0e6724u;
     public const uint SPATIAL_ATTACH_REL       = 0x000u;
-    public const uint SPATIAL_TAP_REL          = 0x218u;
-    public const uint SPATIAL_TABLE_REL        = 0x358u;
-    public const int  SPATIAL_TABLE_LEN        = 0x068;  // 104 B (7 fn ptrs + 9 inline strings)
-    public const int  SPATIAL_CAVE_LEN         = (int)SPATIAL_TABLE_REL + SPATIAL_TABLE_LEN; // 960 B <= 1,796 B
+    public const uint SPATIAL_TAP_REL          = 0x260u;
+    public const uint SPATIAL_TABLE_REL        = 0x3d4u;
+    public const int  SPATIAL_TABLE_LEN        = 0x078;  // 120 B (9 fn ptrs + 10 inline strings)
+    public const int  SPATIAL_CAVE_LEN         = (int)SPATIAL_TABLE_REL + SPATIAL_TABLE_LEN; // 1,100 B <= 1,796 B
 
-    // Capstone-verified Thumb-2 CodeSpatialAttach (536 B @ +0x000) + CodeSpatialTap (320 B @ +0x218) = 856 B:
+    // Dedicated 4-byte retired CodeSpatialTap stub (movs r0, #2 = GST_PAD_PROBE_REMOVE; bx lr):
+    // NEVER reuse CodeProbeRetiredStub on CodeSpatialTap (CodeSpatialTap's user_data+4 is codecId 1..3, not HDR*!).
+    // Atomically replaces the 4-byte push.w entry under multi-thread SIGSTOP + 220 ms drain with zero memory reads.
+    public static readonly byte[] CodeSpatialTapRetiredStub = Compat.FromHexString("02207047");
+
+    // Capstone-verified Thumb-2 CodeSpatialAttach (608 B @ +0x000) + CodeSpatialTap (372 B @ +0x260) = 980 B:
     // Unified 3-mode entry CodeSpatialAttach(mode_or_slots [r0], GstCaps *caps [r1], uint32 *hdr [r2]):
     //   r0==0 (Code3B): returns 1 if Spatial ES (audio/x-true-hd or audio/x-dts) & shm openable, else 0 (Layer 0A).
     //   r0==1 (autoplug-select): returns 1 (GST_AUTOPLUG_SELECT_EXPOSE) for Spatial ES (rejecting >48kHz in V2b), else 0.
-    //   r0>=0x1000 (Code3A slots): mmaps /dev/shm/vab_es_ring (VSP1 LE 0x31505356, readyState>=2), creates fakesink
-    //     (sync=true, qos=false, max-lateness=-1, ts-offset=shm+0x60), attaches wrap-safe ESPK BUFFER|EVENT_DOWNSTREAM (0x50)
-    //     pad probe (with shm+0x70==0 GST_PAD_PROBE_REMOVE self-retire guard), unrefs & swaps [slots+0x64].
+    //   r0>=0x1000 (Code3A slots): mmaps /dev/shm/vab_es_ring (VSP1 LE 0x31505356, readyState>=2), rejects non-8ch LPCM
+    //     in v14-pcm512, creates fakesink (sync=true, qos=false, max-lateness=-1, ts-offset=shm+0x60), attaches wrap-safe
+    //     ESPK BUFFER|EVENT_DOWNSTREAM|EVENT_FLUSH (0x150) pad probe (with live shm+0x58 delaySeq ts-offset refresh,
+    //     clean munmap on errors & shm+0x70==0 GST_PAD_PROBE_REMOVE self-retire), unrefs & swaps [slots+0x64].
     public static readonly byte[] CodeSpatialCave = Compat.FromHexString(
-        "2DE9F04784B004460D4617460FF24836002D00F0FC80B86F002800F0F8808046" +
-        "28460021D7F8D0309847002800F0EF808146B3699847002800F0E98001786129" +
-        "40F0E58041792F2940F0E1808179782940F0DD80C1792D2940F0D980017A427A" +
-        "74291ED1722A40F0D280404610F0080F00F0CD8040460323184001280FD10020" +
-        "00904846314662316A46D7F8D430984728B100984BF68031884200F2B8800125" +
-        "18E0642909D1742A40F0B180404610F0100F00F0AC8002250CE0722940F0A780" +
-        "612A40F0A480404603231840032840F09E800325012C11D8032D00F098803046" +
-        "1C3000210022F36898470028C0F28F8073699847012004B0BDE8F08730461C30" +
-        "02210022F368984781460028C0F27F8000900020019040F28001C0F204010322" +
-        "0123D6F810C0E04780464846736998474046401C00286AD04046002867D0D8F8" +
-        "000045F25631C3F2501188425FD1D8F8700002285BD330463130002133689847" +
-        "8146002853D0484631463A3132463F323B689847484631464431D7F884203B68" +
-        "9847484631464831324655323B68984748463146583108F160023B6898471020" +
-        "D7F8DC309847824668B3CAF80080CAF80450CAF80C604846D7F8E010D7F8C030" +
-        "984700B302907969009150210FF24802521C5346D7F8C4C0E0470298D7F8C830" +
-        "9847606E10B1D7F8C8309847C4F86490C8F81050D8F81400401CC8F814000120" +
-        "04B0BDE8F0874846D7F8C8309847002004B0BDE8F08700BF2DE9F04F93B00C46" +
-        "1546002A00F090802E68EF68002E00F08B80306F002800F08B80206810F0100F" +
-        "1ED110F0400F00F07F80A068002800F07B80416A090A142905D10122AB685B1C" +
-        "AB60F36103E06E2940F06E80022212920020804681468246401E109011901AE0" +
-        "D4F80880404600285ED04046694601227B689847002857D00298814603988246" +
-        "00284CD0D8F828001090D8F82C00119068680002129050461F3020F0070BB06A" +
-        "316C421A02EB0B02B1688A4234D8491E06F1800402460A4045F2453CC4F6503C" +
-        "44F802C0121D0A4044F802A0121D0A40109B44F80230121D0A40119B44F80230" +
-        "121D0A40AB6844F80230121D0A40129B44F80230121D0023534507D20A4019F8" +
-        "03C004F802C05B1C521CF5E7BFF35B8F00EB0B00B06202E0306D401C30654046" +
-        "10B16946BB689847012013B0BDE8F08F022013B0BDE8F08F");
+        "2DE9F04784B004460D4617460FF2C436002D00F02181B86F002800F01D818046" +
+        "28460021D7F8D0309847002800F014818146B3699847002800F00E8101786129" +
+        "40F00A8141792F2940F006818179782940F00281C1792D2940F0FE80017A427A" +
+        "74291ED1722A40F0F780404610F0080F00F0F28040460323184001280FD10020" +
+        "0090484631466A316A46D7F8D430984728B100984BF68031884200F2DD800125" +
+        "28E0642909D1742A40F0D680404610F0100F00F0D18002251CE0722940F0CC80" +
+        "612A40F0C980404603231840032840F0C38000200090484631466F316A46D7F8" +
+        "D4309847002800F0B7800098082840F0B3800325012C11D8032D00F0AD803046" +
+        "243000210022F36898470028C0F2A48073699847012004B0BDE8F08730462430" +
+        "02210022F368984781460028C0F2948000900020019040F28001C0F204010322" +
+        "0123D6F810C0E04780464846736998474046401C00F080804046002800F07C80" +
+        "D8F8000045F25631C3F25011884240F06C80D8F870000228C0F0678030463930" +
+        "0021336898478146002800F05E80484631464231324647323B68984748463146" +
+        "4C31D7F884203B68984748463146503132465D323B68984748463146603108F1" +
+        "60023B6898471820D7F8DC3098478246B8B3CAF80080CAF80450CAF80C60CAF8" +
+        "1090D8F85800CAF814004846D7F8E010D7F8C030984708B302907969009140F2" +
+        "50110FF25C02521C5346D7F8C4C0E0470298D7F8C8309847606E10B1D7F8C830" +
+        "9847C4F86490C8F81050D8F81400401CC8F81400012004B0BDE8F08750467B69" +
+        "98474846D7F8C8309847404640F28001C0F20401F3699847002004B0BDE8F087" +
+        "2DE9F04F93B00C461546002A00F0A0802E68EF68002E00F09B80306F002800F0" +
+        "9B80B06D6969884208D06861286928B13946603106F160023B6A9847206810F0" +
+        "100F1ED110F4A07F00F08280A068002800F07E80416A090A142905D10122AB68" +
+        "5B1CAB60F36103E06E2940F07180022212920020804681468246401E10901190" +
+        "1DE0D4F808804046002800F061804046694601227B689847002800F059800298" +
+        "814603988246002800F04D80D8F828001090D8F82C0011906868000212905046" +
+        "1F3020F0070BB06A316C421A02EB0B02B1688A4234D8491E06F1800402460A40" +
+        "45F2453CC4F6503C44F802C0121D0A4044F802A0121D0A40109B44F80230121D" +
+        "0A40119B44F80230121D0A40AB6844F80230121D0A40129B44F80230121D0023" +
+        "534507D20A4019F803C004F802C05B1C521CF5E7BFF35B8F00EB0B00B06202E0" +
+        "306D401C3065404610B16946BB689847012013B0BDE8F08F00202860304640F2" +
+        "8001C0F20401FB699847022013B0BDE8F08F00BF");
 
     public sealed record SpatialCaveSymbols(
         uint FnFactoryMake,
@@ -339,7 +349,9 @@ public static class Trampoline
         uint FnOpen,
         uint FnMmap,
         uint FnClose,
-        uint FnStructGetName);
+        uint FnStructGetName,
+        uint FnMunmap = 0,
+        uint FnSetArg = 0);
 
     public static uint ComputeHwSpatialFlags(DspConfig cfg, bool spatialRingReady)
     {
@@ -368,16 +380,19 @@ public static class Trampoline
         BitConverter.GetBytes(syms.FnMmap).CopyTo(cave, t + 0x10);
         BitConverter.GetBytes(syms.FnClose).CopyTo(cave, t + 0x14);
         BitConverter.GetBytes(syms.FnStructGetName).CopyTo(cave, t + 0x18);
+        BitConverter.GetBytes(syms.FnMunmap).CopyTo(cave, t + 0x1c);
+        BitConverter.GetBytes(syms.FnSetArg).CopyTo(cave, t + 0x20);
 
-        Encoding.ASCII.GetBytes("/dev/shm/vab_es_ring").CopyTo(cave, t + 0x1c);
-        Encoding.ASCII.GetBytes("fakesink").CopyTo(cave, t + 0x31);
-        Encoding.ASCII.GetBytes("sync").CopyTo(cave, t + 0x3a);
-        Encoding.ASCII.GetBytes("true").CopyTo(cave, t + 0x3f);
-        Encoding.ASCII.GetBytes("qos").CopyTo(cave, t + 0x44);
-        Encoding.ASCII.GetBytes("max-lateness").CopyTo(cave, t + 0x48);
-        Encoding.ASCII.GetBytes("-1").CopyTo(cave, t + 0x55);
-        Encoding.ASCII.GetBytes("ts-offset").CopyTo(cave, t + 0x58);
-        Encoding.ASCII.GetBytes("rate").CopyTo(cave, t + 0x62);
+        Encoding.ASCII.GetBytes("/dev/shm/vab_es_ring").CopyTo(cave, t + 0x24);
+        Encoding.ASCII.GetBytes("fakesink").CopyTo(cave, t + 0x39);
+        Encoding.ASCII.GetBytes("sync").CopyTo(cave, t + 0x42);
+        Encoding.ASCII.GetBytes("true").CopyTo(cave, t + 0x47);
+        Encoding.ASCII.GetBytes("qos").CopyTo(cave, t + 0x4c);
+        Encoding.ASCII.GetBytes("max-lateness").CopyTo(cave, t + 0x50);
+        Encoding.ASCII.GetBytes("-1").CopyTo(cave, t + 0x5d);
+        Encoding.ASCII.GetBytes("ts-offset").CopyTo(cave, t + 0x60);
+        Encoding.ASCII.GetBytes("rate").CopyTo(cave, t + 0x6a);
+        Encoding.ASCII.GetBytes("channels").CopyTo(cave, t + 0x6f);
         return cave;
     }
 

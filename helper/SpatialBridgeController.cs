@@ -595,7 +595,9 @@ public sealed class SpatialBridgeController : IDisposable
     private string _failClosedReason = "";
     private bool _streamStarted;
     private bool _paused;
+    private bool _autoFallback = true;
     private ulong _lastDataPacketNs;
+    private uint _lastAttachCount;
     private int _lastDelayWritten = int.MinValue;
     private bool _earcReady;
     private uint _earcState;
@@ -627,19 +629,18 @@ public sealed class SpatialBridgeController : IDisposable
         get { lock (_lock) { return _streamStarted && string.Equals(_activeMode, "v2b-atmos", StringComparison.OrdinalIgnoreCase); } }
     }
 
+    private bool IsRingReadyLocked()
+    {
+        if (_ring == null || _debugfsFd < 0 || !string.IsNullOrEmpty(_failClosedReason))
+            return false;
+        if (IsV14Mode(_activeMode) && !_earcReady)
+            return false;
+        return _ring.ReadReadyState() >= 2u;
+    }
+
     public bool IsRingReady
     {
-        get
-        {
-            lock (_lock)
-            {
-                if (_ring == null || _debugfsFd < 0 || !string.IsNullOrEmpty(_failClosedReason))
-                    return false;
-                if (IsV14Mode(_activeMode) && !_earcReady)
-                    return false;
-                return _ring.ReadReadyState() >= 2u;
-            }
-        }
+        get { lock (_lock) { return IsRingReadyLocked(); } }
     }
 
     public uint EarcState { get { lock (_lock) { return _earcState; } } }
@@ -663,7 +664,7 @@ public sealed class SpatialBridgeController : IDisposable
                 AlsaDiscoveryOk: _alsaPlan?.Ok == true,
                 ModuleLoaded: _moduleLoadedByUs || _sys.IsModuleLoaded(KoHollower.ModNameSpatial),
                 DelayMs: _delayMs,
-                RingReady: _ring != null && _debugfsFd >= 0,
+                RingReady: IsRingReadyLocked(),
                 Dec0CodecId: _dec0CodecId,
                 Vr2438Rp: _vr2438Rp,
                 Vr243cWp: _vr243cWp);
@@ -673,7 +674,7 @@ public sealed class SpatialBridgeController : IDisposable
     /// <summary>
     /// Periodic reconcile invoked by the watcher loop (no-op when HwSpatialMode == 'off').
     /// </summary>
-    public SpatialBridgeSnapshot Update(DspConfig cfg, AudioOutputState? output = null)
+    public SpatialBridgeSnapshot Update(DspConfig cfg, AudioOutputState? output = null, bool nativeSinkActive = false)
     {
         cfg.Clamp();
         string wantModeOuter = cfg.Enabled ? cfg.HwSpatialMode : "off";
@@ -683,6 +684,7 @@ public sealed class SpatialBridgeController : IDisposable
         lock (_lock)
         {
             _delayMs = cfg.HwAudioDelayMs;
+            _autoFallback = cfg.HwSpatialAutoFallback;
             string wantMode = wantModeOuter;
 
             // Auto-teardown when disabled or set to 'off'
@@ -696,18 +698,24 @@ public sealed class SpatialBridgeController : IDisposable
                 return GetSnapshot();
             }
 
-            // Safety interlock: auto-STOP on Standby/Sleep (pmState 4/5) or HDMI-IN external source (SourceType != 0/43)
+            // Safety interlock: auto-STOP on Standby/Sleep (pmState 4/5) or active HDMI-IN external source
+            // (Tizen memory/system/source_type 13..16 = HDMI 1..4; SmartTV/Home/App is -1 or 0/43/44;
+            // gate on output.IsHdmiMainOutSource when telemetry is present because source_type stays sticky after leaving HDMI!)
             int? pmState = _sys.GetPmState();
             if (pmState is 4 or 5)
             {
                 if (_streamStarted) StopStreamLocked("standby");
+                _activeMode = wantMode;
                 _state = "standby";
                 return GetSnapshot();
             }
             int? srcType = _sys.GetSourceType();
-            if (srcType.HasValue && srcType.Value != 0 && srcType.Value != 43 && srcType.Value != 44)
+            bool isHdmiSrc = srcType.HasValue && srcType.Value >= 13 && srcType.Value <= 16;
+            bool hdmiAudioActive = output == null || !output.HasMainOutSourceTelemetry || output.IsHdmiMainOutSource;
+            if (isHdmiSrc && hdmiAudioActive)
             {
-                if (_streamStarted) StopStreamLocked($"source-type-{srcType.Value}");
+                if (_streamStarted) StopStreamLocked($"source-type-{srcType!.Value}");
+                _activeMode = wantMode;
                 _state = "paused-hdmi-in";
                 return GetSnapshot();
             }
@@ -789,6 +797,13 @@ public sealed class SpatialBridgeController : IDisposable
                 }
             }
 
+            // If muse-server opened a native comprC2D* sink (Layer 0A mmpcmsink or HW DEC0 E-AC-3/AC-3),
+            // immediately release any held V2b/V14 DEC0/TX4 state so native playback never sees EBUSY!
+            if (nativeSinkActive && _streamStarted)
+            {
+                StopStreamLocked("native-sink-active");
+            }
+
             _ring.SetReady(true);
             if (!_streamStarted)
                 _state = "ready";
@@ -809,6 +824,19 @@ public sealed class SpatialBridgeController : IDisposable
                 return 0;
 
             _ring.UpdateHeartbeat(_sys.MonotonicNs(), enabled: true);
+
+            // Detect new CodeSpatialAttach (track switch or movie restart) before consuming packets from the new stream!
+            uint curAttach = _ring.ReadAttachCount();
+            if (curAttach != _lastAttachCount)
+            {
+                _lastAttachCount = curAttach;
+                _packer.Reset();
+                if (_streamStarted)
+                {
+                    StopStreamLocked("new-stream-attach");
+                    _state = "ready";
+                }
+            }
 
             while (_ring.TryPopPacket(_pktBuf, out int len, out ulong ptsNs, out uint flags, out uint seq))
             {
@@ -847,16 +875,31 @@ public sealed class SpatialBridgeController : IDisposable
         return processed;
     }
 
-    /// <summary>Auto-pauses V2b DEC0 if fakesink stops emitting buffers (e.g. GStreamer PAUSED) for >= idleThresholdMs.</summary>
-    internal void CheckIdlePause(ulong idleThresholdNs = 180_000_000UL)
+    /// <summary>
+    /// Auto-pauses V2b DEC0 after idlePauseThresholdNs (180 ms) of silence from fakesink, and cleanly releases
+    /// DEC0/TX4 (OP_STOP) after idleStopThresholdNs (1000 ms) so Back/Stop/E-AC-3/DTS switches never hold DEC0!
+    /// Resuming playback after any pause duration seamlessly restarts OP_START_V2B/V14 on the next buffer.
+    /// </summary>
+    internal void CheckIdlePause(ulong idlePauseThresholdNs = 180_000_000UL, ulong idleStopThresholdNs = 1_000_000_000UL)
     {
         lock (_lock)
         {
-            if (!_streamStarted || _paused || _debugfsFd < 0) return;
-            if (!string.Equals(_activeMode, "v2b-atmos", StringComparison.OrdinalIgnoreCase)) return;
+            if (!_streamStarted || _debugfsFd < 0) return;
             if (_lastDataPacketNs == 0) return;
             ulong now = _sys.MonotonicNs();
-            if (now >= _lastDataPacketNs && (now - _lastDataPacketNs) >= idleThresholdNs)
+            if (now < _lastDataPacketNs) return;
+            ulong idleNs = now - _lastDataPacketNs;
+
+            if (idleStopThresholdNs > 0 && idleNs >= idleStopThresholdNs)
+            {
+                StopStreamLocked("idle-release");
+                _state = "ready";
+                return;
+            }
+
+            if (!_paused &&
+                string.Equals(_activeMode, "v2b-atmos", StringComparison.OrdinalIgnoreCase) &&
+                idleNs >= idlePauseThresholdNs)
             {
                 if (SendSimpleCmdLocked(VabProtocol.OP_PAUSE_RESUME, arg0: 1u, arg1: 0u))
                 {
@@ -877,6 +920,7 @@ public sealed class SpatialBridgeController : IDisposable
                 if (cfg.HwSpatialAutoFallback)
                 {
                     StopStreamLocked($"truehd-{sr}hz-fallback");
+                    _ring?.SetReady(false);
                     _failClosedReason = $"truehd-sr-{sr}-fallback-mmpcmsink";
                     _state = "fallback";
                     return;
@@ -965,11 +1009,17 @@ public sealed class SpatialBridgeController : IDisposable
                 _state = "active-v14-pcm512";
             }
 
-            int chunk = Math.Min(packet.Length, Iec61937Packer.MatFrameBytes) & ~3;
-            if (chunk > 0)
+            // Push full 8ch S24LE buffer in 24-byte frame-aligned chunks <= 61,440 B (0 truncation, 0 lane skew!)
+            const int pcmFrameBytes = 24; // 8 ch * 3 B (S24LE); 61440 % 24 == 0
+            int maxChunk = (Iec61937Packer.MatFrameBytes / pcmFrameBytes) * pcmFrameBytes;
+            int alignedTotal = (packet.Length / pcmFrameBytes) * pcmFrameBytes;
+            int off = 0;
+            while (off < alignedTotal)
             {
-                packet.Slice(0, chunk).CopyTo(_cmdBuf.AsSpan(VabProtocol.CMD_HDR_SIZE, chunk));
+                int chunk = Math.Min(alignedTotal - off, maxChunk);
+                packet.Slice(off, chunk).CopyTo(_cmdBuf.AsSpan(VabProtocol.CMD_HDR_SIZE, chunk));
                 PushFrameLocked(VabProtocol.OP_PUSH_PCM, chunk);
+                off += chunk;
             }
         }
     }
@@ -1150,12 +1200,13 @@ public sealed class SpatialBridgeController : IDisposable
 
     private void PumpLoop()
     {
-        var dummyCfg = new DspConfig { Enabled = true, HwSpatialMode = _activeMode, HwSpatialAutoFallback = true };
+        var dummyCfg = new DspConfig { Enabled = true, HwSpatialMode = _activeMode, HwSpatialAutoFallback = _autoFallback };
         while (!_pumpStop)
         {
             try
             {
                 dummyCfg.HwSpatialMode = _activeMode;
+                dummyCfg.HwSpatialAutoFallback = _autoFallback;
                 int n = DrainRingOnce(dummyCfg);
                 if (n == 0)
                 {

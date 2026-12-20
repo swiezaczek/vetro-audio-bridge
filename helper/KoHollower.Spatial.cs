@@ -919,10 +919,21 @@ internal static partial class KoHollower
         e.CmpImm(9, 0); e.B("op_do_resume", EQ);
         e.LdrLitU32(2, plan.AePauseOff); e.AddReg(2, 7, 2); e.BlxReg(2);
         e.CmpImm(10, 0); e.B("wr_ok", EQ);
-        // Flush: equalize VR 0x243c = VR 0x2438
+        // Flush: equalize VR 0x243c = VR 0x2438 AND resync ST_RING_WP = (VR 0x2438 - ring_pa)
+        // so the very next OP_PUSH_MAT writes directly at the DSP read pointer (0 stale pre-seek audio!).
         e.LdrImm(0, 6, ST_SWREG_VA);
-        e.LdrLitU32(1, 0x2438u); e.LdrReg(2, 0, 1);
-        e.LdrLitU32(1, 0x243Cu); e.StrReg(2, 0, 1);
+        e.LdrLitU32(1, 0x2438u); e.LdrReg(2, 0, 1); // r2 = current physical RP
+        e.LdrImm(3, 6, ST_DDR_PA);
+        e.LdrLitU32(1, plan.RingDec0HbrOffset);
+        e.AddReg(3, 3, 1);                          // r3 = ring_pa
+        e.SubReg(1, 2, 3);                          // r1 = rp_off = RP - ring_pa
+        e.LdrLitU32(12, plan.RingDec0HbrSize);
+        e.CmpReg(1, 12);
+        e.MovImm(1, 0, HS);                         // fail-safe clamp if RP outside ring
+        e.BicImm(1, 1, 3);                          // 4-byte align
+        e.StrImm(1, 6, ST_RING_WP);                 // sync ST_RING_WP to RP offset!
+        e.AddReg(2, 3, 1);                          // ring_pa + aligned_rp_off
+        e.LdrLitU32(1, 0x243Cu); e.StrReg(2, 0, 1); // VR 0x243C = ring_pa + aligned_rp_off
         e.DsbSy();
         e.B("wr_ok");
         e.Label("op_do_resume");
