@@ -92,11 +92,11 @@ function runAll() {
     var chain = Promise.resolve();
 
     chain = chain.then(function () {
-        return test('manifest.json uses migrated audio-bridge v1.5.7-beta identity', function () {
+        return test('manifest.json uses migrated audio-bridge v1.5.8-beta identity', function () {
             var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
             assert.strictEqual(m.id, 'audio-bridge');
             assert.strictEqual(m.name, 'Lossless Audio Bridge');
-            assert.strictEqual(m.version, '1.5.7-beta');
+            assert.strictEqual(m.version, '1.5.8-beta');
             assert.strictEqual(m.ui && m.ui.label, 'Audio Bridge');
             assert.strictEqual(m.controlCenter && m.controlCenter.label, 'Audio Bridge');
             assert(ui.renderPage().indexOf('v' + m.version) >= 0, 'ui.js default fallback version must match manifest.json');
@@ -144,7 +144,7 @@ function runAll() {
         return test('pack.cjs builds audio-bridge helper DLL & passes Vetro plugin-host.checkBundle()', function () {
             var res = pack.buildBundle(__dirname);
             assert(fs.existsSync(res.outFile), 'vplugin file missing');
-            assert(path.basename(res.outFile) === 'audio-bridge-1.5.7-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
+            assert(path.basename(res.outFile) === 'audio-bridge-1.5.8-beta.vplugin', 'unexpected vplugin filename: ' + res.outFile);
             assert(res.bundleBytes < 512 * 1024, 'bundle exceeds 512 KB Vetro limit: ' + res.bundleBytes);
             assert(res.fileCount === pack.PLUGIN_FILES.length, 'unexpected file count');
             assert(pack.PLUGIN_FILES.indexOf('scripts/verify_hdmi_dump.py') < 0, 'verify_hdmi_dump.py must stay excluded from .vplugin');
@@ -2445,7 +2445,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             for (var pi = 0; pi < pack.PLUGIN_FILES.length; pi++) {
                 assert.strictEqual(pack.PLUGIN_FILES[pi].indexOf('helper-tests'), -1, 'pack must never include helper-tests');
             }
-            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.7-beta.vplugin');
+            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.8-beta.vplugin');
             var bundleRaw = fs.readFileSync(bundlePath, 'utf8');
             var bundleObj = JSON.parse(bundleRaw);
             var bundledNames = Object.keys(bundleObj.files);
@@ -4202,7 +4202,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             }
 
             // 2. Round-trip unpack of built .vplugin -> Z85 decode -> gunzip -> byte-for-byte SHA-256 match with prod Release DLL
-            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.7-beta.vplugin');
+            var bundlePath = path.join(__dirname, 'dist', 'audio-bridge-1.5.8-beta.vplugin');
             var bundleRaw = fs.readFileSync(bundlePath, 'utf8');
             var bundleObj = JSON.parse(bundleRaw);
             var names = Object.keys(bundleObj.files);
@@ -4843,7 +4843,7 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
             });
             var st = pl.status();
             var c1 = pl.card();
-            assert.strictEqual(st.version, '1.5.7-beta');
+            assert.strictEqual(st.version, '1.5.8-beta');
             assert.strictEqual(st.activePath, 'hdmi-earc-loopback');
             assert.strictEqual(c1.note, 'eARC · HDMI-IN', 'Control Center card must show eARC · HDMI-IN during HDMI loopback, got ' + c1.note);
 

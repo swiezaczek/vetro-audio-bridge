@@ -1,6 +1,6 @@
 # Lossless Audio Bridge (`vetro-audio-bridge`)
 
-**System-wide lossless & cinema audio unlock, instant 0 ms live DSP, and 4K HDR10+ remux playback stability for Samsung Tizen TVs** — packaged as a 100% reversible, RAM-only [Vetro](https://github.com/andrearicci93/vetro) Shard (**`v1.5.7-beta`**).
+**System-wide lossless & cinema audio unlock, instant 0 ms live DSP, and 4K HDR10+ remux playback stability for Samsung Tizen TVs** — packaged as a 100% reversible, RAM-only [Vetro](https://github.com/andrearicci93/vetro) Shard (**`v1.5.8-beta`**).
 
 > *(Looking for the older standalone `v0.2.0-beta.2` engine? It is preserved on branches `legacy/dec1-0.2.0` and `beta`.)*
 
@@ -50,7 +50,8 @@ Additional live controls in the Web UI:
 - **External Audio (`eARC`, `ARC`, `Optical`, `Bluetooth`, `Q-Symphony`, `Wi-Fi`)**:
   - Automatically detects the active output and displays it in Control Center & Web UI.
   - **Standard Bitstream Pass-Through (`AC-3` / `E-AC-3` / `DD+ Atmos`)**: Preserved untouched — TV DSP Guard and software AC-3/E-AC-3 routing step aside automatically, and Control Center displays `Pass-Through · Bitstream`.
-  - **Lossless Audio over eARC (`TrueHD` / `DTS-HD MA` / `DTS:X` / `FLAC`)**: Internal TV apps deliver lossless 24-bit 48 kHz **5.1 / 7.1 multichannel LPCM (`MCH PCM`)** with automatic **`eARC Bit-Exact`** (`0 dB`) bypass and read-only `MCH PCM` channel telemetry on 2026 S95H eARC firmware. Raw object-metadata bitstream passthrough from internal TV apps is **not** yet supported.
+  - **Lossless Audio over eARC (`TrueHD` / `DTS-HD MA` / `DTS:X` / `FLAC`)**: Internal TV apps deliver lossless 24-bit 48 kHz **5.1 / 7.1 multichannel LPCM (`MCH PCM`)** with automatic **`eARC Bit-Exact`** (`0 dB`) bypass and read-only `MCH PCM` channel telemetry on 2026 S95H eARC firmware.
+  - **Experimental Opt-In Hardware 3D Spatial Audio (`hwSpatialMode`, default OFF)**: On PontusM ARMv7 Samsung TVs (fail-closed on other SoCs / `aarch64`), adds opt-in, 100% RAM-only **V2b HW Dolby MS12 Atmos** (`v2b-atmos`, native realtime TrueHD Atmos decoding on TV speakers — verified live on S90C), **V14 eARC Raw HBR Bit-Exact** (`v14-hbr`, raw TrueHD Atmos / DTS-HD MA / DTS:X HBR bitstream from internal TV apps straight to eARC soundbar/AVR), and **V14+V3 eARC 5.1.2 LPCM** (`v14-pcm512`, `CA=0x2F`), with `earc_state == 7` fail-closed gating and automatic fallback to Layer 0A.
   - **Experimental Opt-In External HDMI-IN → eARC Bitstream Passthrough (default OFF)**: On direct-SoC ARMv7 Samsung TVs (`PontusM`, `RheaL`, `RheaM`; One Connect Box and `aarch64` models fail closed safely), adds an opt-in, 100% RAM-only HDMI-IN → eARC bitstream passthrough engine for **DTS**, **DTS-HD MA**, **DTS:X**, and **Dolby TrueHD / Atmos** from external HDMI 1–4 players, with dynamic on-device kernel symbol discovery, universal HDMI 2.0 (`0x733F`) + HDMI 2.1 (`2.1FS` / `0x7340`) CTA-861 EDID injection, automatic coordination with internal TV apps, and 1:1 rollback on disable or stop.
   - **Standard ARC (non-eARC) & Optical**: Hardware-limited to `2.0 PCM` — use **`Stereo 2.0 Downmix`** in the Web UI.
   - **Samsung Q-Symphony (`HDMI`, `Optical`, `Wi-Fi`)**:
@@ -75,7 +76,7 @@ Additional live controls in the Web UI:
 
 ## Installation & Quick Start
 
-1. Download **`audio-bridge-1.5.7-beta.vplugin`** from [Releases](https://github.com/swiezaczek/vetro-audio-bridge/releases/tag/v1.5.7-beta).
+1. Download **`audio-bridge-1.5.8-beta.vplugin`** from [Releases](https://github.com/swiezaczek/vetro-audio-bridge/releases/tag/v1.5.8-beta).
 2. Open **Vetro Dashboard** (`http://<TV-IP>:8099/`) → **Vetro Shards** → **Install from file** and select the `.vplugin` bundle.
 3. Enable **Lossless Audio Bridge**.
 4. Use the **Audio Bridge** card in Vetro **Control Center** for 1-click preset switching, or open the **Audio Bridge** tab in Vetro Dashboard for full controls, live telemetry, and diagnostics.
@@ -84,9 +85,9 @@ Additional live controls in the Web UI:
 
 ## Help Us Support Your TV! (Testing on Other Tizen Versions & Models)
 
-The core Layer-0A engine (`v1.5.7-beta` baseline) is **verified live end-to-end on Samsung `QE65S90CATXXH` (2023 Tizen 9, `armv7l`) and Samsung S95H / RoseM (`T-RSMFDEUC-0090`, 2026 Tizen 9, `armv7l` + HW-Q995GH over eARC)**; the opt-in HDMI-IN eARC passthrough engine is **verified live end-to-end on NA Samsung S90C (`T-PTMCAKUC-0090`, HW-Q990C + PS5 Pro: Dolby TrueHD 7.1, DD+ Atmos, DTS-HD MA 7.1, DTS:X 7.1.4) and offline-verified (`VERDICT: PASS`) on both EU and NA S90C firmware dumps**, and engineered to adapt dynamically across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
+The core Layer-0A engine (`v1.5.8-beta` baseline) is **verified live end-to-end on Samsung `QE65S90CATXXH` (2023 Tizen 9, `armv7l` — including opt-in `V2b` HW Dolby MS12 TrueHD Atmos live playback & cableless `V14`/`V3` silicon loopback) and Samsung S95H / RoseM (`T-RSMFDEUC-0090`, 2026 Tizen 9, `armv7l` + HW-Q995GH over eARC)**; the opt-in HDMI-IN eARC passthrough engine is **verified live end-to-end on NA Samsung S90C (`T-PTMCAKUC-0090`, HW-Q990C + PS5 Pro: Dolby TrueHD 7.1, DD+ Atmos, DTS-HD MA 7.1, DTS:X 7.1.4) and offline-verified (`VERDICT: PASS`) on both EU and NA S90C firmware dumps**, and engineered to adapt dynamically across **Tizen `6.0–10.0+`** and other Samsung TV/monitor families (QLED, Neo QLED, OLED, Crystal UHD, The Frame, Smart Monitors, `armv7l` & `aarch64`).
 
-If you test `v1.5.7-beta` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
+If you test `v1.5.8-beta` on **any other Tizen version, firmware build, or TV model**, your feedback directly helps us unlock full native support for your TV!
 
 ### Step 1 (10 seconds — needed from EVERY tester)
 1. Open **Vetro Dashboard → Vetro Shards → Audio Bridge** and scroll to **Cross-Tizen Support & Diagnostics**.

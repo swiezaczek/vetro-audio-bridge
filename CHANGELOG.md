@@ -2,6 +2,15 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.8-beta] - 2026-12-20
+
+### Added
+- **Experimental Opt-In Hardware 3D Spatial Audio Engine (`hwSpatialMode`, default `'off'`, 100% RAM-only, fail-closed)**:
+  - **`AlsaKernelDiscovery` + `KoHollower.Spatial`**: streaming zero-LOH `sdp_alsa.ko` / `sdp_hdmi.ko` / `cmac.ko` symbol discovery (fails closed on `aarch64` or modified prologues) and RAM-only `vab_sp_ro.ko` / `vab_spatial.ko` debugfs modules with automatic crash-safe teardown in `vab_release()` and zero kernel `.text` patching.
+  - **`V2b: HW Dolby MS12 Atmos` (`hwSpatialMode='v2b-atmos'`)**: live-verified end-to-end on Samsung QE65S90CATXXH built-in speakers (`AV_SYNC(LOCK) Codec[14]`, `atmosPresent=true`, `MS12 acmod=31`, `co[MAT:LPCM]`). Powers `I2S RX 2` with DMA stopped so `TDSP0 HBR_Parser_GetFrame` unlocks native realtime Dolby TrueHD Atmos MAT 2.0 decoding over the `1.8 MiB` `ioremap_wc` ring, with automatic `main out mute` unmute/restore on start/pause/stop, seek flush (`GST_PAD_PROBE_TYPE_EVENT_FLUSH`), live `hwAudioDelayMs` (`-150..+150 ms`), and instant fallback to Layer 0A (`hwSpatialAutoFallback=true`) for DTS / DTS-HD MA / DTS:X / E-AC-3 / 96+ kHz TrueHD.
+  - **`V14: eARC Raw HBR Bit-Exact` (`hwSpatialMode='v14-hbr'`) & `V14+V3: eARC 5.1.2 LPCM` (`hwSpatialMode='v14-pcm512'`)**: bypasses TV DSP via `spdif_bypass_mode=8` (isolated `I2S TX 4`) to transmit bit-exact TrueHD MAT 2.0 HBR (`Pc=0x0016`), DTS-HD MA / DTS:X HBR (`Pc=0x0411`), or 8ch 5.1.2 LPCM with V3 Channel Status `CA=0x2F` (`0x4020` & `0x3910`) directly over eARC from internal TV apps (USB player, Nuvio, Plex, Jellyfin). Verified 100% bit-exact in cableless V12 silicon loopback on S90C (`61 440 / 61 440 B` TrueHD MAT, `32 768 / 32 768 B` DTS-HD/DTS:X HBR, `4 096 / 4 096 B` 8ch 24-bit PCM, `0` bit errors) with fail-closed `earc_state == 7` gating (`fallback-no-earc` → Layer 0A when no eARC sink is active).
+  - **Live `muse-server` ES Tap (`CodeSpatialCave` in `libgstffmpeg.so` `r-xp` + `Code3A`/`Code3B`/autoplug branch + `Iec61937Packer` zero-alloc BE16/LE16 + `SpatialBridgeController`)**: zero overhead when `hwSpatialMode='off'` (default), full 1:1 `SIGKILL` / `--verify-stock` rollback (`restored=40/40`, `0` `Oops`/`BUG`).
+
 ## [1.5.7-beta] - 2026-12-17
 
 ### Fixed
