@@ -2603,7 +2603,7 @@ public static partial class TestRunner
         {
             ok = true,
             selfTest = "PASS",
-            version = "1.5.8-beta",
+            version = "1.5.9-beta",
             patches = patches.Count,
             regionBytes = Trampoline.REGION_LEN,
             hdrBytes = Trampoline.HDR_LEN,

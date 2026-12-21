@@ -2,6 +2,15 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.9-beta] - 2026-12-21
+
+### Added & Fixed
+- **2024 Samsung S85D (`T-PTMDAKUC-0090`, Tizen 9 PontusM `PTMD`) Full Layer-0A Support — Tier-2 Compact Single-Page `HDR` (Issue #4)**:
+  - Added a self-contained **Tier-2 Compact Single-Page `HDR` layout (`1,184 B` `HDR`, `2,374 B` total region, `CreateTable @ +0x464`)** in `Trampoline.cs`, `SemanticPatcher.cs`, and `MusePatcher.cs` with dynamic Thumb-2 relocation (`EncodeThumb2AddWImm12` + `EncodeBL` for `Code3B`, `Code3BHelper`, and `CodeProbe`) and `16 B → 4 B` single-page zero-cave alignment fallback.
+  - Unlocks full 37/37 semantic patching (`degradedOptional = []`) on firmwares whose `libmmfplayer.so.0.0.0` `r-xp` segment leaves ~2.4 KiB of single-page zero-cave space (such as 2024 S85D `0x13943c..0x139da8 = 2,412 B < 2,502 B`), while preserving Tier-1 (`2,502 B` / `1,312 B` `HDR`) byte-for-byte on 2023 S90C (EU/NA) and 2026 S95H.
+  - Hardened `MusePatcher.UpdateLiveHdr` / `WriteHdrSeqlock` / `RestoreToStock` with `AppliedPlan.HdrLength` persistence and fail-closed `TryReconstructPlanFromApplied` reconstruction so live seqlock updates never overshoot a `1,184 B` Tier-2 `HDR`.
+  - Fixed stale `Fingerprint` (`mode=breakthrough-b` → `mode=tv-dsp-only`) on fail-closed `OtaBlocked` transitions and added `Firmware: <profile> | Detail: <message>` to `diagnostics.js` (`formatFullReport`).
+
 ## [1.5.8-beta] - 2026-12-20
 
 ### Added
