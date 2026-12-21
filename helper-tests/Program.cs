@@ -2315,6 +2315,290 @@ public static partial class TestRunner
         // 22. Hardware 3D Spatial Audio (V2b MS12_MAT, V14 eARC HBR/PCM, V3 CA=0x2F, IEC-61937 0-alloc, AlsaKernelDiscovery & KoHollower)
         RunSpatialTests(Assert);
 
+        // 23. Tier-2 Compact Single-Page HDR (1,184 B / 2,374 B region for 2024 S85D T-PTMDAKUC-0090) + EncodeThumb2AddWImm12 + 4-byte cave fallback
+        {
+            // 23a. EncodeThumb2AddWImm12 exact & boundary encodings + out-of-range guards
+            Assert(Compat.ToHexString(SemanticPatcher.EncodeThumb2AddWImm12(9u, 7u, 0x4e0u)) == "07F2E049", "EncodeThumb2AddWImm12 Tier-1 +0x4e0");
+            Assert(Compat.ToHexString(SemanticPatcher.EncodeThumb2AddWImm12(9u, 7u, 0x464u)) == "07F26449", "EncodeThumb2AddWImm12 Tier-2 +0x464");
+            Assert(Compat.ToHexString(SemanticPatcher.EncodeThumb2AddWImm12(0u, 0u, 0x000u)) == "00F20000", "EncodeThumb2AddWImm12 min 0x000");
+            Assert(Compat.ToHexString(SemanticPatcher.EncodeThumb2AddWImm12(14u, 12u, 0xFFFu)) == "0CF6FF7E", "EncodeThumb2AddWImm12 max 0xFFF");
+            foreach (var (badRd, badRn, badImm) in new (uint, uint, uint)[] { (9u, 7u, 0x1000u), (13u, 7u, 0x100u), (15u, 7u, 0x100u), (9u, 16u, 0x100u) })
+            {
+                bool threw = false;
+                try { _ = SemanticPatcher.EncodeThumb2AddWImm12(badRd, badRn, badImm); }
+                catch (ArgumentOutOfRangeException) { threw = true; }
+                Assert(threw, $"EncodeThumb2AddWImm12({badRd},{badRn},0x{badImm:x}) must throw ArgumentOutOfRangeException");
+            }
+
+            // 23b. Tier-2 Compact HDR geometry & full DSP matrix verification
+            Assert(Trampoline.COMPACT_HDR_LEN == 1184 && Trampoline.COMPACT_HDR_CREATE_TABLE_OFF == 0x464 && Trampoline.COMPACT_REGION_LEN == 2374,
+                "Compact HDR/Region constants");
+            var compactPlan = new ResolvedFirmwarePlan
+            {
+                Ok = true,
+                FirmwareId = "semantic-a9aaaf97",
+                DiscoveryMode = "semantic-dynamic",
+                RegionStart = 0x139440u,
+                HdrOffset = 0x139600u,
+                HdrLength = Trampoline.COMPACT_HDR_LEN,
+                HdrCreateTableOff = Trampoline.COMPACT_HDR_CREATE_TABLE_OFF,
+                ProbeOffset = 0x139c1cu,
+                RegionLength = Trampoline.COMPACT_REGION_LEN,
+                SwChannelsVaddr = 0x14c430u
+            };
+            Assert(compactPlan.Helper3BOffsetInRegion == 0x660 &&
+                   compactPlan.AttachProbeOffsetInRegion == 0x76c &&
+                   compactPlan.ProbeOffsetInRegion == 0x7dc &&
+                   compactPlan.ProbeOffsetInRegion + Trampoline.CodeProbe.Length == Trampoline.COMPACT_REGION_LEN,
+                "Compact ResolvedFirmwarePlan relative offsets");
+
+            const uint cMmfBase = 0xae07c000u;
+            uint cHdrAddr = cMmfBase + compactPlan.HdrOffset;
+
+            string ReadCompactCString(byte[] hdrBuf, uint ptr, out int endExclusive)
+            {
+                int off = checked((int)(ptr - cHdrAddr));
+                Assert(off >= 0 && off < hdrBuf.Length, $"Compact HDR string ptr 0x{ptr:x} outside [0x{cHdrAddr:x}, +0x{hdrBuf.Length:x})");
+                int nul = Array.IndexOf(hdrBuf, (byte)0, off);
+                Assert(nul >= off && nul < hdrBuf.Length, $"Compact HDR string @ +0x{off:x} missing NUL terminator");
+                endExclusive = nul + 1;
+                if (off >= 0x120)
+                {
+                    Assert(endExclusive <= Trampoline.COMPACT_HDR_CREATE_TABLE_OFF,
+                        $"Compact HDR StringPool entry @ +0x{off:x}..+0x{endExclusive:x} overflowed into CreateTable @ +0x{Trampoline.COMPACT_HDR_CREATE_TABLE_OFF:x}");
+                }
+                return Encoding.ASCII.GetString(hdrBuf, off, nul - off);
+            }
+
+            void VerifyCompactHdrInvariants(byte[] cHdr, DspConfig testCfg, bool expectSplit)
+            {
+                Assert(cHdr.Length == Trampoline.COMPACT_HDR_LEN, $"Expected {Trampoline.COMPACT_HDR_LEN} B compact HDR, got {cHdr.Length}");
+                Assert(ReadCompactCString(cHdr, cHdrAddr + 0x48u, out _) == "mmpcmsink", "Compact +0x48 mmpcmsink");
+                Assert(ReadCompactCString(cHdr, cHdrAddr + 0x4du, out _) == "sink", "Compact +0x4d inline sink");
+                Assert(ReadCompactCString(cHdr, cHdrAddr + 0x52u, out _) == "0", "Compact +0x52 inline 0");
+                Assert(ReadCompactCString(cHdr, cHdrAddr + 0x58u, out _) == "output-buffer-duration", "Compact +0x58 output-buffer-duration");
+                Assert(ReadCompactCString(cHdr, cHdrAddr + 0x6fu, out _) == "8/375", "Compact +0x6f 8/375");
+                Assert(ReadCompactCString(cHdr, cHdrAddr + 0x75u, out _) == "<>", "Compact +0x75 inline <>");
+                Assert(BitConverter.ToUInt32(cHdr, 0xfc) == ((cMmfBase + compactPlan.ProbeOffset) | 1u),
+                    $"Compact HDR+0xfc probeFnAddr expected 0x{(cMmfBase + compactPlan.ProbeOffset) | 1u:x}, got 0x{BitConverter.ToUInt32(cHdr, 0xfc):x}");
+
+                Assert(BitConverter.ToUInt32(cHdr, 0x10) == syms.FnStrdup && BitConverter.ToUInt32(cHdr, 0x14) == syms.FnFree, "Compact +0x10/+0x14 fn ptrs");
+                int[] strPtrFields = { 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x84, 0xe0, 0xe4, 0xe8, 0xec, 0xf0, 0xf4, 0x100, 0x10c, 0x110, 0x114, 0x118, 0x11c };
+                foreach (int pf in strPtrFields)
+                {
+                    uint p = BitConverter.ToUInt32(cHdr, pf);
+                    if (pf == 0x18 && testCfg.FastRenderingMs <= 0) { Assert(p == 0u, "Compact frValPtr == 0 when FR=0"); continue; }
+                    Assert(p != 0u, $"Compact HDR+0x{pf:x} unexpectedly 0");
+                    _ = ReadCompactCString(cHdr, p, out _);
+                }
+
+                double volBaseVal = double.Parse(ReadCompactCString(cHdr, BitConverter.ToUInt32(cHdr, 0x2c), out _), System.Globalization.CultureInfo.InvariantCulture);
+                Assert(Math.Abs(volBaseVal - 1.0) < 1e-6, $"Compact volBasePtr must parse to 1.0, got {volBaseVal}");
+
+                uint createsCnt = BitConverter.ToUInt32(cHdr, 0x08);
+                uint propsCnt = BitConverter.ToUInt32(cHdr, 0x0c);
+                if (!testCfg.Enabled)
+                {
+                    Assert(createsCnt == 0u && BitConverter.ToUInt32(cHdr, 0x04) == 0u, "Compact disabled creates=0, runCode3B=0");
+                    return;
+                }
+                Assert(createsCnt == (expectSplit ? 5u : 4u), $"Compact creates expected {(expectSplit ? 5 : 4)}, got {createsCnt}");
+                Assert(propsCnt == (expectSplit ? 4u : 3u), $"Compact props expected {(expectSplit ? 4 : 3)}, got {propsCnt}");
+
+                var elemNames = new HashSet<string>(StringComparer.Ordinal);
+                var expectedFactories = expectSplit
+                    ? new[] { "audiobuffersplit", "volume", "rglimiter", "audioconvert", "capsfilter" }
+                    : new[] { "volume", "rglimiter", "audioconvert", "capsfilter" };
+                for (int ci = 0; ci < (int)createsCnt; ci++)
+                {
+                    int cOff = Trampoline.COMPACT_HDR_CREATE_TABLE_OFF + ci * 12;
+                    string fac = ReadCompactCString(cHdr, BitConverter.ToUInt32(cHdr, cOff + 4), out _);
+                    string nm = ReadCompactCString(cHdr, BitConverter.ToUInt32(cHdr, cOff + 8), out _);
+                    Assert(fac == expectedFactories[ci], $"Compact CreateTable[{ci}] factory expected {expectedFactories[ci]}, got {fac}");
+                    Assert(!string.IsNullOrEmpty(nm) && elemNames.Add(nm), $"Compact CreateTable[{ci}] element name '{nm}' must be non-empty & unique");
+                }
+                for (int pi = 0; pi < (int)propsCnt; pi++)
+                {
+                    int pOff = 0x90 + pi * 12;
+                    _ = ReadCompactCString(cHdr, BitConverter.ToUInt32(cHdr, pOff + 4), out _);
+                    _ = ReadCompactCString(cHdr, BitConverter.ToUInt32(cHdr, pOff + 8), out _);
+                }
+            }
+
+            var cMaxDownCfg = new DspConfig
+            {
+                Enabled = true, SoundMode = "dialog", TvParityGainDb = 9.0, DialogBoostDb = 9.0, ExtraDialog = true,
+                LimiterEnabled = true, OutputMode = "stereo-downmix", FastRenderingMs = 80, EarcDspMode = "keep-dsp"
+            };
+            var opticalOut = new AudioOutputState(true, 1, false, false, false, false, false, true, "PCM", "off", 10);
+            byte[] cHdrMaxAuto  = Trampoline.BuildHdr(cMmfBase, cHdrAddr, syms, maxStrCfg, pMaxStr, mmpcmReady: true, hdrSeq: 2u, fwPlan: compactPlan, spatialRingReady: true, spatialAttachFnAddr: 0xb5c51021u, spatialTapFnAddr: 0xb5c51281u);
+            byte[] cHdrNoSplit  = Trampoline.BuildHdr(cMmfBase, cHdrAddr, syms, maxStrCfg, pMaxStr, mmpcmReady: true, hdrSeq: 4u, audioBufferSplitAvailable: false, fwPlan: compactPlan);
+            byte[] cHdrMaxDown  = Trampoline.BuildHdr(cMmfBase, cHdrAddr, syms, cMaxDownCfg, Trampoline.ComputeEffectiveDsp(cMaxDownCfg, opticalOut), mmpcmReady: true, hdrSeq: 6u, fwPlan: compactPlan);
+            byte[] cHdrOrigAuto = Trampoline.BuildHdr(cMmfBase, cHdrAddr, syms, origCfg, pOrig, mmpcmReady: true, hdrSeq: 8u, fwPlan: compactPlan);
+            byte[] cHdrFrZero   = Trampoline.BuildHdr(cMmfBase, cHdrAddr, syms, frZeroCfg, pLiving, mmpcmReady: true, hdrSeq: 10u, fwPlan: compactPlan);
+            byte[] cHdrDisabled = Trampoline.BuildHdr(cMmfBase, cHdrAddr, syms, disCfg, pDis, mmpcmReady: true, hdrSeq: 12u, fwPlan: compactPlan);
+
+            VerifyCompactHdrInvariants(cHdrMaxAuto, maxStrCfg, expectSplit: true);
+            VerifyCompactHdrInvariants(cHdrNoSplit, maxStrCfg, expectSplit: false);
+            VerifyCompactHdrInvariants(cHdrMaxDown, cMaxDownCfg, expectSplit: true);
+            VerifyCompactHdrInvariants(cHdrOrigAuto, origCfg, expectSplit: true);
+            VerifyCompactHdrInvariants(cHdrFrZero, frZeroCfg, expectSplit: true);
+            VerifyCompactHdrInvariants(cHdrDisabled, disCfg, expectSplit: true);
+
+            // UpdateLiveHdr stability invariant: CreateTable (+0x464..+0x49f), fixed prefix (+0x120..+0x1f8), and 55-B slot9 pad6/downmix window (+0x1f9..+0x22f) stay aligned across live DSP & outputMode updates
+            Assert(cHdrMaxAuto.AsSpan(Trampoline.COMPACT_HDR_CREATE_TABLE_OFF, 60)
+                .SequenceEqual(cHdrOrigAuto.AsSpan(Trampoline.COMPACT_HDR_CREATE_TABLE_OFF, 60)),
+                "Compact CreateTable must stay byte-identical across live DSP changes");
+            Assert(cHdrMaxAuto.AsSpan(Trampoline.COMPACT_HDR_CREATE_TABLE_OFF, 60)
+                .SequenceEqual(cHdrMaxDown.AsSpan(Trampoline.COMPACT_HDR_CREATE_TABLE_OFF, 60)),
+                "Compact CreateTable must stay byte-identical across auto-mch <-> stereo-downmix switch");
+            Assert(cHdrMaxAuto.AsSpan(0x120, 0x1f9 - 0x120).SequenceEqual(cHdrMaxDown.AsSpan(0x120, 0x1f9 - 0x120)) &&
+                   cHdrMaxAuto[0x22f] == 0 && cHdrMaxDown[0x22f] == 0 && cHdrDisabled[0x22f] == 0 &&
+                   ReadCompactCString(cHdrMaxAuto, cHdrAddr + 0x1f9u, out int endAuto55) == "audio/x-raw,format=F32LE,layout=interleaved,channels=6" &&
+                   ReadCompactCString(cHdrMaxDown, cHdrAddr + 0x1f9u, out int endDown55) == "audio/x-raw,format=F32LE,layout=interleaved,channels=2" &&
+                   endAuto55 == 0x230 && endDown55 == 0x230,
+                "Compact StringPool fixed prefix +0x120..+0x22f must maintain exact 55-B NUL-framed slot9 window across live outputMode switches");
+
+            // Self-consistent ResolvedFirmwarePlan defaults when ProbeOffset / RegionStart / RegionLength are omitted
+            var minimalCompactPlan = new ResolvedFirmwarePlan
+            {
+                HdrLength = Trampoline.COMPACT_HDR_LEN,
+                HdrCreateTableOff = Trampoline.COMPACT_HDR_CREATE_TABLE_OFF
+            };
+            Assert(minimalCompactPlan.Helper3BOffsetInRegion == 0x660 &&
+                   minimalCompactPlan.AttachProbeOffsetInRegion == 0x76c &&
+                   minimalCompactPlan.ProbeOffsetInRegion == 0x7dc &&
+                   minimalCompactPlan.RegionLength == Trampoline.COMPACT_REGION_LEN,
+                "Minimal Tier-2 ResolvedFirmwarePlan must derive ProbeOffsetInRegion=0x7dc & RegionLength=2374 from HdrLength");
+            byte[] minCompactHdr = Trampoline.BuildHdr(cMmfBase, cHdrAddr, syms, origCfg, pOrig, mmpcmReady: true, hdrSeq: 2u, fwPlan: minimalCompactPlan);
+            Assert(minCompactHdr.Length == Trampoline.COMPACT_HDR_LEN &&
+                   BitConverter.ToUInt32(minCompactHdr, 0xfc) == ((cHdrAddr - SemanticPatcher.REL_HDR + 0x7dcu) | 1u) &&
+                   minimalCompactPlan.BuildInitRegion(minCompactHdr).Length == Trampoline.COMPACT_REGION_LEN,
+                "Minimal Tier-2 ResolvedFirmwarePlan BuildHdr/BuildInitRegion must place CodeProbe at +0x7dc");
+
+            // HdrPayloadEquals on 1,184 B Compact HDR
+            byte[] cHdrOrigSeq99 = Trampoline.BuildHdr(cMmfBase, cHdrAddr, syms, origCfg, pOrig, mmpcmReady: true, hdrSeq: 98u, fwPlan: compactPlan);
+            Assert(MusePatcher.HdrPayloadEquals(cHdrOrigAuto, cHdrOrigSeq99), "HdrPayloadEquals must accept matching 1,184 B Compact HDR with different hdrSeq");
+            Assert(!MusePatcher.HdrPayloadEquals(cHdrOrigAuto, cHdrMaxAuto), "HdrPayloadEquals must detect Compact HDR payload changes");
+            Assert(!MusePatcher.HdrPayloadEquals(cHdrOrigAuto, hdrOrig), "HdrPayloadEquals must reject 1,184 B vs 1,312 B length mismatch");
+            Assert(!MusePatcher.HdrPayloadEquals(new byte[128], new byte[128]), "HdrPayloadEquals must reject buffers < 0x120");
+
+            // BuildInitRegion with Compact HDR + wrong-size HDR rejection + AppliedPlan HdrLength round-trip + UpdateLiveHdr TryReconstructPlanFromApplied guard
+            byte[] cInitRegion = compactPlan.BuildInitRegion(cHdrMaxAuto);
+            Assert(cInitRegion.Length == Trampoline.COMPACT_REGION_LEN, "Compact BuildInitRegion length == 2374");
+            Assert(cInitRegion.AsSpan(compactPlan.Helper3BOffsetInRegion, Trampoline.Code3BHelper.Length).SequenceEqual(Trampoline.Code3BHelper), "Compact Code3BHelper @ 0x660");
+            Assert(cInitRegion.AsSpan(compactPlan.AttachProbeOffsetInRegion, Trampoline.AttachProbe.Length).SequenceEqual(Trampoline.AttachProbe), "Compact AttachProbe @ 0x76c");
+            Assert(cInitRegion.AsSpan(compactPlan.ProbeOffsetInRegion, Trampoline.CodeProbe.Length).SequenceEqual(Trampoline.CodeProbe), "Compact CodeProbe @ 0x7dc");
+            bool wrongHdrThrew = false;
+            try { _ = compactPlan.BuildInitRegion(hdrOrig); }
+            catch (ArgumentException) { wrongHdrThrew = true; }
+            Assert(wrongHdrThrew, "Compact BuildInitRegion must reject 1,312 B HDR");
+
+            var cSavedPlan = new MusePatcher.AppliedPlan
+            {
+                Pid = 991, StartTime = 123, FirmwareId = "semantic-a9aaaf97", DiscoveryMode = "semantic-dynamic",
+                RegionAddress = cMmfBase + 0x139440UL, RegionLength = Trampoline.COMPACT_REGION_LEN, ProbeOffsetInRegion = 0x7dc,
+                HdrAddress = cHdrAddr, HdrLength = Trampoline.COMPACT_HDR_LEN, SwChAddress = cMmfBase + 0x14c430UL
+            };
+            var cRoundTrip = JsonSerializer.Deserialize<MusePatcher.AppliedPlan>(JsonSerializer.Serialize(cSavedPlan));
+            Assert(cRoundTrip != null && cRoundTrip.HdrLength == Trampoline.COMPACT_HDR_LEN && cRoundTrip.RegionLength == Trampoline.COMPACT_REGION_LEN && cRoundTrip.ProbeOffsetInRegion == 0x7dc,
+                "AppliedPlan Compact HdrLength/RegionLength JSON round-trip");
+            Assert(MusePatcher.TryReconstructPlanFromApplied(cRoundTrip, 991, 123, cMmfBase, cHdrAddr, out var reconPlan) &&
+                   !reconPlan.Ok &&
+                   reconPlan.HdrLength == Trampoline.COMPACT_HDR_LEN &&
+                   reconPlan.HdrCreateTableOff == Trampoline.COMPACT_HDR_CREATE_TABLE_OFF &&
+                   reconPlan.ProbeOffset == 0x139c1cu &&
+                   reconPlan.ProbeOffsetInRegion == 0x7dc &&
+                   reconPlan.RegionLength == Trampoline.COMPACT_REGION_LEN &&
+                   reconPlan.SwChannelsVaddr == 0x14c430u,
+                "TryReconstructPlanFromApplied must preserve exact Tier-2 1,184 B geometry so UpdateLiveHdr never overwrites Code3BHelper");
+            byte[] reconHdr = Trampoline.BuildHdr(cMmfBase, cHdrAddr, syms, maxStrCfg, pMaxStr, mmpcmReady: true, hdrSeq: 14u, fwPlan: reconPlan);
+            Assert(reconHdr.Length == Trampoline.COMPACT_HDR_LEN &&
+                   BitConverter.ToUInt32(reconHdr, 0xfc) == ((cMmfBase + 0x139c1cu) | 1u),
+                "Reconstructed Tier-2 plan BuildHdr must emit 1,184 B HDR and exact 0x139c1c|1 probeFnAddr");
+            Assert(!MusePatcher.TryReconstructPlanFromApplied(null, 991, 123, cMmfBase, cHdrAddr, out _) &&
+                   !MusePatcher.TryReconstructPlanFromApplied(cRoundTrip, 992, 123, cMmfBase, cHdrAddr, out _) &&
+                   !MusePatcher.TryReconstructPlanFromApplied(cRoundTrip, 991, 999, cMmfBase, cHdrAddr, out _) &&
+                   !MusePatcher.TryReconstructPlanFromApplied(cRoundTrip, 991, 123, cMmfBase, cHdrAddr + 16u, out _) &&
+                   !MusePatcher.TryReconstructPlanFromApplied(new MusePatcher.AppliedPlan { Pid = 991, StartTime = 123, RegionAddress = cMmfBase + 0x139440UL, HdrAddress = cHdrAddr, HdrLength = 0 }, 991, 123, cMmfBase, cHdrAddr, out _),
+                "TryReconstructPlanFromApplied must fail closed on missing/mismatched AppliedPlan");
+
+            // DeviceCapabilities Fingerprint refresh on OtaBlocked -> tv-dsp-only transition
+            var failCaps = DeviceCapabilities.CreateDefault();
+            failCaps.PatchMode = "breakthrough-b";
+            failCaps.Fingerprint = failCaps.BuildFingerprintSummary();
+            Assert(failCaps.Fingerprint.Contains("mode=breakthrough-b;"), "Initial fingerprint mode=breakthrough-b");
+            failCaps.PatchMode = "tv-dsp-only";
+            failCaps.FailClosedReason = "semantic-mismatch:mmf-rxp-cave-not-found";
+            failCaps.Fingerprint = failCaps.BuildFingerprintSummary();
+            Assert(failCaps.Fingerprint.Contains("mode=tv-dsp-only;") && !failCaps.Fingerprint.Contains("mode=breakthrough-b;"),
+                "Fail-closed tv-dsp-only transition must refresh Fingerprint to mode=tv-dsp-only");
+
+            // 23c. Offline multi-firmware discovery (S90C, S95H, 2024 S85D T-PTMDAKUC-0090) + 4-byte cave alignment fallback + S85D sdp_alsa.ko
+            const string s95hMmf = @"E:\tmp\s95h-issue1\rootfs\usr\lib\libmmfplayer.so.0.0.0";
+            const string s95hFf  = @"E:\tmp\s95h-issue1\rootfs\usr\lib\gstreamer-1.0\libgstffmpeg.so";
+            const string s95hMmp = @"E:\tmp\s95h-issue1\rootfs\usr\lib\gstreamer-1.0\libgstmmpcmsink.so";
+            if (File.Exists(s95hMmf) && File.Exists(s95hFf) && File.Exists(s95hMmp))
+            {
+                var p95 = SemanticPatcher.DiscoverFromFiles(s95hMmf, s95hFf, s95hMmp);
+                Assert(p95.Ok && p95.FirmwareId == "s95h-tizen9" && p95.HdrLength == Trampoline.HDR_LEN &&
+                       p95.RegionLength == Trampoline.REGION_LEN && p95.AllPatches.Count == 37 && p95.DegradedOptional.Count == 0,
+                    $"S95H Tier-1 regression check failed: ok={p95.Ok} err={p95.Error} hdr={p95.HdrLength}");
+            }
+
+            const string s85dMmf  = @"E:\tmp\s85d_issue4\extracted\usr\lib\libmmfplayer.so.0.0.0";
+            const string s85dFf   = @"E:\tmp\s85d_issue4\extracted\usr\lib\gstreamer-1.0\libgstffmpeg.so";
+            const string s85dMmp  = @"E:\tmp\s85d_issue4\extracted\usr\lib\gstreamer-1.0\libgstmmpcmsink.so";
+            const string s85dAlsa = @"E:\tmp\s85d_issue4\extracted\lib\modules\5.4.249\kernel\soc\sdp_alsa.ko";
+            if (File.Exists(s85dMmf) && File.Exists(s85dFf) && File.Exists(s85dMmp))
+            {
+                byte[] mmf85 = File.ReadAllBytes(s85dMmf);
+                byte[] ff85  = File.ReadAllBytes(s85dFf);
+                byte[] mmp85 = File.ReadAllBytes(s85dMmp);
+                string mmf85Sha = Compat.Sha256HexLower(mmf85);
+                string ff85Sha  = Compat.Sha256HexLower(ff85);
+                string mmp85Sha = Compat.Sha256HexLower(mmp85);
+
+                var p85 = SemanticPatcher.DiscoverFromBuffers(s85dMmf, mmf85, mmf85Sha, s85dFf, ff85, ff85Sha, s85dMmp, mmp85, mmp85Sha);
+                Assert(p85.Ok && p85.FirmwareId == "semantic-a9aaaf97" && p85.DiscoveryMode == "semantic-dynamic",
+                    $"S85D discovery failed: ok={p85.Ok} err={p85.Error} id={p85.FirmwareId}");
+                Assert(p85.RegionStart == 0x139440u && p85.HdrOffset == 0x139600u && p85.HdrLength == Trampoline.COMPACT_HDR_LEN &&
+                       p85.HdrCreateTableOff == Trampoline.COMPACT_HDR_CREATE_TABLE_OFF && p85.ProbeOffset == 0x139c1cu &&
+                       p85.RegionLength == Trampoline.COMPACT_REGION_LEN && p85.AllPatches.Count == 37 && p85.DegradedOptional.Count == 0,
+                    $"S85D Tier-2 layout mismatch: reg=0x{p85.RegionStart:x} len={p85.RegionLength} hdr={p85.HdrLength} patches={p85.AllPatches.Count}");
+                Assert(Compat.ToHexString(p85.Code3B.AsSpan(0x56, 4).ToArray()) == "07F26449", "S85D Code3B+0x56 must encode addw sb, r7, #0x464");
+                Assert(SemanticPatcher.TryDecodeBL(p85.Code3B, 0x9cu, p85.RegionStart + 0x9cu, out uint blHelperTgt) &&
+                       blHelperTgt == p85.RegionStart + (uint)p85.Helper3BOffsetInRegion,
+                    $"S85D Code3B+0x9c BL target 0x{blHelperTgt:x} != 0x{p85.RegionStart + (uint)p85.Helper3BOffsetInRegion:x}");
+
+                // 4-byte cave alignment fallback: shrink S85D cave tail so 16-byte-aligned 0x139440..0x139d86 fails,
+                // leaving exact 2,374 B at 4-byte-aligned 0x13943c..0x139d82!
+                byte[] mmf4Align = (byte[])mmf85.Clone();
+                for (int k = 0x13943c + Trampoline.COMPACT_REGION_LEN; k < 0x139da8; k++) mmf4Align[k] = 0xCC;
+                var p85Align4 = SemanticPatcher.DiscoverFromBuffers("s85d-align4", mmf4Align, "align4", s85dFf, ff85, ff85Sha, s85dMmp, mmp85, mmp85Sha);
+                Assert(p85Align4.Ok && p85Align4.RegionStart == 0x13943cu && p85Align4.HdrOffset == 0x1395fcu &&
+                       p85Align4.ProbeOffset == 0x139c18u && p85Align4.RegionLength == Trampoline.COMPACT_REGION_LEN && p85Align4.AllPatches.Count == 37,
+                    $"4-byte cave alignment fallback failed: ok={p85Align4.Ok} err={p85Align4.Error} reg=0x{p85Align4.RegionStart:x}");
+
+                // 1 byte too tight (2,373 B < 2,374 B) -> MUST fail closed with mmf-rxp-cave-not-found!
+                mmf4Align[0x13943c + Trampoline.COMPACT_REGION_LEN - 1] = 0xCC;
+                var p85TooSmall = SemanticPatcher.DiscoverFromBuffers("s85d-tight", mmf4Align, "tight", s85dFf, ff85, ff85Sha, s85dMmp, mmp85, mmp85Sha);
+                Assert(!p85TooSmall.Ok && p85TooSmall.Error == "semantic-mismatch:mmf-rxp-cave-not-found",
+                    $"2,373 B cave must fail closed, got ok={p85TooSmall.Ok} err={p85TooSmall.Error}");
+            }
+
+            if (File.Exists(s85dAlsa) && File.Exists(@"E:\tmp\hdmi_ref\cmac.ko") && File.Exists(@"E:\tmp\hdmi_ref\sdp_hdmi.ko"))
+            {
+                var pAlsa85 = AlsaKernelDiscovery.DiscoverFromFiles(@"E:\tmp\hdmi_ref\cmac.ko", s85dAlsa, @"E:\tmp\hdmi_ref\sdp_hdmi.ko", computeSha256: true);
+                Assert(pAlsa85.Ok && pAlsa85.AnchorSymOff == 0x1f478u && pAlsa85.SpdifOutFormatGetOff == 0x6a68u &&
+                       pAlsa85.SpdifBypassRelOff == 0xa0u && pAlsa85.PrevSpdifBypassRelOff == 0x28u &&
+                       pAlsa85.HasDebugfsExports && pAlsa85.HasCopyUserExports,
+                    $"2024 S85D sdp_alsa.ko discovery failed: ok={pAlsa85.Ok} reason={pAlsa85.FailClosedReason}");
+                byte[] sp85Ko = KoHollower.BuildSpatialRingModule(pAlsa85);
+                Assert(sp85Ko.Length > 2000 && sp85Ko.Length < 32768, $"S85D vab_spatial.ko unexpected size: {sp85Ko.Length}");
+            }
+        }
+
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             ok = true,

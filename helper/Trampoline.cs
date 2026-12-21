@@ -176,6 +176,16 @@ public static class Trampoline
     public const uint OFF_PROBE_CODE        = 0x139c3c; // 362 B (-> 0x139da6, same 4 KiB page < 0x139da8)
     public const int  REGION_LEN            = (int)(OFF_PROBE_CODE - OFF_3B_CODE) + 362; // 2502 B
 
+    // Compact self-contained single-page HDR layout for firmwares with tighter r-xp tail zero-caves
+    // (e.g. 2024 S85D T-PTMDAKUC-0090: seg_end=0x13943c..0x139da8 = 2,412 B < 2,502 B):
+    //   - Pre-HDR code:  448 B (0x000..0x1c0, unchanged)
+    //   - Compact HDR: 1,184 B (0x4a0; StringPool +0x120..+0x463, CreateTable @ +0x464..+0x49f)
+    //   - Post-HDR code: 742 B (Code3BHelper @ +0x660, AttachProbe @ +0x76c, CodeProbe @ +0x7dc..+0x946)
+    //   - Total COMPACT_REGION_LEN = 2,374 B (0x946), fitting inside a single 4 KiB page with 34..38 B cave headroom on S85D.
+    public const int  COMPACT_HDR_CREATE_TABLE_OFF = 0x464;
+    public const int  COMPACT_HDR_LEN              = 0x4a0; // 1,184 B (16-byte aligned)
+    public const int  COMPACT_REGION_LEN           = (int)(OFF_HDR - OFF_3B_CODE) + COMPACT_HDR_LEN + 268 + 112 + 362; // 2,374 B
+
     // Verified 4-byte writable rw-p cell immediately past .bss end (0x14c430; on-disk ELF shdr table offset 0x13c430,
     // strictly before glibc dl-minimal-malloc @ 0x14c778; restored byte-for-byte to disk bytes on RestoreToStock!)
     public const uint OFF_SW_CHANNELS_RW    = 0x14c430;
@@ -467,8 +477,9 @@ public static class Trampoline
 
     public static byte[] BuildInitRegion(byte[] initialHdr, ResolvedFirmwarePlan? fwPlan = null)
     {
-        if (initialHdr.Length != HDR_LEN)
-            throw new ArgumentException($"HDR must be {HDR_LEN} bytes, got {initialHdr.Length}");
+        int expectedHdrLen = fwPlan != null && fwPlan.HdrLength > 0 ? fwPlan.HdrLength : HDR_LEN;
+        if (initialHdr.Length != expectedHdrLen)
+            throw new ArgumentException($"HDR must be {expectedHdrLen} bytes, got {initialHdr.Length}");
         byte[] c3b       = fwPlan?.Code3B?.Length > 0 ? fwPlan.Code3B : Code3B;
         byte[] cApAc3    = fwPlan?.CodeAutoplugAc3?.Length > 0 ? fwPlan.CodeAutoplugAc3 : CodeAutoplugAc3;
         byte[] c3a       = fwPlan?.Code3A?.Length > 0 ? fwPlan.Code3A : Code3A;
@@ -481,7 +492,12 @@ public static class Trampoline
         byte[] cAttach   = fwPlan?.AttachProbe?.Length > 0 ? fwPlan.AttachProbe : AttachProbe;
         byte[] cProbe    = fwPlan?.CodeProbe?.Length > 0 ? fwPlan.CodeProbe : CodeProbe;
 
-        byte[] region = new byte[REGION_LEN];
+        int regionLen = fwPlan != null && fwPlan.RegionLength > 0 ? fwPlan.RegionLength : REGION_LEN;
+        int helperRel = fwPlan != null && fwPlan.Helper3BOffsetInRegion > 0 ? fwPlan.Helper3BOffsetInRegion : (int)(OFF_3B_HELPER_CODE - OFF_3B_CODE);
+        int attachRel = fwPlan != null && fwPlan.AttachProbeOffsetInRegion > 0 ? fwPlan.AttachProbeOffsetInRegion : (int)(OFF_ATTACH_PROBE_CODE - OFF_3B_CODE);
+        int probeRel  = fwPlan != null && fwPlan.ProbeOffsetInRegion > 0 ? fwPlan.ProbeOffsetInRegion : (int)(OFF_PROBE_CODE - OFF_3B_CODE);
+
+        byte[] region = new byte[regionLen];
         Array.Copy(c3b,        0, region, 0,                                           c3b.Length);
         Array.Copy(cApAc3,     0, region, (int)(OFF_AUTOPLUG_AC3_CODE - OFF_3B_CODE),  cApAc3.Length);
         Array.Copy(c3a,        0, region, (int)(OFF_3A_CODE - OFF_3B_CODE),            c3a.Length);
@@ -489,11 +505,11 @@ public static class Trampoline
         Array.Copy(cIni,       0, region, (int)(OFF_INI_CODE - OFF_3B_CODE),           cIni.Length);
         Array.Copy(cTrkCap,    0, region, (int)(OFF_TRACKCAP_CODE - OFF_3B_CODE),      cTrkCap.Length);
         Array.Copy(cTrkInfo,   0, region, (int)(OFF_TRACKINFOCAP_CODE - OFF_3B_CODE),  cTrkInfo.Length);
-        Array.Copy(initialHdr, 0, region, (int)(OFF_HDR - OFF_3B_CODE),                HDR_LEN);
+        Array.Copy(initialHdr, 0, region, (int)(OFF_HDR - OFF_3B_CODE),                expectedHdrLen);
         Array.Copy(cSetArg,    0, region, (int)(OFF_SETARGDUP_CODE - OFF_3B_CODE),     cSetArg.Length);
-        Array.Copy(c3bHelp,    0, region, (int)(OFF_3B_HELPER_CODE - OFF_3B_CODE),     c3bHelp.Length);
-        Array.Copy(cAttach,    0, region, (int)(OFF_ATTACH_PROBE_CODE - OFF_3B_CODE),  cAttach.Length);
-        Array.Copy(cProbe,     0, region, (int)(OFF_PROBE_CODE - OFF_3B_CODE),         cProbe.Length);
+        Array.Copy(c3bHelp,    0, region, helperRel,                                   c3bHelp.Length);
+        Array.Copy(cAttach,    0, region, attachRel,                                   cAttach.Length);
+        Array.Copy(cProbe,     0, region, probeRel,                                    cProbe.Length);
         return region;
     }
 
@@ -763,12 +779,15 @@ public static class Trampoline
         uint spatialTapFnAddr = 0u)
     {
         cfg.Clamp();
-        byte[] buf = new byte[HDR_LEN];
+        int hdrLen = fwPlan != null && fwPlan.HdrLength > 0 ? fwPlan.HdrLength : HDR_LEN;
+        int createTableOff = fwPlan != null && fwPlan.HdrCreateTableOff > 0 ? fwPlan.HdrCreateTableOff : HDR_CREATE_TABLE_OFF;
+        bool compactStrings = hdrLen < HDR_LEN;
+        byte[] buf = new byte[hdrLen];
         using var ms = new MemoryStream(buf);
         using var bw = new BinaryWriter(ms);
 
         // StringPool starts at +0x120 (immediately after 96-byte Live Probe & Extended Table @ +0xc0..+0x11f)
-        // and ends strictly before CreateTable @ HDR_CREATE_TABLE_OFF (+0x4e0).
+        // and ends strictly before CreateTable @ createTableOff (+0x4e0 standard / +0x464 compact).
         // Add ALL fixed/constant strings FIRST in deterministic order so CreateTable & PropTable string addresses
         // remain 100% immutable across UpdateLiveHdr calls!
         int strCursor = 0x120;
@@ -778,8 +797,8 @@ public static class Trampoline
             if (strCache.TryGetValue(s, out uint existing)) return existing;
             uint addr = hdrMuseAddr + (uint)strCursor;
             byte[] bytes = Encoding.ASCII.GetBytes(s);
-            if (strCursor + bytes.Length + 1 > HDR_CREATE_TABLE_OFF)
-                throw new InvalidOperationException($"HDR StringPool overflow at {strCursor} + {bytes.Length + 1} > {HDR_CREATE_TABLE_OFF}");
+            if (strCursor + bytes.Length + 1 > createTableOff)
+                throw new InvalidOperationException($"HDR StringPool overflow at {strCursor} + {bytes.Length + 1} > {createTableOff}");
             Array.Copy(bytes, 0, buf, strCursor, bytes.Length);
             buf[strCursor + bytes.Length] = 0;
             strCursor += bytes.Length + 1;
@@ -787,65 +806,144 @@ public static class Trampoline
             return addr;
         }
 
-        // Fixed/deterministic constant strings first
-        uint mixMatrixPropPtr = AddStr("mix-matrix");
-        uint volumePropPtr    = AddStr("volume");
-        uint capsPropPtr      = AddStr("caps");
-        uint enabledPropPtr   = AddStr("enabled");
-        uint truePtr          = AddStr("true");
-        uint falsePtr         = AddStr("false");
-        uint ditheringPropPtr = AddStr("dithering");
-        uint zeroStrPtr       = AddStr("0");
-        uint sinkStrPtr       = AddStr("sink");
-        uint channelsStrPtr   = AddStr("channels");
-        uint emptyMxPtr       = AddStr("<>");
-        uint frPropPtr        = AddStr("fast-rendering");
-        uint capsS24Ptr       = AddStr("audio/x-raw,format=S24LE,layout=interleaved");
-        uint capsF32AutoPtr   = AddStr("audio/x-raw,format=F32LE,layout=interleaved");
-        uint capsF32DownPtr   = AddStr("audio/x-raw,format=F32LE,layout=interleaved,channels=2");
-        uint capsF32Ch6Ptr    = AddStr("audio/x-raw,format=F32LE,layout=interleaved,channels=6");
-
-        // Pre-populate CreateTable factory/name strings so their addresses never move
-        AddStr("audiobuffersplit");
-        AddStr("vab-split");
-        AddStr("vab-vol");
-        AddStr("rglimiter");
-        AddStr("vab-lim");
-        AddStr("audioconvert");
-        AddStr("vab-conv2");
-        AddStr("capsfilter");
-        AddStr("vab-caps-s24");
-
         bool isStereoDownmix = string.Equals(plan.OutputMode, "stereo-downmix", StringComparison.Ordinal);
-
-        // Option 2a: When enabled, ALWAYS instantiate DSP slots so Bit-Exact (volume=1.0, rglimiter.enabled=false,
-        // mix-matrix=<>, vab-conv2 dithering=0) is mathematically 24-bit exact (S24LE -> F32LE -> S24LE) and ALL presets,
-        // Dialog Boost, Gain, Limiter, and Auto MCH <-> Stereo Downmix switch live in 0 ms via Tier 1 probe!
-        // When libgstaudiobuffersplit.so is available, prepend free 0-xref slot 7 ("vab-split", default 20 ms = 1/50 s,
-        // gapless=false, strict-buffer-size=false) to coalesce 1,200 buf/s TrueHD 40-sample AUs into 50 buf/s
-        // (100% bit-exact across 2.0/5.1/7.1 48/96 kHz, cutting real-time multiqueue-src CPU by ~33% & wakeups 14-24x).
         bool runCode3B = cfg.Enabled;
-        var creates = !runCode3B
-            ? Array.Empty<(uint slot, string factory, string name)>()
-            : audioBufferSplitAvailable
-                ? new (uint slot, string factory, string name)[]
-                {
-                    (7,  "audiobuffersplit", "vab-split"),
-                    (8,  "volume",           "vab-vol"),
-                    (17, "rglimiter",        "vab-lim"),
-                    (15, "audioconvert",     "vab-conv2"),
-                    (16, "capsfilter",       "vab-caps-s24"),
-                }
-                : new (uint slot, string factory, string name)[]
-                {
-                    (8,  "volume",           "vab-vol"),
-                    (17, "rglimiter",        "vab-lim"),
-                    (15, "audioconvert",     "vab-conv2"),
-                    (16, "capsfilter",       "vab-caps-s24"),
-                };
 
-        uint slot9CapsPtr     = isStereoDownmix ? capsF32DownPtr : capsF32AutoPtr;
-        uint slot9Pad6CapsPtr = isStereoDownmix ? capsF32DownPtr : capsF32Ch6Ptr;
+        uint mixMatrixPropPtr;
+        uint volumePropPtr;
+        uint capsPropPtr;
+        uint enabledPropPtr;
+        uint truePtr;
+        uint falsePtr;
+        uint ditheringPropPtr;
+        uint zeroStrPtr;
+        uint sinkStrPtr;
+        uint channelsStrPtr;
+        uint emptyMxPtr;
+        uint frPropPtr;
+        uint capsS24Ptr;
+        uint capsF32AutoPtr;
+        uint slot9CapsPtr;
+        uint slot9Pad6CapsPtr;
+        uint volBasePtr;
+        (uint slot, uint factoryPtr, uint namePtr)[] creates;
+
+        if (!compactStrings)
+        {
+            // Standard 1,312 B HDR layout (byte-for-byte identical to baseline)
+            mixMatrixPropPtr = AddStr("mix-matrix");
+            volumePropPtr    = AddStr("volume");
+            capsPropPtr      = AddStr("caps");
+            enabledPropPtr   = AddStr("enabled");
+            truePtr          = AddStr("true");
+            falsePtr         = AddStr("false");
+            ditheringPropPtr = AddStr("dithering");
+            zeroStrPtr       = AddStr("0");
+            sinkStrPtr       = AddStr("sink");
+            channelsStrPtr   = AddStr("channels");
+            emptyMxPtr       = AddStr("<>");
+            frPropPtr        = AddStr("fast-rendering");
+            capsS24Ptr       = AddStr("audio/x-raw,format=S24LE,layout=interleaved");
+            capsF32AutoPtr   = AddStr("audio/x-raw,format=F32LE,layout=interleaved");
+            uint capsF32DownPtr = AddStr("audio/x-raw,format=F32LE,layout=interleaved,channels=2");
+            uint capsF32Ch6Ptr  = AddStr("audio/x-raw,format=F32LE,layout=interleaved,channels=6");
+
+            // Pre-populate CreateTable factory/name strings so their addresses never move
+            uint facSplitPtr = AddStr("audiobuffersplit");
+            uint nmSplitPtr  = AddStr("vab-split");
+            uint nmVolPtr    = AddStr("vab-vol");
+            uint facLimPtr   = AddStr("rglimiter");
+            uint nmLimPtr    = AddStr("vab-lim");
+            uint facConvPtr  = AddStr("audioconvert");
+            uint nmConvPtr   = AddStr("vab-conv2");
+            uint facCapsPtr  = AddStr("capsfilter");
+            uint nmCapsPtr   = AddStr("vab-caps-s24");
+
+            creates = !runCode3B
+                ? Array.Empty<(uint slot, uint factoryPtr, uint namePtr)>()
+                : audioBufferSplitAvailable
+                    ? new (uint slot, uint factoryPtr, uint namePtr)[]
+                    {
+                        (7,  facSplitPtr,   nmSplitPtr),
+                        (8,  volumePropPtr, nmVolPtr),
+                        (17, facLimPtr,     nmLimPtr),
+                        (15, facConvPtr,    nmConvPtr),
+                        (16, facCapsPtr,    nmCapsPtr),
+                    }
+                    : new (uint slot, uint factoryPtr, uint namePtr)[]
+                    {
+                        (8,  volumePropPtr, nmVolPtr),
+                        (17, facLimPtr,     nmLimPtr),
+                        (15, facConvPtr,    nmConvPtr),
+                        (16, facCapsPtr,    nmCapsPtr),
+                    };
+
+            slot9CapsPtr     = isStereoDownmix ? capsF32DownPtr : capsF32AutoPtr;
+            slot9Pad6CapsPtr = isStereoDownmix ? capsF32DownPtr : capsF32Ch6Ptr;
+            // Bug Fix #1: volBasePtr (HDR+0x2c, used for SW 1.0/2.0 streams) MUST ALWAYS be 0 dB unity ("1.000000")
+            // so stereo/mono SW streams NEVER get slammed with +6 dB MCH TV parity gain!
+            volBasePtr       = AddStr("1.000000");
+        }
+        else
+        {
+            // Self-contained 1,184 B Compact HDR layout (zero external pointers; reuses inline HDR gaps & C-string tails):
+            //   - HDR+0x4d: "sink\0" (tail of "mmpcmsink\0" @ +0x48..+0x51)
+            //   - HDR+0x52: "0\0"    (unused 2 B pad in 12 B sinkName @ +0x48..+0x53)
+            //   - HDR+0x75: "<>\0"   (unused 3 B pad after "8/375\0" @ +0x6f..+0x74)
+            sinkStrPtr       = hdrMuseAddr + 0x4du;
+            zeroStrPtr       = hdrMuseAddr + 0x52u;
+            emptyMxPtr       = hdrMuseAddr + 0x75u;
+
+            mixMatrixPropPtr = AddStr("mix-matrix");   // +9 -> "x\0"
+            volumePropPtr    = AddStr("volume");       // +5 -> "e\0"
+            capsPropPtr      = AddStr("caps");
+            enabledPropPtr   = AddStr("enabled");      // +6 -> "d\0"
+            truePtr          = AddStr("true");
+            falsePtr         = AddStr("false");
+            ditheringPropPtr = AddStr("dithering");    // +8 -> "g\0"
+            channelsStrPtr   = AddStr("channels");
+            frPropPtr        = AddStr("fast-rendering");
+            capsS24Ptr       = AddStr("audio/x-raw,format=S24LE,layout=interleaved");
+            capsF32AutoPtr   = AddStr("audio/x-raw,format=F32LE,layout=interleaved");
+            uint facSplitPtr = AddStr("audiobuffersplit");
+            uint facLimPtr   = AddStr("rglimiter");    // +8 -> "r\0"
+            uint facConvPtr  = AddStr("audioconvert");
+            uint facCapsPtr  = AddStr("capsfilter");
+            volBasePtr       = AddStr("1");            // exact IEEE-754 1.0 unity for SW 1.0/2.0
+
+            creates = !runCode3B
+                ? Array.Empty<(uint slot, uint factoryPtr, uint namePtr)>()
+                : audioBufferSplitAvailable
+                    ? new (uint slot, uint factoryPtr, uint namePtr)[]
+                    {
+                        (7,  facSplitPtr,   mixMatrixPropPtr + 9u),
+                        (8,  volumePropPtr, volumePropPtr + 5u),
+                        (17, facLimPtr,     facLimPtr + 8u),
+                        (15, facConvPtr,    ditheringPropPtr + 8u),
+                        (16, facCapsPtr,    enabledPropPtr + 6u),
+                    }
+                    : new (uint slot, uint factoryPtr, uint namePtr)[]
+                    {
+                        (8,  volumePropPtr, volumePropPtr + 5u),
+                        (17, facLimPtr,     facLimPtr + 8u),
+                        (15, facConvPtr,    ditheringPropPtr + 8u),
+                        (16, facCapsPtr,    enabledPropPtr + 6u),
+                    };
+
+            if (isStereoDownmix)
+            {
+                uint capsF32DownPtr = AddStr("audio/x-raw,format=F32LE,layout=interleaved,channels=2");
+                slot9CapsPtr     = capsF32DownPtr;
+                slot9Pad6CapsPtr = capsF32DownPtr;
+            }
+            else
+            {
+                uint capsF32Ch6Ptr = AddStr("audio/x-raw,format=F32LE,layout=interleaved,channels=6");
+                slot9CapsPtr     = capsF32AutoPtr;
+                slot9Pad6CapsPtr = capsF32Ch6Ptr;
+            }
+        }
+
         bool limActive = plan.EnableDsp && plan.LimiterEnabled && (plan.BaseGainDb > 0.05 || plan.DialogBoostDb > 0.05);
         uint limValPtr = limActive ? truePtr : falsePtr;
 
@@ -872,9 +970,6 @@ public static class Trampoline
         uint mx5Ptr = emptyMxPtr;
         uint mx6Ptr = emptyMxPtr;
         uint mx8Ptr = emptyMxPtr;
-        // Bug Fix #1: volBasePtr (HDR+0x2c, used for SW 1.0/2.0 streams) MUST ALWAYS be 0 dB unity ("1.000000")
-        // so stereo/mono SW streams NEVER get slammed with +6 dB MCH TV parity gain!
-        uint volBasePtr = AddStr("1.000000");
         uint volMchParityPtr;
         uint volDialogPtr;
 
@@ -980,12 +1075,19 @@ public static class Trampoline
 
         byte[] sinkName = new byte[12];
         Encoding.ASCII.GetBytes("mmpcmsink").CopyTo(sinkName, 0);
-        bw.Write(sinkName); // +0x48..+0x53 ("mmpcmsink\0\0\0")
+        if (compactStrings) sinkName[10] = (byte)'0'; // +0x52..+0x53 = "0\0"
+        bw.Write(sinkName); // +0x48..+0x53 ("mmpcmsink\0\0\0" standard / "mmpcmsink\00\0" compact)
         bw.Write(mmpcmReady ? 1u : 0u); // +0x54..+0x57 mmpcmReady handshake flag
 
         // Reclaimed 48 B gap @ +0x58..+0x87 ([M6]/[M3]/[M2] + HW Spatial flags/fnptrs @ +0x78..+0x83, 0 B taken from StringPool!)
         Encoding.ASCII.GetBytes("output-buffer-duration").CopyTo(buf, 0x58); // +0x58..+0x6e (23 B incl. NUL)
         Encoding.ASCII.GetBytes("8/375").CopyTo(buf, 0x6f);                  // +0x6f..+0x74 ( 6 B incl. NUL)
+        if (compactStrings)
+        {
+            buf[0x75] = (byte)'<';
+            buf[0x76] = (byte)'>';
+            buf[0x77] = 0; // +0x75..+0x77 = "<>\0"
+        }
         ms.Position = 0x78;
         uint hwSpFlags = ComputeHwSpatialFlags(cfg, spatialRingReady);
         bw.Write(hwSpFlags);                                           // +0x78..+0x7b hwSpatialFlags (0 when off/fail-closed)
@@ -993,15 +1095,15 @@ public static class Trampoline
         bw.Write(hwSpFlags != 0u ? spatialTapFnAddr : 0u);             // +0x80..+0x83 CodeSpatialTap|1
         bw.Write(falsePtr); // +0x84..+0x87 falsePtr ("false" for [M2] 1.0/2.0 rglimiter disable)
 
-        // CreateTable @ +0x4e0 (up to 5 * 12 B = 60 B -> +0x4e0..+0x51b)
+        // CreateTable @ createTableOff (+0x4e0 standard / +0x464 compact; up to 5 * 12 B = 60 B)
         if (creates.Length > HDR_CREATE_TABLE_MAX)
             throw new InvalidOperationException($"HDR CreateTable overflow: {creates.Length} > {HDR_CREATE_TABLE_MAX}");
-        ms.Position = HDR_CREATE_TABLE_OFF;
+        ms.Position = createTableOff;
         foreach (var c in creates)
         {
             bw.Write(c.slot);
-            bw.Write(AddStr(c.factory));
-            bw.Write(AddStr(c.name));
+            bw.Write(c.factoryPtr);
+            bw.Write(c.namePtr);
         }
 
         ms.Position = 0x88;
@@ -1034,8 +1136,11 @@ public static class Trampoline
         bw.Write(enabledPropPtr);                   // +0xf0
         bw.Write(limValPtr);                        // +0xf4
         bw.Write(isStereoDownmix ? 1u : 0u);        // +0xf8 outputModeId (0 = auto-mch, 1 = stereo-downmix)
+        uint probeRelFrom3B = fwPlan != null && fwPlan.ProbeOffsetInRegion > 0
+            ? (uint)fwPlan.ProbeOffsetInRegion
+            : SemanticPatcher.REL_PROBE_CODE;
         uint probeMuseAddr = fwPlan != null
-            ? (hdrMuseAddr - SemanticPatcher.REL_HDR + SemanticPatcher.REL_PROBE_CODE)
+            ? (hdrMuseAddr - SemanticPatcher.REL_HDR + probeRelFrom3B)
             : (mmfBase + OFF_PROBE_CODE);
         uint swChAddr = swChRuntimeAddr ?? (mmfBase + (fwPlan != null ? fwPlan.SwChannelsVaddr : OFF_SW_CHANNELS_RW));
         bw.Write(probeMuseAddr | 1u);               // +0xfc probeFnAddr (Thumb bit 0 set!)

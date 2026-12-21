@@ -31,9 +31,20 @@ public sealed class ResolvedFirmwarePlan
 
     public uint RegionStart { get; set; }
     public uint HdrOffset { get; set; }
+    public int HdrLength { get; set; } = Trampoline.HDR_LEN;
+    public int HdrCreateTableOff { get; set; } = Trampoline.HDR_CREATE_TABLE_OFF;
     public uint ProbeOffset { get; set; }
-    public int RegionLength { get; set; } = Trampoline.REGION_LEN;
-    public int ProbeOffsetInRegion => (int)(ProbeOffset - RegionStart);
+    public int Helper3BOffsetInRegion => (int)SemanticPatcher.REL_HDR + HdrLength;
+    public int AttachProbeOffsetInRegion => Helper3BOffsetInRegion + 268; // 266 B Code3BHelper + 2 B pad
+    public int ProbeOffsetInRegion => ProbeOffset > RegionStart
+        ? (int)(ProbeOffset - RegionStart)
+        : (AttachProbeOffsetInRegion + Trampoline.AttachProbe.Length);
+    private int _regionLength;
+    public int RegionLength
+    {
+        get => _regionLength > 0 ? _regionLength : (ProbeOffsetInRegion + Trampoline.CodeProbe.Length);
+        set => _regionLength = value;
+    }
 
     public uint SwChannelsVaddr { get; set; }
     public uint SwChannelsDiskOffset { get; set; }
@@ -463,14 +474,25 @@ public static class SemanticPatcher
         if (!elf.PltByName.TryGetValue("mm_player_get_position", out uint pltGetPos))
             return (false, "mmf-plt-get-position-missing", corePatches);
 
-        // B. Allocate single-page r-xp zero-cave (Trampoline.REGION_LEN = 2502 B, 16-byte aligned, strictly inside one mapped 4 KiB page)
+        // B. Allocate single-page r-xp zero-cave strictly inside one mapped 4 KiB page:
+        //    - Tier 1: full 2,502 B cave (HDR_LEN = 1,312 B, e.g. S90C / S95H)
+        //    - Tier 2: compact 2,374 B cave (COMPACT_HDR_LEN = 1,184 B, e.g. 2024 S85D T-PTMDAKUC-0090 w/ 2,412 B cave)
+        int hdrLen = Trampoline.HDR_LEN;
+        int hdrCreateTableOff = Trampoline.HDR_CREATE_TABLE_OFF;
         if (!TryFindSinglePageZeroCave(elf, Trampoline.REGION_LEN, Trampoline.OFF_3B_CODE, out uint regionStart, out uint regionVa))
-            return (false, "mmf-rxp-cave-not-found", corePatches);
+        {
+            hdrLen = Trampoline.COMPACT_HDR_LEN;
+            hdrCreateTableOff = Trampoline.COMPACT_HDR_CREATE_TABLE_OFF;
+            if (!TryFindSinglePageZeroCave(elf, Trampoline.COMPACT_REGION_LEN, 0u, out regionStart, out regionVa))
+                return (false, "mmf-rxp-cave-not-found", corePatches);
+        }
 
         plan.RegionStart = regionStart;
         plan.HdrOffset = regionStart + REL_HDR;
-        plan.ProbeOffset = regionStart + REL_PROBE_CODE;
-        plan.RegionLength = Trampoline.REGION_LEN;
+        plan.HdrLength = hdrLen;
+        plan.HdrCreateTableOff = hdrCreateTableOff;
+        plan.ProbeOffset = regionStart + (uint)(plan.AttachProbeOffsetInRegion + Trampoline.AttachProbe.Length);
+        plan.RegionLength = plan.ProbeOffsetInRegion + Trampoline.CodeProbe.Length;
 
         // C. Locate .bss swCh 4-byte cell (4-byte aligned p_vaddr + p_memsz of PT_LOAD[rw-p])
         if (!TryFindSwChannelsCell(elf, out uint swChVa, out uint swChDiskOff, out byte[] swChStock))
@@ -907,12 +929,34 @@ public static class SemanticPatcher
         // --- 8. mmf_q2_5m_1..4 & mmf_q2_cap_2..3 (optional degradable) ---
         DiscoverQueue2Patches(elf, corePatches, plan.DegradedOptional);
 
-        // --- 9. Relocate Trampoline code blobs (Code3B, CodeAutoplugAc3, Code3A, CodeWaitMmpcm) ---
+        // --- 9. Relocate Trampoline code blobs (Code3B, CodeAutoplugAc3, Code3A, CodeWaitMmpcm, Code3BHelper, CodeProbe) ---
         uint code3bVa = regionVa + REL_3B_CODE;
+        uint codeSetArgDupVa = regionVa + REL_SETARGDUP_CODE;
+        uint code3bHelperVa = regionVa + (uint)plan.Helper3BOffsetInRegion;
+        uint attachProbeVa = regionVa + (uint)plan.AttachProbeOffsetInRegion;
+        uint codeProbeVa = regionVa + (uint)plan.ProbeOffsetInRegion;
+
         byte[] code3b = (byte[])Trampoline.Code3B.Clone();
         Array.Copy(EncodeBL(code3bVa + 0x26u, swSetupStartVa), 0, code3b, 0x26, 4);
+        Array.Copy(EncodeThumb2AddWImm12(9u, 7u, (uint)plan.HdrCreateTableOff), 0, code3b, 0x56, 4); // addw sb, r7, #createTableOff
         Array.Copy(EncodeBL(code3bVa + 0x68u, audiobinCreateHelperVa), 0, code3b, 0x68, 4);
+        Array.Copy(EncodeBL(code3bVa + 0x9Cu, code3bHelperVa), 0, code3b, 0x9C, 4);
         plan.Code3B = code3b;
+
+        byte[] code3bHelper = (byte[])Trampoline.Code3BHelper.Clone();
+        Array.Copy(EncodeBL(code3bHelperVa + 0xB0u, codeSetArgDupVa), 0, code3bHelper, 0xB0, 4);
+        Array.Copy(EncodeBL(code3bHelperVa + 0xC0u, codeSetArgDupVa), 0, code3bHelper, 0xC0, 4);
+        Array.Copy(EncodeBL(code3bHelperVa + 0xD4u, codeSetArgDupVa), 0, code3bHelper, 0xD4, 4);
+        Array.Copy(EncodeBL(code3bHelperVa + 0xF2u, codeSetArgDupVa), 0, code3bHelper, 0xF2, 4);
+        Array.Copy(EncodeBL(code3bHelperVa + 0x102u, attachProbeVa), 0, code3bHelper, 0x102, 4);
+        plan.Code3BHelper = code3bHelper;
+
+        byte[] codeProbe = (byte[])Trampoline.CodeProbe.Clone();
+        Array.Copy(EncodeBL(codeProbeVa + 0xE8u, codeSetArgDupVa), 0, codeProbe, 0xE8, 4);
+        Array.Copy(EncodeBL(codeProbeVa + 0xFEu, codeSetArgDupVa), 0, codeProbe, 0xFE, 4);
+        Array.Copy(EncodeBL(codeProbeVa + 0x10Eu, codeSetArgDupVa), 0, codeProbe, 0x10E, 4);
+        Array.Copy(EncodeBL(codeProbeVa + 0x12Au, codeSetArgDupVa), 0, codeProbe, 0x12A, 4);
+        plan.CodeProbe = codeProbe;
 
         byte[] codeAutoplug = (byte[])Trampoline.CodeAutoplugAc3.Clone();
         Array.Copy(EncodeBLX(codeAutoplugVa + 0x0Au, pltStrstr), 0, codeAutoplug, 0x0A, 4);
@@ -1357,21 +1401,25 @@ public static class SemanticPatcher
             return true;
         }
 
-        uint cand = (segEnd + 15u) & ~15u;
-        while (cand + (uint)neededLen <= caveLimit)
+        // Prefer 16-byte alignment first, then fall back to 4-byte alignment (all PC-relative ADR/ADDW in Code3B/Code3A/CodeIni/CodeAutoplugAc3 are exact at any 4-byte aligned VA)
+        foreach (uint alignStep in new uint[] { 16u, 4u })
         {
-            if ((cand >> 12) != ((cand + (uint)neededLen - 1u) >> 12))
+            uint cand = (segEnd + (alignStep - 1u)) & ~(alignStep - 1u);
+            while (cand + (uint)neededLen <= caveLimit)
             {
-                cand = (cand + 0x1000u) & ~0xFFFu;
-                continue;
+                if ((cand >> 12) != ((cand + (uint)neededLen - 1u) >> 12))
+                {
+                    cand = (cand + 0x1000u) & ~0xFFFu;
+                    continue;
+                }
+                if (IsZeroRegion(cand))
+                {
+                    caveStart = cand;
+                    caveVa = rxSeg.VAddr + (cand - rxSeg.Offset);
+                    return true;
+                }
+                cand += alignStep;
             }
-            if (IsZeroRegion(cand))
-            {
-                caveStart = cand;
-                caveVa = rxSeg.VAddr + (cand - rxSeg.Offset);
-                return true;
-            }
-            cand += 16u;
         }
         return false;
     }
@@ -1579,6 +1627,19 @@ public static class SemanticPatcher
             throw new ArgumentOutOfRangeException(nameof(byteOffset), $"LDR Rt, [SP, #imm] out of range: rt={rt} off=0x{byteOffset:x}");
         ushort hw = (ushort)(0x9800u | (rt << 8) | (byteOffset >> 2));
         return new byte[] { (byte)(hw & 0xFF), (byte)(hw >> 8) };
+    }
+
+    // Thumb-2 Encoding T4: ADDW Rd, Rn, #imm12 (0..4095)
+    public static byte[] EncodeThumb2AddWImm12(uint rd, uint rn, uint imm12)
+    {
+        if (rd == 13u || rd > 14u || rn > 15u || imm12 > 0xFFFu)
+            throw new ArgumentOutOfRangeException(nameof(imm12), $"ADDW Rd, Rn, #imm12 out of range: rd={rd} rn={rn} imm12=0x{imm12:x}");
+        uint i = (imm12 >> 11) & 1u;
+        uint imm3 = (imm12 >> 8) & 7u;
+        uint imm8 = imm12 & 0xFFu;
+        ushort hw1 = (ushort)(0xF200u | (i << 10) | rn);
+        ushort hw2 = (ushort)((imm3 << 12) | (rd << 8) | imm8);
+        return new byte[] { (byte)(hw1 & 0xFF), (byte)(hw1 >> 8), (byte)(hw2 & 0xFF), (byte)(hw2 >> 8) };
     }
 
     // [M5]: Thumb-2 T2 MOV.W Rd, #imm32 modified-immediate encoder/decoder (for dynamic mmf_q2_5m_* & mmf_q2_cap_* sizing)

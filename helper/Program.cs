@@ -825,6 +825,7 @@ public static class Program
             mmpcmSha256 = plan.MmpcmSha256,
             regionStart = $"0x{plan.RegionStart:x}",
             hdrOffset = $"0x{plan.HdrOffset:x}",
+            hdrLength = plan.HdrLength,
             probeOffset = $"0x{plan.ProbeOffset:x}",
             regionLength = plan.RegionLength,
             swChannelsVaddr = $"0x{plan.SwChannelsVaddr:x}",
@@ -1497,6 +1498,7 @@ public static class Program
                                             deviceCaps.LiveDspTier1 = false;
                                             deviceCaps.MmpcmS24Align = false;
                                             deviceCaps.TrackCap32 = false;
+                                            deviceCaps.Fingerprint = deviceCaps.BuildFingerprintSummary();
                                         }
                                         lastMsg = mr.Message;
                                         needRollbackCore = true;
@@ -2129,6 +2131,7 @@ public static class Program
                                     deviceCaps.LiveDspTier1 = false;
                                     deviceCaps.MmpcmS24Align = false;
                                     deviceCaps.TrackCap32 = false;
+                                    deviceCaps.Fingerprint = deviceCaps.BuildFingerprintSummary();
                                 }
                                 lastCfgFp = cfgSnap.Fingerprint();
                                 lastOutFp = outSnap.Fingerprint();

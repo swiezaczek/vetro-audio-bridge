@@ -1342,6 +1342,8 @@ module.exports = function (ctx) {
                         state: h.state || lastHelperStatus.unitState || 'unknown',
                         output: h.output || 'unknown',
                         activePath: h.activePath || 'idle',
+                        firmwareProfile: h.firmwareProfile || '',
+                        message: h.message || '',
                         hdmiPassthrough: h.hdmiPassthrough || null,
                         spatialBridge: h.spatialBridge || null,
                         mainOutSource: h.mainOutSource != null ? h.mainOutSource : null,

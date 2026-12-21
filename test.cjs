@@ -5041,6 +5041,74 @@ return test('Wave 1 [CM1]: dedicated helper-tests/AudioBridge.Tests passes (incl
         });
     });
 
+    chain = chain.then(function () {
+        return test('Issue #4: 2024 S85D (T-PTMDAKUC-0090) Tier-2 Compact single-page HDR --discover-check & pp-whitelist', function () {
+            var trampSrc = fs.readFileSync(path.join(__dirname, 'helper', 'Trampoline.cs'), 'utf8');
+            var semSrc = fs.readFileSync(path.join(__dirname, 'helper', 'SemanticPatcher.cs'), 'utf8');
+            assert(trampSrc.indexOf('COMPACT_HDR_LEN') >= 0 && trampSrc.indexOf('COMPACT_REGION_LEN') >= 0,
+                'Trampoline.cs must define Tier-2 COMPACT_HDR_LEN / COMPACT_REGION_LEN');
+            assert(semSrc.indexOf('EncodeThumb2AddWImm12') >= 0,
+                'SemanticPatcher.cs must define EncodeThumb2AddWImm12');
+
+            var s85dBins = [
+                'E:\\tmp\\s85d_issue4\\extracted\\usr\\lib\\libmmfplayer.so.0.0.0',
+                'E:\\tmp\\s85d_issue4\\extracted\\usr\\lib\\gstreamer-1.0\\libgstffmpeg.so',
+                'E:\\tmp\\s85d_issue4\\extracted\\usr\\lib\\gstreamer-1.0\\libgstmmpcmsink.so'
+            ];
+            if (s85dBins.every(function (p) { return fs.existsSync(p); })) {
+                var dotnet = pack.resolveDotnetExe();
+                var dll = ensureDevCliDll();
+                var r = childProcess.spawnSync(dotnet, ['--roll-forward', 'Major', dll, '--discover-check'].concat(s85dBins), { encoding: 'utf8' });
+                assert.strictEqual(r.status, 0, 'S85D --discover-check failed: ' + r.stdout + '\n' + r.stderr);
+                var d85 = JSON.parse(r.stdout);
+                assert.strictEqual(d85.ok, true);
+                assert.strictEqual(d85.firmwareId, 'semantic-a9aaaf97');
+                assert.strictEqual(d85.discoveryMode, 'semantic-dynamic');
+                assert.strictEqual(d85.regionStart, '0x139440');
+                assert.strictEqual(d85.hdrOffset, '0x139600');
+                assert.strictEqual(d85.hdrLength, 1184);
+                assert.strictEqual(d85.probeOffset, '0x139c1c');
+                assert.strictEqual(d85.regionLength, 2374);
+                assert.strictEqual(d85.patchCount, 37);
+                assert.strictEqual(d85.degradedOptional.length, 0);
+                assert.strictEqual(d85.mmpcmCaveOffset, '0xbd78');
+                assert.strictEqual(d85.mmpcmCaveLength, 76);
+                assert.strictEqual(d85.swChannelsStackOffset, '0x24');
+            }
+
+            var s85dPp = 'E:\\tmp\\s85d_issue4\\extracted\\etc\\multimedia\\models\\plusplayer_whitelist_conf.ini';
+            if (fs.existsSync(s85dPp)) {
+                assert(ppWhitelist.WHITELIST_CANDIDATE_PATHS.indexOf('/etc/multimedia/models/plusplayer_whitelist_conf.ini') >= 0);
+                var tr = ppWhitelist.tryTransformWhitelistJson(fs.readFileSync(s85dPp, 'utf8'));
+                assert.strictEqual(tr.supported, true);
+                assert.strictEqual(tr.originalAllowHttp, true);
+                assert(tr.source.indexOf('"pp_allow_all_HTTP_apps": false') >= 0);
+            }
+
+            var mpSrc = fs.readFileSync(path.join(__dirname, 'helper', 'MusePatcher.cs'), 'utf8');
+            var progSrc = fs.readFileSync(path.join(__dirname, 'helper', 'Program.cs'), 'utf8');
+            assert(mpSrc.indexOf('TryReconstructPlanFromApplied') >= 0 && mpSrc.indexOf('if (fwPlan == null) return false;') >= 0,
+                'MusePatcher.UpdateLiveHdr / WriteHdrSeqlock must never fall back to fwPlan == null');
+            assert((progSrc.match(/deviceCaps\.Fingerprint\s*=\s*deviceCaps\.BuildFingerprintSummary\(\);/g) || []).length >= 2,
+                'Program.cs must refresh deviceCaps.Fingerprint on both OtaBlocked -> tv-dsp-only transitions');
+
+            var diagLib = require('./diagnostics.js');
+            var diagRep = diagLib.formatFullReport({
+                version: '1.5.9-beta',
+                fingerprint: 'arch=armv7l;muse=armv7l;mode=tv-dsp-only',
+                state: 'tv-dsp-only',
+                output: 'optical',
+                activePath: 'hw-mmaudiosink',
+                firmwareProfile: 'semantic-a9aaaf97',
+                message: 'semantic-mismatch:mmf-rxp-cave-not-found',
+                systemProbe: 'armv7l',
+                audioProbe: 'ok'
+            });
+            assert(diagRep.indexOf('Firmware: semantic-a9aaaf97 | Detail: semantic-mismatch:mmf-rxp-cave-not-found') >= 0,
+                'diagnostics.formatFullReport must surface Firmware and Detail line: ' + diagRep);
+        });
+    });
+
     chain.then(function () {
         console.log('\nTEST SUMMARY: ' + passed + ' passed, ' + failed + ' failed');
         process.exit(failed > 0 ? 1 : 0);

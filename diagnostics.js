@@ -158,6 +158,9 @@ function formatFullReport(info) {
         'Fingerprint: ' + String(info.fingerprint || '(unavailable)'),
         'State: ' + String(info.state || 'unknown') + ' | Output: ' + String(info.output || 'unknown') + ' | Path: ' + String(info.activePath || 'idle'),
     ];
+    if (info.firmwareProfile || info.message) {
+        lines.push('Firmware: ' + String(info.firmwareProfile || 'n/a') + (info.message ? (' | Detail: ' + String(info.message)) : ''));
+    }
     if (info.hdmiPassthrough && typeof info.hdmiPassthrough === 'object') {
         var hp = info.hdmiPassthrough;
         var srcTag = info.mainOutSource != null ? (String(info.mainOutSource) + (info.mainOutSourceName ? ('/' + info.mainOutSourceName) : '')) : (info.mainOutSourceName || 'unknown');

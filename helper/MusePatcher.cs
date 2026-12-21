@@ -736,7 +736,7 @@ public static unsafe class MusePatcher
     // [M7]: Exact byte-for-byte HDR payload equality ignoring ONLY the 4-byte hdrSeq seqlock counter at +0x8c..+0x8f
     internal static bool HdrPayloadEquals(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
     {
-        if (a.Length != Trampoline.HDR_LEN || b.Length != Trampoline.HDR_LEN) return false;
+        if (a.Length != b.Length || a.Length < 0x120) return false;
         return a.Slice(0, 0x8c).SequenceEqual(b.Slice(0, 0x8c)) &&
                a.Slice(0x90).SequenceEqual(b.Slice(0x90));
     }
@@ -783,7 +783,7 @@ public static unsafe class MusePatcher
 
         mmfBase = mmfMap.Start - mmfMap.FileOffset;
         if (!SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.RegionStart, out uint regionRuntimeAddr, (uint)fwPlan.RegionLength) ||
-            !SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.HdrOffset, out hdrMuseAddr, (uint)Trampoline.HDR_LEN))
+            !SemanticPatcher.TryMapFileOffsetToRuntimeAddr(allMaps, "libmmfplayer.so", fwPlan.MmfSegments, fwPlan.HdrOffset, out hdrMuseAddr, (uint)fwPlan.HdrLength))
             return new PatchApplyResult(false, false, musePid, 0, false, false, "map-region-failed");
 
         uint mmpcmCaveRuntimeAddr = 0u;
@@ -868,8 +868,8 @@ public static unsafe class MusePatcher
             int trackCapOff     = (int)SemanticPatcher.REL_TRACKCAP_CODE;
             int trackInfoCapOff = (int)SemanticPatcher.REL_TRACKINFOCAP_CODE;
             int setArgDupOff    = (int)SemanticPatcher.REL_SETARGDUP_CODE;
-            int helper3bOff     = (int)SemanticPatcher.REL_3B_HELPER_CODE;
-            int attachProbeOff  = (int)SemanticPatcher.REL_ATTACH_PROBE_CODE;
+            int helper3bOff     = fwPlan.Helper3BOffsetInRegion;
+            int attachProbeOff  = fwPlan.AttachProbeOffsetInRegion;
             int probeOff        = fwPlan.ProbeOffsetInRegion;
             uint probeRuntimeAddr = regionRuntimeAddr + (uint)probeOff;
 
@@ -1048,6 +1048,7 @@ public static unsafe class MusePatcher
                     RegionLength = fwPlan.RegionLength,
                     ProbeOffsetInRegion = probeOff,
                     HdrAddress = hdrMuseAddr,
+                    HdrLength = fwPlan.HdrLength,
                     SwChAddress = swChCellOk ? swChRuntimeAddr : 0UL,
                     SwChOriginalHex = swChOrigHex,
                     MmpcmCaveAddress = mmpcmMap != null ? mmpcmCaveRuntimeAddr : 0UL,
@@ -1246,6 +1247,7 @@ public static unsafe class MusePatcher
 
     private static bool WriteHdrSeqlock(int fd, int musePid, long museStartTime, uint mmfBase, uint hdrMuseAddr, MuseSymbols syms, DspConfig cfg, EffectiveDspPlan plan, bool mmpcmReady, bool swChCellAvailable = true, DeviceCapabilities? deviceCaps = null, ResolvedFirmwarePlan? fwPlan = null, uint? swChRuntimeAddr = null, bool spatialRingReady = false, uint spatialAttachFnAddr = 0u, uint spatialTapFnAddr = 0u)
     {
+        if (fwPlan == null) return false;
         bool splitAvail = Trampoline.HasAudioBufferSplitPlugin();
         bool cacheMatchesTarget = _lastWrittenHdr != null &&
             _lastWrittenHdrPid == musePid &&
@@ -1549,13 +1551,20 @@ public static unsafe class MusePatcher
                     _cachedLiveSwChOk = swChCellOk;
                     _cachedLiveSwChAddr = swChCellOk ? swChRuntimeAddr : 0u;
                 }
+                else if (TryReconstructPlanFromApplied(LoadAppliedPlan(), musePid, museStart, mmfBase, hdrMuseAddr, out var reconstructed))
+                {
+                    fwPlan = reconstructed;
+                    var mmfRwVma = allMaps.FirstOrDefault(m => m.IsWrite && ElfInspector.MatchesLibPrefix(m.Path, "libmmfplayer.so"));
+                    uint candSwCh = knownSwChRuntimeAddr.HasValue && knownSwChRuntimeAddr.Value != 0u
+                        ? knownSwChRuntimeAddr.Value
+                        : (reconstructed.SwChannelsVaddr != 0u ? (mmfBase + reconstructed.SwChannelsVaddr) : 0u);
+                    swChRuntimeAddr = candSwCh;
+                    swChCellOk = candSwCh != 0u && mmfRwVma != null && candSwCh >= mmfRwVma.Start && (ulong)candSwCh + 4UL <= mmfRwVma.EffectiveEnd;
+                }
                 else
                 {
-                    var mmfRwVma = allMaps.FirstOrDefault(m => m.IsWrite && ElfInspector.MatchesLibPrefix(m.Path, "libmmfplayer.so"));
-                    swChRuntimeAddr = knownSwChRuntimeAddr.HasValue && knownSwChRuntimeAddr.Value != 0u
-                        ? knownSwChRuntimeAddr.Value
-                        : (mmfBase + Trampoline.OFF_SW_CHANNELS_RW);
-                    swChCellOk = mmfRwVma != null && swChRuntimeAddr >= mmfRwVma.Start && (ulong)swChRuntimeAddr + 4UL <= mmfRwVma.EffectiveEnd;
+                    // Fail-closed: never proceed with fwPlan == null (would default to 1,312 B Tier-1 HDR and overwrite Code3BHelper on Tier-2 caves)
+                    return false;
                 }
             }
 
@@ -1625,6 +1634,50 @@ public static unsafe class MusePatcher
         }
     }
 
+    internal static bool TryReconstructPlanFromApplied(
+        AppliedPlan? saved,
+        int musePid,
+        long museStart,
+        uint mmfBase,
+        uint hdrMuseAddr,
+        out ResolvedFirmwarePlan plan)
+    {
+        plan = null!;
+        if (saved == null || saved.Pid != musePid) return false;
+        if (saved.StartTime > 0 && museStart > 0 && saved.StartTime != museStart) return false;
+        if (saved.HdrAddress != hdrMuseAddr) return false;
+        if (saved.HdrLength != Trampoline.HDR_LEN && saved.HdrLength != Trampoline.COMPACT_HDR_LEN) return false;
+        if (saved.RegionAddress < mmfBase) return false;
+
+        uint regionStart = unchecked((uint)(saved.RegionAddress - mmfBase));
+        uint hdrOffset = unchecked((uint)(saved.HdrAddress - mmfBase));
+        if (hdrOffset != regionStart + SemanticPatcher.REL_HDR) return false;
+
+        int createTableOff = saved.HdrLength == Trampoline.COMPACT_HDR_LEN
+            ? Trampoline.COMPACT_HDR_CREATE_TABLE_OFF
+            : Trampoline.HDR_CREATE_TABLE_OFF;
+        int defaultProbeRel = (int)SemanticPatcher.REL_HDR + saved.HdrLength + 268 + Trampoline.AttachProbe.Length;
+        int probeRel = saved.ProbeOffsetInRegion > 0 ? saved.ProbeOffsetInRegion : defaultProbeRel;
+        int defaultRegionLen = probeRel + Trampoline.CodeProbe.Length;
+        int regionLen = saved.RegionLength > 0 ? saved.RegionLength : defaultRegionLen;
+        if (probeRel != defaultProbeRel || regionLen != defaultRegionLen) return false;
+
+        plan = new ResolvedFirmwarePlan
+        {
+            Ok = false,
+            FirmwareId = saved.FirmwareId,
+            DiscoveryMode = saved.DiscoveryMode,
+            RegionStart = regionStart,
+            HdrOffset = hdrOffset,
+            HdrLength = saved.HdrLength,
+            HdrCreateTableOff = createTableOff,
+            ProbeOffset = regionStart + (uint)probeRel,
+            RegionLength = regionLen,
+            SwChannelsVaddr = saved.SwChAddress >= mmfBase ? unchecked((uint)(saved.SwChAddress - mmfBase)) : 0u
+        };
+        return true;
+    }
+
     public static PatchRestoreResult RestoreToStock(int musePid)
     {
         lock (PatchLock)
@@ -1682,9 +1735,16 @@ public static unsafe class MusePatcher
                 if (orig.Length > 0 && e.Address != 0)
                     restoreEntries.Add((e.Label, (uint)e.Address, orig));
             }
+            bool savedCompact = savedPlan.HdrLength > 0 && savedPlan.HdrLength < Trampoline.HDR_LEN;
+            int defaultProbeOff = savedCompact
+                ? ((int)SemanticPatcher.REL_HDR + savedPlan.HdrLength + 268 + Trampoline.AttachProbe.Length)
+                : (int)SemanticPatcher.REL_PROBE_CODE;
+            int defaultRegionLen = savedCompact
+                ? (defaultProbeOff + Trampoline.CodeProbe.Length)
+                : Trampoline.REGION_LEN;
             regionAddr = (uint)savedPlan.RegionAddress;
-            regionLen = savedPlan.RegionLength > 0 ? savedPlan.RegionLength : Trampoline.REGION_LEN;
-            probeOff = savedPlan.ProbeOffsetInRegion > 0 ? savedPlan.ProbeOffsetInRegion : (int)SemanticPatcher.REL_PROBE_CODE;
+            regionLen = savedPlan.RegionLength > 0 ? savedPlan.RegionLength : defaultRegionLen;
+            probeOff = savedPlan.ProbeOffsetInRegion > 0 ? savedPlan.ProbeOffsetInRegion : defaultProbeOff;
             hdrAddr = savedPlan.HdrAddress != 0 ? (uint)savedPlan.HdrAddress : (regionAddr + SemanticPatcher.REL_HDR);
             swChAddr = (uint)savedPlan.SwChAddress;
             if (!string.IsNullOrEmpty(savedPlan.SwChOriginalHex))
@@ -2395,6 +2455,7 @@ public static unsafe class MusePatcher
         public int RegionLength { get; set; }
         public int ProbeOffsetInRegion { get; set; }
         public ulong HdrAddress { get; set; }
+        public int HdrLength { get; set; }
         public ulong SwChAddress { get; set; }
         public string SwChOriginalHex { get; set; } = "";
         public ulong MmpcmCaveAddress { get; set; }
