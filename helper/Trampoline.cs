@@ -214,14 +214,16 @@ public static class Trampoline
     // Capstone- & emulator-verified Thumb-2 helper @ 0x139ac0 (266 B; 4x bl -> CodeSetArgDup @ 0x139488):
     // 1) [M1] Stage 1: in-place doubly-linked GList splice moving slot 7 (vab-split) right BEFORE slot 13 (audioresample)
     //    (immediately after slot 9 F32LE interleaved) when both exist — ~51x fewer audioresample calls on 96/192 kHz TrueHD!
-    // 2) Dispatches ch 6/8/5/3/4/other to explicit (mx, vol, slot9Pad6), sets slot 9 override for 3/4/5ch, slot 4 & slot 8.
+    // 2) Dispatches ch 6/8 -> empty "<>" initial mix-matrix (deferred to CodeProbe on buffer #1 so stale container
+    //    metadata e.g. 6ch on 7.1 TrueHD never triggers GstAudioConverter "Invalid mix matrix row size" stall!),
+    //    ch 5/3/4/other to explicit (mx, vol, slot9Pad6), sets slot 9 override for 3/4/5ch, slot 4 & slot 8.
     // 3) [M2]: sets slot 17 (rglimiter) enabled="false" (HDR+0x84) for 1.0/2.0 streams, else limValPtr (HDR+0xf4).
-    // 4) Calls AttachProbe(slots, hdr, in_ch!=0 ? 1 : 0) so CodeProbe populates *swChPtr on buffer #1.
+    // 4) Calls AttachProbe(slots, hdr, in_ch!=0 ? 1 : 0) so CodeProbe populates *swChPtr + exact mix-matrix on buffer #1.
     public static readonly byte[] Code3BHelper = Compat.FromHexString(
         "2DE9F04704460D4616460BB318680023002704F2680104F2380248B1D0F80080" +
         "884508BF0346904508BF07464068F4E773B16FB1986858B1B96849B17A689A42" +
-        "06D04A6002B191604760B8607B609F6000208146062E01D12F6A02E0082E03D1" +
-        "6F6AD5F828801AE0052E02D1D5F80C7103E0032E06D1D5F81871D5F82880D5F8" +
+        "06D04A6002B191604760B8607B609F6000208146062E18BF082E05D1D5F80071" +
+        "00BFD5F828801AE0052E02D1D5F80C7103E0032E06D1D5F81871D5F82880D5F8" +
         "14910CE0042E06D1D5F81C71D5F81081D5F8149103E0D5F80071D5F82C80B9F1" +
         "000F07D0E06C28B1D5F8E8104A462B46FFF78AFC37B1606A20B1296B3A462B46" +
         "FFF782FCB8F1000F06D0606C20B1696B42462B46FFF778FCD4F88C0058B1D5F8" +

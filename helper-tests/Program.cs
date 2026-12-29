@@ -415,6 +415,9 @@ public static partial class TestRunner
             .SequenceEqual(Trampoline.CodeTrackInfoCap), "CodeTrackInfoCap embedded in InitRegion");
         Assert(region.AsSpan((int)(Trampoline.OFF_3B_HELPER_CODE - Trampoline.OFF_3B_CODE), Trampoline.Code3BHelper.Length)
             .SequenceEqual(Trampoline.Code3BHelper), "Code3BHelper embedded in InitRegion");
+        Assert(Trampoline.Code3BHelper.Length == 266 &&
+               Trampoline.Code3BHelper.AsSpan(0x54, 14).SequenceEqual(Compat.FromHexString("062E18BF082E05D1D5F8007100BF")),
+            "Code3BHelper defers 6ch/8ch mix-matrix to CodeProbe (loads HDR+0x100 emptyMxPtr '<>' initially)");
         Assert(region.AsSpan((int)(Trampoline.OFF_ATTACH_PROBE_CODE - Trampoline.OFF_3B_CODE), Trampoline.AttachProbe.Length)
             .SequenceEqual(Trampoline.AttachProbe), "AttachProbe embedded in InitRegion");
         Assert(region.AsSpan((int)(Trampoline.OFF_PROBE_CODE - Trampoline.OFF_3B_CODE), Trampoline.CodeProbe.Length)
