@@ -2,6 +2,14 @@
 
 All notable changes to `vetro-audio-bridge` are documented in this file.
 
+## [1.5.10-beta] - 2026-12-30
+
+### Fixed
+- **Native 7.1 (8ch) TrueHD Atmos Startup-Stall Fix (`Code3BHelper` `6ch`/`8ch` Matrix Deferral)**:
+  - On multi-track TrueHD 7.1 Atmos (`8ch`, `channel-mask=0xc3f`) streams with an accompanying 5.1 AC-3 track, `sw_audio_setup` (`FUN_00073d24`) can return stale `in_ch = 6` before `ffdec_truehd` decodes frame #1. `Code3BHelper` previously pre-locked `slot 4` (`audioconvert`) to a `6x6` `mix-matrix`, causing `gst_audio_converter_new` to reject `GST_EVENT_CAPS` (`Invalid mix matrix row size, should be 8` → `could not make converter` → `FAILED to configure`) before `BUFFER`-only `CodeProbe` could fire — looping frames until `RT throttling` / `startup-stall` (~20 s).
+  - Updated `Code3BHelper` (`+0x54..+0x61`, unchanged `266 B` size and `BL` targets, compatible with both Tier-1 `1,312 B` and Tier-2 Compact `1,184 B` S85D HDR layouts) to initialize `slot 4` `mix-matrix` to `"<>"` (`HDR+0x100`) for `in_ch == 6` and `8`, allowing native `8ch -> 8ch` (and `6ch -> 6ch`) negotiation immediately while `CodeProbe` applies the exact `8x8` / `6x6` discrete FC boost matrix on Buffer #1 before the first sample is processed.
+  - Added regression check in `helper-tests/Program.cs`. Verified **6/6** consecutive cold starts on Samsung `QE65S90CATXXH` (TrueHD 7.1 Atmos + DV P7, `dialogBoostDb=6` and `night/gain6/boost5`) with `SWCH: 0 -> 8`, `/dev/snd/comprC2D7`, `status.swChannels=8`, `activePath=sw-mmpcmsink`, `seekTo` OK, and `0` `multiqueue` `RT throttling` events.
+
 ## [1.5.9-beta] - 2026-12-21
 
 ### Added & Fixed
