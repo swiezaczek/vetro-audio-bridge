@@ -174,6 +174,14 @@ public static class TvDspGuard
 
     private static string _lastSoundMode = "";
 
+    public static bool IsInHysteresisHold
+    {
+        get
+        {
+            lock (_guardLock) return _inactiveSinceUtc.HasValue;
+        }
+    }
+
     public static bool HasPendingFastWork
     {
         get
@@ -216,6 +224,7 @@ public static class TvDspGuard
     }
 
     internal static Func<string, int, ShellResult>? ShellRunnerOverride;
+    internal static Func<(bool Ok, int? MainOutSource, bool MainOutMuted, bool Dec0Locked)>? LivePlaybackRecheckOverride;
     private static bool UseShellPath => Compat.IsLinux() || ShellRunnerOverride != null;
     private static bool UseNativeAvocPath => Compat.IsLinux() && ShellRunnerOverride == null && NativeAvoc.IsAvailable;
     private static bool UseNativeAlsaPath => Compat.IsLinux() && ShellRunnerOverride == null && NativeAlsa.IsAvailable;
@@ -257,6 +266,7 @@ public static class TvDspGuard
         lock (_guardLock)
         {
             ShellRunnerOverride = null;
+            LivePlaybackRecheckOverride = null;
             OutputDetector.FastSpeakerSelectionOverride = null;
             _engaged = false;
             _configuredMode = TvDspGuardMode.Full;
@@ -1277,6 +1287,20 @@ public static class TvDspGuard
             }
             else if (action == "restore-now")
             {
+                // Guard against stale mainOutMuted=true snapshots (e.g. YouTube OPUS pre-roll where sdp_alsa.ko
+                // omits snd_ctl_notify on 'main out mute: put 0' and dec0 out lock state remains 0 / Unlock(skip)).
+                if (detail == "standby-idle" && !_restoreDirty &&
+                    TryReadLivePlaybackForIdleRestore(out int? liveSrc, out bool liveMuted, out bool liveLocked) &&
+                    liveSrc == 10 && (!liveMuted || liveLocked))
+                {
+                    _inactiveSinceUtc = null;
+                    _lastState = "active";
+                    _lastDetail = "engaged-plusplayer";
+                    RecordEventLocked(now, "restore-cancelled",
+                        $"reason=standby-idle src={liveSrc} mute={(liveMuted ? 1 : 0)} lock={(liveLocked ? 1 : 0)}");
+                    return GetOrBuildSnapshotLocked(FormatMode(mode), effectiveSinks.MmpcmOpen, effectiveAtmos);
+                }
+
                 bool restored = true;
                 if (!_restoreDirty || now >= _retryRestoreAfterUtc)
                 {
@@ -1318,6 +1342,33 @@ public static class TvDspGuard
 
             return GetOrBuildSnapshotLocked(FormatMode(mode), effectiveSinks.MmpcmOpen, effectiveAtmos);
         }
+    }
+
+    private static bool TryReadLivePlaybackForIdleRestore(out int? mainOutSource, out bool mainOutMuted, out bool dec0Locked)
+    {
+        mainOutSource = null;
+        mainOutMuted = true;
+        dec0Locked = false;
+        if (LivePlaybackRecheckOverride != null)
+        {
+            var r = LivePlaybackRecheckOverride();
+            if (!r.Ok) return false;
+            mainOutSource = r.MainOutSource;
+            mainOutMuted = r.MainOutMuted;
+            dec0Locked = r.Dec0Locked;
+            return true;
+        }
+        if (!Compat.IsLinux() || ShellRunnerOverride != null || !NativeAlsa.IsAvailable)
+            return false;
+        bool srcOk = NativeAlsa.TryReadMainOutSource(out int srcVal);
+        if (!srcOk) return false;
+        bool muteOk = NativeAlsa.TryReadBool("main out mute", out bool muteVal);
+        bool lockOk = NativeAlsa.TryReadDec0Locked(out bool lockVal);
+        if (!muteOk && !lockOk) return false;
+        mainOutSource = srcVal;
+        mainOutMuted = muteOk ? muteVal : true;
+        dec0Locked = lockOk && lockVal;
+        return true;
     }
 
     public static bool RestoreUnconditional(DateTime? nowUtc = null)

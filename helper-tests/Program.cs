@@ -1577,6 +1577,64 @@ public static partial class TestRunner
             Assert(TvDspGuard.GetRecentEvents().Any(e => e.Kind == "apply" && e.Detail.Contains("resume-after-restore-fail")),
                 "Scenario J2 must record apply with reason=resume-after-restore-fail");
 
+            // Scenario K: Stale mainOutMuted=true (YouTube OPUS pre-roll where sdp_alsa.ko omits mute=0 notify)
+            // must NOT trigger false standby-idle restore when live ALSA recheck reports SRC=10 && mute=0;
+            // genuine mute=1 or non-DEC0 SRC=12 must still restore cleanly.
+            try
+            {
+                var tK = tJ2Fail.AddSeconds(10);
+                var outKPlaying = outExtTv with { ProbedAtUtc = tK, MainOutSource = 10, Dec0Locked = false, MainOutMuted = false, Dec0Codec = "OPUS" };
+                var outKMutedStale = outKPlaying with { MainOutMuted = true };
+                TvDspGuard.LivePlaybackRecheckOverride = () => (true, 10, false, false);
+                var snapKEng = TvDspGuard.Update(nightBaseCfg, outKPlaying, nightPlan, noSinks, tK);
+                Assert(snapKEng.Engaged && mockSm0 == 1 && mockAv0 == 1, "Scenario K Night engage failed");
+                var snapKHold = TvDspGuard.Update(nightBaseCfg, outKMutedStale, nightPlan, noSinks, tK.AddMilliseconds(200));
+                Assert(snapKHold.Engaged && TvDspGuard.IsInHysteresisHold && snapKHold.Detail == "hysteresis-hold",
+                    $"Scenario K expected hysteresis-hold, got {snapKHold.Detail}");
+                int scriptsBeforeKCancel = executedScripts.Count;
+                var tKExpire = tK.AddMilliseconds(200 + TvDspGuard.NightHysteresisMs + 100);
+                var snapKCancel = TvDspGuard.Update(nightBaseCfg, outKMutedStale, nightPlan, noSinks, tKExpire);
+                Assert(snapKCancel.Engaged && snapKCancel.State == "active" && !TvDspGuard.IsInHysteresisHold &&
+                       mockSm0 == 1 && mockAv0 == 1 && executedScripts.Count == scriptsBeforeKCancel,
+                    $"Scenario K stale mute=1 with live mute=0 must cancel restore: engaged={snapKCancel.Engaged} state={snapKCancel.State} hold={TvDspGuard.IsInHysteresisHold} sm0={mockSm0} av0={mockAv0} delta={executedScripts.Count - scriptsBeforeKCancel}");
+                Assert(TvDspGuard.GetRecentEvents().Any(e => e.Kind == "restore-cancelled" && e.Detail.Contains("src=10 mute=0 lock=0")),
+                    "Scenario K must record restore-cancelled event");
+
+                // Genuine pause (live mute=1, lock=0) must restore normally after hysteresis expires
+                TvDspGuard.LivePlaybackRecheckOverride = () => (true, 10, true, false);
+                var tK2 = tKExpire.AddSeconds(2);
+                TvDspGuard.Update(nightBaseCfg, outKMutedStale, nightPlan, noSinks, tK2);
+                var tK2Expire = tK2.AddMilliseconds(TvDspGuard.NightHysteresisMs + 100);
+                var snapKRestore = TvDspGuard.Update(nightBaseCfg, outKMutedStale, nightPlan, noSinks, tK2Expire);
+                Assert(!snapKRestore.Engaged && snapKRestore.State == "standby" && snapKRestore.Detail == "standby-idle" && mockSm0 == 5 && mockAv0 == 0,
+                    $"Scenario K genuine mute=1 must restore stock: engaged={snapKRestore.Engaged} state={snapKRestore.State} sm0={mockSm0} av0={mockAv0}");
+
+                // Non-DEC0 source (SRC=12) must restore normally even if unmuted
+                TvDspGuard.LivePlaybackRecheckOverride = () => (true, 12, false, false);
+                var tK3 = tK2Expire.AddSeconds(2);
+                TvDspGuard.Update(nightBaseCfg, outKPlaying with { ProbedAtUtc = tK3 }, nightPlan, noSinks, tK3);
+                TvDspGuard.Update(nightBaseCfg, outKMutedStale with { ProbedAtUtc = tK3.AddMilliseconds(100) }, nightPlan, noSinks, tK3.AddMilliseconds(100));
+                var tK3Expire = tK3.AddMilliseconds(100 + TvDspGuard.NightHysteresisMs + 100);
+                var snapKSrc12 = TvDspGuard.Update(nightBaseCfg, outKMutedStale with { ProbedAtUtc = tK3Expire }, nightPlan, noSinks, tK3Expire);
+                Assert(!snapKSrc12.Engaged && snapKSrc12.State == "standby" && mockSm0 == 5 && mockAv0 == 0,
+                    $"Scenario K non-DEC0 SRC=12 must restore stock: engaged={snapKSrc12.Engaged} sm0={mockSm0} av0={mockAv0}");
+                // Verify Cinema (1.8 s hysteresis) also cancels stale mute=1 restore
+                var cinemaCfg = new DspConfig { Enabled = true, SoundMode = "cinema", CinemaStyle = "living-room", TvDspGuardMode = "full" };
+                var cinemaPlan = Trampoline.ComputeEffectiveDsp(cinemaCfg, outKPlaying);
+                TvDspGuard.LivePlaybackRecheckOverride = () => (true, 10, false, false);
+                var tK4 = tK3Expire.AddSeconds(2);
+                TvDspGuard.Update(cinemaCfg, outKPlaying with { ProbedAtUtc = tK4 }, cinemaPlan, noSinks, tK4);
+                TvDspGuard.Update(cinemaCfg, outKMutedStale with { ProbedAtUtc = tK4.AddMilliseconds(100) }, cinemaPlan, noSinks, tK4.AddMilliseconds(100));
+                var tK4Expire = tK4.AddMilliseconds(100 + TvDspGuard.HysteresisMs + 100);
+                var snapKCinema = TvDspGuard.Update(cinemaCfg, outKMutedStale with { ProbedAtUtc = tK4Expire }, cinemaPlan, noSinks, tK4Expire);
+                Assert(snapKCinema.Engaged && snapKCinema.State == "active" && !TvDspGuard.IsInHysteresisHold && mockSm0 == 1,
+                    $"Scenario K cinema stale mute=1 must cancel restore: engaged={snapKCinema.Engaged} state={snapKCinema.State} sm0={mockSm0}");
+            }
+            finally
+            {
+                TvDspGuard.LivePlaybackRecheckOverride = null;
+            }
+
             // Scenario E: Event ring buffer strictly caps at MaxEvents (20) with FIFO eviction
             for (int eIdx = 0; eIdx < 25; eIdx++)
             {

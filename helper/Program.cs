@@ -1644,10 +1644,11 @@ public static class Program
                     }
                     probeTask = null;
                 }
-                bool isIdleWatch = !prevMmpcmOpen && !prevHwComprOpen && activePath == "idle";
+                bool guardHoldActive = TvDspGuard.IsInHysteresisHold;
+                bool isIdleWatch = !prevMmpcmOpen && !prevHwComprOpen && activePath == "idle" && !guardHoldActive;
                 int periodicProbeMs = isIdleWatch
                     ? (alsaMonitor.IsActive ? 60000 : 3000)
-                    : (alsaMonitor.IsActive ? 15000 : 3000);
+                    : (guardHoldActive ? 2000 : (alsaMonitor.IsActive ? 15000 : 3000));
 
                 // 4. Watch muse-server PID + starttime & apply/re-apply or update live HDR via 3-step seqlock
                 int trackedPid;
@@ -1902,7 +1903,7 @@ public static class Program
                         {
                             string k = evs[ei].Kind;
                             bool isNoop = evs[ei].Detail.EndsWith(" noop", StringComparison.Ordinal);
-                            if (k == "interlock" || ((k == "apply" || k == "restore") && !isNoop))
+                            if (k == "interlock" || k == "restore-cancelled" || ((k == "apply" || k == "restore") && !isNoop))
                             {
                                 guardMutated = true;
                                 break;
@@ -2179,7 +2180,8 @@ public static class Program
                 // [CM2]: Unified deadline-driven wait calculation (eliminates 4 Hz 250 ms spin during 15 s Night hysteresis,
                 // 10 s HDMI wake-settle, 1.5 s HTTP boost, and 5 s retry backoffs; ALSA/config/stop events still wake in <1 ms).
                 bool urgentFastPoll = parentGoneSinceUtc.HasValue || waitingMmfPid > 1 || alsaCoalescer.HasPendingDsp ||
-                    probeTask != null || state == "error" || state == "starting";
+                    probeTask != null || state == "error" || state == "starting" ||
+                    lastOutputProbeUtc == DateTime.MinValue;
                 int? deferredAlsaWaitMs = (alsaDecision.HasPendingDeferred && !alsaCoalescer.HasPendingDsp)
                     ? alsaCoalescer.GetNextDeferredWaitMs(tickNowUtc)
                     : (int?)null;
